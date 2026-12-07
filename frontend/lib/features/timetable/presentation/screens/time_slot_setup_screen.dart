@@ -29,16 +29,18 @@ class _TimeSlotSetupScreenState extends State<TimeSlotSetupScreen> {
   int _break2AfterLectures = 5;
   int _break2DurationMinutes = 30;
 
+  // Any number of additional breaks (tea, snack, prayer, ...).
+  final List<BreakRule> _extraBreaks = [];
+  final TextEditingController _newBreakLabelCtrl = TextEditingController(text: 'Break');
+  int _newBreakAfter = 3;
+  int _newBreakMinutes = 10;
+
   final List<String> _allDays = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
   final Set<String> _selectedDays = {'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'};
 
   late final TextEditingController _lectureDurationController;
   late final TextEditingController _labDurationController;
 
-  // Manual Slot Adder State
-  TimeOfDay _manualStartTime = const TimeOfDay(hour: 16, minute: 0);
-  TimeOfDay _manualEndTime = const TimeOfDay(hour: 17, minute: 0);
-  bool _manualIsBreak = false;
 
   bool _isSaving = false;
 
@@ -67,6 +69,7 @@ class _TimeSlotSetupScreenState extends State<TimeSlotSetupScreen> {
   void dispose() {
     _lectureDurationController.dispose();
     _labDurationController.dispose();
+    _newBreakLabelCtrl.dispose();
     super.dispose();
   }
 
@@ -98,6 +101,10 @@ class _TimeSlotSetupScreenState extends State<TimeSlotSetupScreen> {
     _break2AfterLectures = config.break2AfterLectures;
     _break2DurationMinutes = config.break2DurationMinutes;
 
+    _extraBreaks
+      ..clear()
+      ..addAll(config.extraBreaks);
+
     _selectedDays.clear();
     _selectedDays.addAll(config.dayNames);
   }
@@ -117,82 +124,65 @@ class _TimeSlotSetupScreenState extends State<TimeSlotSetupScreen> {
     return '${h12.toString().padLeft(2, '0')}:${m.toString().padLeft(2, '0')} $period';
   }
 
-  // ✅ LIVE PREVIEW GENERATOR: Auto-calculates slots until end time is reached
-  List<TimeSlot> _generatePreviewSlots() {
-    final slots = <TimeSlot>[];
-    int startMins = _collegeStartTime.hour * 60 + _collegeStartTime.minute;
-    int endMins = _collegeEndTime.hour * 60 + _collegeEndTime.minute;
-    int currentMins = startMins;
-    int lectureNum = 1;
+  String _hm(TimeOfDay t) => '${t.hour.toString().padLeft(2, '0')}:${t.minute.toString().padLeft(2, '0')}';
 
-    while (currentMins < endMins) {
-      // Check Break 1
-      if (_break1Enabled && lectureNum == _break1AfterLectures + 1 && slots.isNotEmpty && !slots.last.isBreak) {
-        int bEndMins = currentMins + _break1DurationMinutes;
-        if (bEndMins > endMins) bEndMins = endMins;
-        slots.add(TimeSlot(lectureNumber: 0, startTime: _formatMinsToWallClock(currentMins), endTime: _formatMinsToWallClock(bEndMins), isBreak: true));
-        currentMins = bEndMins;
-        if (currentMins >= endMins) break;
-      }
-
-      // Check Break 2 (Lunch)
-      if (_break2Enabled && lectureNum == _break2AfterLectures + 1 && slots.isNotEmpty && !slots.last.isBreak) {
-        int bEndMins = currentMins + _break2DurationMinutes;
-        if (bEndMins > endMins) bEndMins = endMins;
-        slots.add(TimeSlot(lectureNumber: 0, startTime: _formatMinsToWallClock(currentMins), endTime: _formatMinsToWallClock(bEndMins), isBreak: true));
-        currentMins = bEndMins;
-        if (currentMins >= endMins) break;
-      }
-
-      // Regular lecture slot
-      int lecEndMins = currentMins + _lectureDurationMinutes;
-      if (lecEndMins > endMins) lecEndMins = endMins; // Truncate to exact end time
-      
-      slots.add(TimeSlot(lectureNumber: lectureNum, startTime: _formatMinsToWallClock(currentMins), endTime: _formatMinsToWallClock(lecEndMins), isBreak: false));
-      
-      currentMins = lecEndMins;
-      lectureNum++;
-      
-      if (_lectureDurationMinutes <= 0) break; // Safety break
-    }
-    return slots;
-  }
-
-  Future<void> _saveConfig() async {
-    setState(() => _isSaving = true);
-    final provider = context.read<TimetableProvider>();
-
-    final startStr = '${_collegeStartTime.hour.toString().padLeft(2, '0')}:${_collegeStartTime.minute.toString().padLeft(2, '0')}';
-    final endStr = '${_collegeEndTime.hour.toString().padLeft(2, '0')}:${_collegeEndTime.minute.toString().padLeft(2, '0')}';
-
-    final lecMin = int.tryParse(_lectureDurationController.text) ?? _lectureDurationMinutes;
-    final labMin = int.tryParse(_labDurationController.text) ?? _labDurationMinutes;
-    _lectureDurationMinutes = lecMin;
-    _labDurationMinutes = labMin;
-
-    int calculatedPeriods = _generatePreviewSlots().where((s) => !s.isBreak).length;
-    if (calculatedPeriods < 1) calculatedPeriods = 1;
-    if (calculatedPeriods > 20) calculatedPeriods = 20;
-
-    final updatedConfig = ScheduleConfigModel(
-      workingDays: _selectedDays.isNotEmpty ? _selectedDays.length : 6,
-      dayNames: _selectedDays.isNotEmpty ? _selectedDays.toList() : ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'],
-      periodsPerDay: calculatedPeriods, // Auto-calculate periods safely clamped
-      periodDurationMinutes: _lectureDurationMinutes,
-      lectureDurationMinutes: _lectureDurationMinutes,
-      labDurationMinutes: _labDurationMinutes,
-      tutorialDurationMinutes: _lectureDurationMinutes,
-      startTime: startStr,
-      endTime: endStr,
+  /// Config reflecting the current screen inputs (used for preview and save).
+  ScheduleConfigModel _draftConfig() {
+    final lec = int.tryParse(_lectureDurationController.text) ?? _lectureDurationMinutes;
+    final lab = int.tryParse(_labDurationController.text) ?? _labDurationMinutes;
+    final days = _selectedDays.isNotEmpty ? _selectedDays.toList() : ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+    final tmp = ScheduleConfigModel(
+      workingDays: days.length,
+      dayNames: days,
+      periodsPerDay: 8,
+      periodDurationMinutes: lec,
+      lectureDurationMinutes: lec,
+      labDurationMinutes: lab,
+      tutorialDurationMinutes: lec,
+      startTime: _hm(_collegeStartTime),
+      endTime: _hm(_collegeEndTime),
       break1Enabled: _break1Enabled,
       break1AfterLectures: _break1AfterLectures,
       break1DurationMinutes: _break1DurationMinutes,
       break2Enabled: _break2Enabled,
       break2AfterLectures: _break2AfterLectures,
       break2DurationMinutes: _break2DurationMinutes,
-      breakSlots: [],
-      breakLabels: {},
+      breakSlots: const [],
+      breakLabels: const {},
+      extraBreaks: List.of(_extraBreaks),
     );
+    final periods = tmp.buildTimeSlots().where((x) => !x.isBreak).length.clamp(1, 20);
+    return ScheduleConfigModel(
+      workingDays: days.length,
+      dayNames: days,
+      periodsPerDay: periods,
+      periodDurationMinutes: lec,
+      lectureDurationMinutes: lec,
+      labDurationMinutes: lab,
+      tutorialDurationMinutes: lec,
+      startTime: tmp.startTime,
+      endTime: tmp.endTime,
+      break1Enabled: _break1Enabled,
+      break1AfterLectures: _break1AfterLectures,
+      break1DurationMinutes: _break1DurationMinutes,
+      break2Enabled: _break2Enabled,
+      break2AfterLectures: _break2AfterLectures,
+      break2DurationMinutes: _break2DurationMinutes,
+      breakSlots: const [],
+      breakLabels: const {},
+      extraBreaks: List.of(_extraBreaks),
+    );
+  }
+
+  List<TimeSlot> _generatePreviewSlots() => _draftConfig().buildTimeSlots();
+
+  Future<void> _saveConfig() async {
+    setState(() => _isSaving = true);
+    final provider = context.read<TimetableProvider>();
+
+    _lectureDurationMinutes = int.tryParse(_lectureDurationController.text) ?? _lectureDurationMinutes;
+    _labDurationMinutes = int.tryParse(_labDurationController.text) ?? _labDurationMinutes;
+    final updatedConfig = _draftConfig();
 
     final success = await provider.saveScheduleConfig(updatedConfig);
     setState(() => _isSaving = false);
@@ -205,23 +195,6 @@ class _TimeSlotSetupScreenState extends State<TimeSlotSetupScreen> {
         ),
       );
     }
-  }
-
-  void _addManualSlot() {
-    final provider = context.read<TimetableProvider>();
-    provider.addManualSlot(TimeSlot(
-      lectureNumber: 0,
-      startTime: _formatTimeOfDay(_manualStartTime),
-      endTime: _formatTimeOfDay(_manualEndTime),
-      isBreak: _manualIsBreak,
-    ));
-    
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text(_manualIsBreak ? 'Manual Break Added!' : 'Manual Lecture Slot Added!'),
-        backgroundColor: Colors.green,
-      ),
-    );
   }
 
   @override
@@ -492,6 +465,86 @@ class _TimeSlotSetupScreenState extends State<TimeSlotSetupScreen> {
             ),
             const SizedBox(height: 16),
 
+            // ── ADDITIONAL BREAKS (unlimited) ───────────────────────────────
+            Card(
+              elevation: 2,
+              child: Padding(
+                padding: const EdgeInsets.all(16.0),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text('Additional Breaks', style: Theme.of(context).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.bold)),
+                    const SizedBox(height: 4),
+                    Text('Add as many extra breaks as you need. Labs and lectures are never placed across a break.',
+                        style: TextStyle(fontSize: 12, color: Colors.grey.shade700)),
+                    const SizedBox(height: 12),
+                    for (int i = 0; i < _extraBreaks.length; i++)
+                      ListTile(
+                        dense: true,
+                        contentPadding: EdgeInsets.zero,
+                        leading: const Icon(Icons.free_breakfast_outlined),
+                        title: Text(_extraBreaks[i].label),
+                        subtitle: Text('After slot ${_extraBreaks[i].afterLectures} · ${_extraBreaks[i].durationMinutes} min'),
+                        trailing: IconButton(
+                          icon: const Icon(Icons.close, size: 18, color: Colors.red),
+                          onPressed: () => setState(() => _extraBreaks.removeAt(i)),
+                        ),
+                      ),
+                    const Divider(),
+                    TextField(
+                      controller: _newBreakLabelCtrl,
+                      decoration: const InputDecoration(labelText: 'Break name', border: OutlineInputBorder(), isDense: true),
+                    ),
+                    const SizedBox(height: 8),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: DropdownButtonFormField<int>(
+                            initialValue: _newBreakAfter,
+                            decoration: const InputDecoration(labelText: 'After slot', border: OutlineInputBorder(), isDense: true),
+                            items: List.generate(12, (i) => i + 1).map((n) => DropdownMenuItem(value: n, child: Text('After slot $n'))).toList(),
+                            onChanged: (v) => setState(() => _newBreakAfter = v ?? _newBreakAfter),
+                          ),
+                        ),
+                        const SizedBox(width: 12),
+                        Expanded(
+                          child: DropdownButtonFormField<int>(
+                            initialValue: _newBreakMinutes,
+                            decoration: const InputDecoration(labelText: 'Duration', border: OutlineInputBorder(), isDense: true),
+                            items: [5, 10, 15, 20, 30, 45, 60].map((d) => DropdownMenuItem(value: d, child: Text('$d mins'))).toList(),
+                            onChanged: (v) => setState(() => _newBreakMinutes = v ?? _newBreakMinutes),
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 8),
+                    SizedBox(
+                      width: double.infinity,
+                      child: OutlinedButton.icon(
+                        icon: const Icon(Icons.add),
+                        label: const Text('Add Break'),
+                        onPressed: () {
+                          final clash = _extraBreaks.any((b) => b.afterLectures == _newBreakAfter) ||
+                              (_break1Enabled && _break1AfterLectures == _newBreakAfter) ||
+                              (_break2Enabled && _break2AfterLectures == _newBreakAfter);
+                          if (clash) {
+                            ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('A break already exists after that slot.')));
+                            return;
+                          }
+                          setState(() => _extraBreaks.add(BreakRule(
+                                afterLectures: _newBreakAfter,
+                                durationMinutes: _newBreakMinutes,
+                                label: _newBreakLabelCtrl.text.trim().isEmpty ? 'Break' : _newBreakLabelCtrl.text.trim(),
+                              )));
+                        },
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            const SizedBox(height: 16),
+
             // ── WORKING DAYS ────────────────────────────────────────────────
             Card(
               elevation: 2,
@@ -586,7 +639,7 @@ class _TimeSlotSetupScreenState extends State<TimeSlotSetupScreen> {
                                   crossAxisAlignment: CrossAxisAlignment.start,
                                   children: [
                                     Text(
-                                      slot.isBreak ? 'Break' : 'Lecture ${slot.lectureNumber}',
+                                      slot.isBreak ? (slot.label.isNotEmpty ? slot.label : 'Break') : 'Lecture ${slot.lectureNumber}',
                                       style: TextStyle(fontWeight: FontWeight.bold, color: textColor, fontSize: 13),
                                     ),
                                     Text(
@@ -608,8 +661,8 @@ class _TimeSlotSetupScreenState extends State<TimeSlotSetupScreen> {
 
             const SizedBox(height: 24),
 
-            // ── MANUAL SLOT ADDER (For Custom Extra Slots) ──────────────────
-            if (actualSlots.isNotEmpty) ...[
+            // ── READ-ONLY PREVIEW OF THE GENERATED DAY STRUCTURE ────────────
+            ...[
               Card(
                 elevation: 2,
                 child: Padding(
@@ -617,7 +670,7 @@ class _TimeSlotSetupScreenState extends State<TimeSlotSetupScreen> {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Text('Appended Manual Slots', style: Theme.of(context).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.bold)),
+                      Text('Resulting Daily Schedule', style: Theme.of(context).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.bold)),
                       const SizedBox(height: 12),
                       ListView.separated(
                         shrinkWrap: true,
@@ -653,71 +706,11 @@ class _TimeSlotSetupScreenState extends State<TimeSlotSetupScreen> {
                                     style: TextStyle(fontWeight: FontWeight.bold, color: textColor, fontSize: 13),
                                   ),
                                 ),
-                                IconButton(
-                                  icon: const Icon(Icons.close, size: 16, color: Colors.red),
-                                  onPressed: () => provider.removeManualSlot(slot.lectureNumber),
-                                ),
                               ],
                             ),
                           );
                         },
                       ),
-                      const Divider(height: 32),
-                      Text('Add Custom Slot Manually', style: Theme.of(context).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.bold)),
-                      const SizedBox(height: 12),
-                      Row(
-                        children: [
-                          Expanded(
-                            child: OutlinedButton.icon(
-                              icon: const Icon(Icons.login, size: 18),
-                              label: FittedBox(
-                                fit: BoxFit.scaleDown,
-                                child: Text('Start: ${_formatTimeOfDay(_manualStartTime)}'),
-                              ),
-                              onPressed: () async {
-                                final picked = await showTimePicker(context: context, initialTime: _manualStartTime);
-                                if (picked != null) setState(() => _manualStartTime = picked);
-                              },
-                            ),
-                          ),
-                          const SizedBox(width: 8),
-                          Expanded(
-                            child: OutlinedButton.icon(
-                              icon: const Icon(Icons.logout, size: 18),
-                              label: FittedBox(
-                                fit: BoxFit.scaleDown,
-                                child: Text('End: ${_formatTimeOfDay(_manualEndTime)}'),
-                              ),
-                              onPressed: () async {
-                                final picked = await showTimePicker(context: context, initialTime: _manualEndTime);
-                                if (picked != null) setState(() => _manualEndTime = picked);
-                              },
-                            ),
-                          ),
-                        ],
-                      ),
-                      const SizedBox(height: 8),
-                      Row(
-                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                        children: [
-                          const Text('Is this a Break?'),
-                          Switch(
-                            value: _manualIsBreak,
-                            activeColor: AppColors.primary,
-                            onChanged: (v) => setState(() => _manualIsBreak = v),
-                          ),
-                        ],
-                      ),
-                      const SizedBox(height: 12),
-                      SizedBox(
-                        width: double.infinity,
-                        child: ElevatedButton.icon(
-                          icon: const Icon(Icons.add),
-                          label: const Text('Append Slot to Schedule'),
-                          style: ElevatedButton.styleFrom(backgroundColor: AppColors.primary, foregroundColor: Colors.white),
-                          onPressed: _addManualSlot,
-                        ),
-                      )
                     ],
                   ),
                 ),

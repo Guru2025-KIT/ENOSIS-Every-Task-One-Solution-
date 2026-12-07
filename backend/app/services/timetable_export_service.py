@@ -65,7 +65,7 @@ def generate_timetable_excel(
         last_col_letter = openpyxl.utils.get_column_letter(num_cols)
         
         ws.merge_cells(f"A1:{last_col_letter}1")
-        ws["A1"] = college_name or "ENOSIS Engineering Institute"
+        ws["A1"] = college_name or ""
         ws["A1"].font = Font(name="Arial", size=15, bold=True, color="1E293B")
         ws["A1"].alignment = Alignment(horizontal="center", vertical="center")
 
@@ -270,7 +270,7 @@ def generate_timetable_pdf(
         first_page = False
 
         elements.extend([
-            Paragraph(college_name or "ENOSIS Engineering Institute", title_style),
+            Paragraph(college_name or "", title_style),
             Paragraph(f"Department of {department_name or 'Computer Science'} | {academic_year or '2026-2027'} ({semester or 'Odd'})", subtitle_style),
             Paragraph(f"Timetable View: {title}", view_style),
             Spacer(1, 8)

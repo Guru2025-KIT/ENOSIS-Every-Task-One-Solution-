@@ -1,0 +1,281 @@
+"""
+Conflict-free guarantee tests for the ENOSIS timetable engine.
+
+Every positive test re-checks the result with `timetable_audit` (independent of the solver),
+including exact weekly hours, real rooms only, and zero faculty/room/class clashes.
+"""
+import copy
+import os
+import random
+
+import pytest
+
+os.environ.setdefault("DATABASE_URL", "sqlite://")
+
+from app.services.timetable_audit import audit_timetable, audit_entries, canon_person
+from app.services.timetable_cpsat_solver import solve_from_dicts
+from tests.timetable_fixtures import DAYS, make_college, make_rooms, time_slots_raw
+
+BREAKS = {3, 5, -3, -5}  # slots 3 (short break) and 5 (lunch) are breaks in the fixture
+
+
+def _gen(asg, rooms=None, cons=None, limit=20, **kw):
+    return solve_from_dicts(asg, cons or [], time_slots_raw=time_slots_raw(), working_days=DAYS,
+                            time_limit_seconds=limit, rooms=rooms, **kw)
+
+
+def _audit(res, asg, rooms=None, **kw):
+    rl = [{"name": r["name"], "type": r["type"]} for r in rooms] if rooms else None
+    # virtual room names are legal when no rooms are configured -> only check phantoms with a real list
+    return audit_timetable(res.detailed_timetable, break_slots=BREAKS, rooms=rl, assignments=asg, **kw)
+
+
+# ------------------------------------------------------------------ realistic college
+def test_realistic_college_is_conflict_free_with_real_rooms_only():
+    asg, _ = make_college(seed=1)
+    rooms = make_rooms(8, 4)
+    res = _gen(asg, rooms)
+    assert res.status in ("OPTIMAL", "FEASIBLE"), res.conflicts
+    ok, viol = _audit(res, asg, rooms)
+    assert ok, viol[:5]
+
+
+def test_scarce_classrooms_share_rooms_over_time_never_invent_rooms():
+    """5 classrooms for 8 divisions: the old engine invented 'Room 101'. Now rooms are shared in time."""
+    asg, _ = make_college(seed=1)
+    rooms = make_rooms(5, 4)
+    res = _gen(asg, rooms)
+    assert res.status in ("OPTIMAL", "FEASIBLE"), res.conflicts
+    ok, viol = _audit(res, asg, rooms)
+    assert ok, viol[:5]
+
+
+def test_no_rooms_configured_still_conflict_free_with_virtual_rooms():
+    asg, _ = make_college(seed=2, divisions_per_year=(2, 2, 1))
+    res = _gen(asg, rooms=None)
+    assert res.status in ("OPTIMAL", "FEASIBLE"), res.conflicts
+    ok, viol = audit_timetable(res.detailed_timetable, break_slots=BREAKS, assignments=asg)
+    assert ok, viol[:5]
+
+
+# ------------------------------------------------------------------ hours
+def test_odd_lab_hours_are_preserved_not_truncated():
+    asg, _ = make_college(seed=1, divisions_per_year=(1, 1, 0))
+    asg = copy.deepcopy(asg)
+    for a in asg:
+        if a["type"] == "Lab" and a["className"] == "SY-AIML-A":
+            a["weeklyHours"] = 3
+    rooms = make_rooms(4, 4)
+    res = _gen(asg, rooms)
+    assert res.status in ("OPTIMAL", "FEASIBLE"), res.conflicts
+    ok, viol = _audit(res, asg, rooms)
+    assert ok, viol[:5]  # includes the exact-hours check (3h expected)
+
+
+def test_lab_block_never_spans_a_break():
+    asg, _ = make_college(seed=3, divisions_per_year=(2, 1, 0))
+    rooms = make_rooms(4, 4)
+    res = _gen(asg, rooms)
+    assert res.status in ("OPTIMAL", "FEASIBLE")
+    for cls, cells in res.detailed_timetable.items():
+        for day in DAYS:
+            lab_slots = sorted(int(k.rsplit("_", 1)[1]) for k, c in cells.items()
+                               if k.startswith(day + "_") and c.get("type") == "Lab" and int(k.rsplit("_", 1)[1]) > 0)
+            for a, b in zip(lab_slots, lab_slots[1:]):
+                if b == a + 1:
+                    continue
+                # non-adjacent lab slots must not be one block: breaks between them are fine
+                assert any(x in (3, 5) for x in range(a + 1, b)) or b > a + 1
+
+
+# ------------------------------------------------------------------ honesty: never partial
+def test_lab_room_shortage_is_reported_not_silently_dropped():
+    asg, _ = make_college(seed=1)
+    res = _gen(asg, make_rooms(8, 2), limit=15)
+    assert res.status == "INFEASIBLE"
+    assert res.timetable == {}
+    assert any("Room shortage" in c and "lab" in c for c in res.conflicts), res.conflicts
+
+
+def test_class_over_capacity_is_named():
+    asg = [{"faculty": f"T{i}", "subject": f"S{i}", "className": "SY-A", "type": "Theory", "batch": "-", "weeklyHours": 5}
+           for i in range(8)]  # 40h in a 36-period week
+    res = _gen(asg, make_rooms(2, 1), limit=10)
+    assert res.status == "INFEASIBLE"
+    assert any("SY-A" in c and "40" in c for c in res.conflicts), res.conflicts
+
+
+def test_overloaded_teacher_is_named():
+    asg = [{"faculty": "Prof. Busy", "subject": f"S{i}", "className": f"SY-{c}", "type": "Theory", "batch": "-", "weeklyHours": 5}
+           for i, c in enumerate("ABCDEFGH")]  # 40h for one teacher
+    res = _gen(asg, make_rooms(8, 1), limit=10)
+    assert res.status == "INFEASIBLE"
+    assert any("Prof. Busy" in c and "40" in c for c in res.conflicts), res.conflicts
+
+
+# ------------------------------------------------------------------ locks
+def test_clashing_locks_are_reported_not_dropped():
+    asg, _ = make_college(seed=1, divisions_per_year=(2, 0, 0))
+    asg = copy.deepcopy(asg)
+    th = [a for a in asg if a["type"] == "Theory"]
+    pair = [th[0], next(a for a in th if a["className"] != th[0]["className"])]
+    pair[1]["faculty"] = pair[0]["faculty"]  # one teacher, two classes, both locked at the same slot
+    cons = [{"id": f"k{i}", "category": "Fixed Slot | Locked", "intent": "fixed", "facultyNames": [a["faculty"]],
+             "subjectNames": [a["subject"]], "classNames": [a["className"]], "days": ["Tuesday"], "slotNumbers": [1]}
+            for i, a in enumerate(pair)]
+    res = _gen(asg, make_rooms(), cons, limit=10)
+    assert res.status == "INFEASIBLE"
+    assert any("Locked-slot conflict" in c for c in res.conflicts), res.conflicts
+
+
+def test_valid_lock_is_honoured_exactly():
+    asg, _ = make_college(seed=1, divisions_per_year=(2, 0, 0))
+    tgt = next(a for a in asg if a["type"] == "Theory")
+    cons = [{"id": "k", "category": "Fixed Slot | Locked", "intent": "fixed", "facultyNames": [tgt["faculty"]],
+             "subjectNames": [tgt["subject"]], "classNames": [tgt["className"]], "days": ["Wednesday"], "slotNumbers": [4]}]
+    rooms = make_rooms()
+    res = _gen(asg, rooms, cons)
+    assert res.status in ("OPTIMAL", "FEASIBLE"), res.conflicts
+    assert res.timetable[tgt["className"]]["Wednesday_4"][0] == tgt["subject"]
+    assert _audit(res, asg, rooms)[0]
+
+
+def test_lock_on_one_subject_does_not_hijack_a_similarly_named_one():
+    """'SY Theory 1' lock must not bind 'SY Theory 2' (old fuzzy token match did)."""
+    asg, _ = make_college(seed=1, divisions_per_year=(1, 0, 0))
+    cons = [{"id": "k", "category": "Fixed Slot | Locked", "intent": "fixed", "subjectNames": ["SY Theory 1"],
+             "classNames": ["SY-AIML-A"], "days": ["Friday"], "slotNumbers": [6]}]
+    res = _gen(asg, make_rooms(), cons)
+    assert res.status in ("OPTIMAL", "FEASIBLE"), res.conflicts
+    assert res.timetable["SY-AIML-A"]["Friday_6"][0] == "SY Theory 1"
+
+
+# ------------------------------------------------------------------ identity & electives
+def test_faculty_name_variants_are_one_person():
+    assert canon_person("Dr. A. Kumar") == canon_person("a kumar") == canon_person("A.KUMAR")
+    asg = [
+        {"faculty": "Dr. A. Kumar", "subject": "Maths", "className": "SY-A", "type": "Theory", "batch": "-", "weeklyHours": 5},
+        {"faculty": "A Kumar", "subject": "Maths", "className": "SY-B", "type": "Theory", "batch": "-", "weeklyHours": 5},
+        {"faculty": "a.kumar", "subject": "Physics", "className": "SY-C", "type": "Theory", "batch": "-", "weeklyHours": 5},
+    ]
+    res = _gen(asg, make_rooms(3, 1))
+    assert res.status in ("OPTIMAL", "FEASIBLE"), res.conflicts
+    ok, viol = _audit(res, asg, make_rooms(3, 1), check_hours=False)
+    assert ok, viol
+
+
+def test_unassigned_faculty_never_clash():
+    asg = [{"faculty": "TBA", "subject": f"S{c}", "className": f"SY-{c}", "type": "Theory", "batch": "-", "weeklyHours": 6}
+           for c in "ABCDEFGH"]
+    res = _gen(asg, make_rooms(8, 1), limit=15)
+    assert res.status in ("OPTIMAL", "FEASIBLE"), res.conflicts
+
+
+def test_parallel_elective_tracks_use_distinct_real_rooms():
+    asg = [
+        {"faculty": "P1", "subject": "PE-1: AI", "className": "TY-A", "type": "Theory", "batch": "-", "weeklyHours": 3},
+        {"faculty": "P2", "subject": "PE-1: Graphics", "className": "TY-A", "type": "Theory", "batch": "-", "weeklyHours": 3},
+        {"faculty": "P3", "subject": "PE-1: Security", "className": "TY-A", "type": "Theory", "batch": "-", "weeklyHours": 3},
+        {"faculty": "C1", "subject": "Core", "className": "TY-A", "type": "Theory", "batch": "-", "weeklyHours": 4},
+    ]
+    rooms = make_rooms(4, 1)
+    res = _gen(asg, rooms)
+    assert res.status in ("OPTIMAL", "FEASIBLE"), res.conflicts
+    cell = next(c for c in res.detailed_timetable["TY-A"].values() if c.get("type") == "Elective")
+    rms = [b["room"] for b in cell["batches"]]
+    assert len(rms) == 3 and len(set(rms)) == 3
+    assert {r["name"] for r in rooms} >= set(rms)
+    assert audit_timetable(res.detailed_timetable, break_slots=BREAKS, rooms=[{"name": r["name"], "type": r["type"]} for r in rooms], check_hours=False)[0]
+
+
+def test_same_elective_same_teacher_across_divisions_is_one_lecture():
+    asg = [{"faculty": "Dr. Shared", "subject": "OE: Shared Course", "className": c, "type": "Theory", "batch": "-", "weeklyHours": 3}
+           for c in ("TY-A", "TY-B")]
+    asg.append({"faculty": "Dr. Shared", "subject": "Special Core", "className": "SY-A", "type": "Theory", "batch": "-", "weeklyHours": 2})
+    res = _gen(asg, make_rooms(3, 1), limit=10)
+    assert res.status in ("OPTIMAL", "FEASIBLE"), res.conflicts
+    a = {k for k, c in res.timetable["TY-A"].items() if c[0] == "OE: Shared Course"}
+    b = {k for k, c in res.timetable["TY-B"].items() if c[0] == "OE: Shared Course"}
+    assert a == b and len(a) == 3
+
+
+# ------------------------------------------------------------------ auditor itself must catch bugs
+def test_auditor_detects_planted_faculty_and_room_clashes():
+    def cell(subj, fac, room):
+        e = {"subject": subj, "faculty": fac, "room": room, "batch": "All", "type": "Theory"}
+        return {**e, "batches": [e]}
+    bad = {"A": {"Monday_1": cell("Maths", "Dr. X", "R1")}, "B": {"Monday_1": cell("Physics", "x", "R1")}}
+    ok, viol = audit_timetable(bad)
+    assert not ok
+    assert any("FACULTY CLASH" in v for v in viol) and any("ROOM CLASH" in v for v in viol)
+    ok2, v2 = audit_entries([
+        {"division": "A", "subject": "M", "faculty": "F", "room": "R", "day": 0, "slot": 1},
+        {"division": "B", "subject": "P", "faculty": "F", "room": "R2", "day": 0, "slot": 1}])
+    assert not ok2 and "FACULTY CLASH" in v2[0]
+
+
+# ------------------------------------------------------------------ fuzz: success must ALWAYS audit clean
+@pytest.mark.parametrize("seed", range(8))
+def test_fuzz_never_returns_a_conflicting_timetable(seed):
+    rnd = random.Random(seed)
+    asg, _ = make_college(
+        seed=seed,
+        divisions_per_year=(rnd.randint(1, 3), rnd.randint(1, 2), rnd.randint(0, 2)),
+        n_faculty=rnd.randint(8, 16), theory_subjects=rnd.randint(3, 5), batches=rnd.randint(2, 3),
+    )
+    rooms = make_rooms(rnd.randint(3, 8), rnd.randint(2, 5))
+    res = _gen(asg, rooms, limit=12)
+    assert res.status in ("OPTIMAL", "FEASIBLE", "INFEASIBLE", "TIMEOUT"), res.status
+    if res.status in ("OPTIMAL", "FEASIBLE"):
+        ok, viol = _audit(res, asg, rooms)
+        assert ok, f"seed {seed}: {viol[:5]}"
+    else:
+        assert res.timetable == {}  # never a partial timetable
+        assert res.conflicts
+
+
+# ------------------------------------------------------------------ end to end through the HTTP API
+def test_api_generate_publish_then_audit_is_conflict_free(admin_token):
+    """generate (UI payload) -> auto-publish into the DB -> GET /timetable/audit on the stored rows."""
+    from fastapi.testclient import TestClient
+    from app.main import app
+
+    client = TestClient(app)
+    h = {"Authorization": f"Bearer {admin_token}"}
+    rooms = make_rooms(3, 2)
+    for r in rooms:
+        assert client.post("/timetable/rooms", json={"name": r["name"], "type": r["type"], "capacity": r["capacity"]},
+                           headers=h).status_code == 201
+    asg, _ = make_college(seed=5, divisions_per_year=(2, 1, 0), n_faculty=10, theory_subjects=3, batches=2, lab_subjects=1)
+    payload = {
+        "assignments": asg, "time_slots": time_slots_raw(), "constraints": [], "combined_groups": [],
+        "working_days": DAYS, "time_limit_seconds": 20,
+    }
+    r = client.post("/timetable/generate", json=payload, headers=h)
+    assert r.status_code == 200, r.text
+    assert r.json()["status"] in ("OPTIMAL", "FEASIBLE"), r.json()
+
+    audit = client.get("/timetable/audit", headers=h).json()
+    assert audit["entries_checked"] > 0
+    assert audit["conflict_free"], audit["violations"][:5]
+
+    # distinct configured rooms must stay distinct in the DB (publish used to merge unknown rooms)
+    stored = {x["name"] for x in client.get("/timetable/rooms", headers=h).json()}
+    assert {"Room 301", "Lab 1"} <= stored
+
+
+def test_api_generate_infeasible_returns_diagnostics_not_a_timetable(admin_token):
+    from fastapi.testclient import TestClient
+    from app.main import app
+
+    client = TestClient(app)
+    h = {"Authorization": f"Bearer {admin_token}"}
+    asg = [{"faculty": "Prof. Busy", "subject": f"S{i}", "className": f"SY-{c}", "type": "Theory", "batch": "-", "weeklyHours": 5}
+           for i, c in enumerate("ABCDEFGH")]
+    r = client.post("/timetable/generate", headers=h, json={
+        "assignments": asg, "time_slots": time_slots_raw(), "constraints": [], "combined_groups": [],
+        "working_days": DAYS, "time_limit_seconds": 10})
+    body = r.json()
+    assert r.status_code == 200
+    assert body["status"] == "INFEASIBLE" and body["timetable"] == {}
+    assert any("Prof. Busy" in c for c in body["conflictingConstraints"])

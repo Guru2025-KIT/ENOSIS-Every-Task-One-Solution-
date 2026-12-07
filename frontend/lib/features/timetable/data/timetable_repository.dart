@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import '../../../core/network/api_client.dart';
+import '../models/time_slot.dart';
 
 
 /// Room Data Model with full attributes
@@ -83,6 +84,74 @@ class FacultyOption {
       );
 }
 
+
+String _fmtClock(int totalMins) {
+  final h = (totalMins ~/ 60) % 24;
+  final m = totalMins % 60;
+  final period = h >= 12 ? 'PM' : 'AM';
+  final h12 = h % 12 == 0 ? 12 : h % 12;
+  return '${h12.toString().padLeft(2, '0')}:${m.toString().padLeft(2, '0')} $period';
+}
+
+int _parseHm(String v, int fallback) {
+  final p = v.split(':');
+  if (p.length < 2) return fallback;
+  return (int.tryParse(p[0]) ?? fallback ~/ 60) * 60 + (int.tryParse(p[1]) ?? 0);
+}
+
+extension ScheduleSlotBuilder on ScheduleConfigModel {
+  /// Builds the day structure from the config: teaching slots of
+  /// `lectureDurationMinutes`, with EVERY configured break rule inserted after
+  /// its N-th teaching slot. One source of truth for the screen preview and
+  /// for the payload sent to the solver.
+  List<TimeSlot> buildTimeSlots() {
+    final slots = <TimeSlot>[];
+    final end = _parseHm(endTime, 17 * 60);
+    var cur = _parseHm(startTime, 9 * 60);
+    final rules = allBreakRules;
+    var lec = 1;
+    final dur = lectureDurationMinutes > 0 ? lectureDurationMinutes : 50;
+    while (cur < end) {
+      for (final r in rules.where((r) => r.afterLectures + 1 == lec)) {
+        if (slots.isEmpty || slots.last.isBreak) continue;
+        var bEnd = cur + r.durationMinutes;
+        if (bEnd > end) bEnd = end;
+        slots.add(TimeSlot(lectureNumber: 0, startTime: _fmtClock(cur), endTime: _fmtClock(bEnd), isBreak: true, label: r.label));
+        cur = bEnd;
+      }
+      if (cur >= end) break;
+      var lEnd = cur + dur;
+      if (lEnd > end) lEnd = end;
+      slots.add(TimeSlot(lectureNumber: lec, startTime: _fmtClock(cur), endTime: _fmtClock(lEnd), isBreak: false));
+      cur = lEnd;
+      lec++;
+    }
+    return slots;
+  }
+}
+
+/// One configurable break: inserted after `afterLectures` teaching slots.
+/// Any number of these can be defined (tea, lunch, snack, prayer, ...).
+class BreakRule {
+  final int afterLectures;
+  final int durationMinutes;
+  final String label;
+  const BreakRule({required this.afterLectures, required this.durationMinutes, this.label = 'Break'});
+
+  /// Serialised as "after:minutes:label" so it fits the existing
+  /// `break_labels` JSON column (no database migration needed).
+  String encode() => '$afterLectures:$durationMinutes:${label.replaceAll(RegExp(r'[|:]'), ' ')}';
+
+  static BreakRule? decode(String raw) {
+    final p = raw.split(':');
+    if (p.length < 2) return null;
+    final a = int.tryParse(p[0]);
+    final d = int.tryParse(p[1]);
+    if (a == null || d == null || a < 1 || d < 1) return null;
+    return BreakRule(afterLectures: a, durationMinutes: d, label: p.length > 2 && p[2].trim().isNotEmpty ? p.sublist(2).join(':').trim() : 'Break');
+  }
+}
+
 class ScheduleConfigModel {
   final int workingDays;
   final List<String> dayNames;
@@ -108,6 +177,8 @@ class ScheduleConfigModel {
   final String hodName;
   final int timeLimitSeconds;
   final int? maxLecturesPerDayPerFaculty;
+  /// Additional breaks beyond Break 1 / Lunch (user-defined, unlimited).
+  final List<BreakRule> extraBreaks;
 
   ScheduleConfigModel({
     required this.workingDays,
@@ -134,7 +205,20 @@ class ScheduleConfigModel {
     this.hodName = '',
     this.timeLimitSeconds = 30,
     this.maxLecturesPerDayPerFaculty,
+    this.extraBreaks = const [],
   });
+
+  static List<BreakRule> _decodeExtraBreaks(dynamic raw) {
+    if (raw is! String || raw.trim().isEmpty) return const [];
+    return raw.split('|').map(BreakRule.decode).whereType<BreakRule>().toList();
+  }
+
+  /// Every break rule (Break 1, Lunch and all user-added ones) in one list.
+  List<BreakRule> get allBreakRules => [
+        if (break1Enabled) BreakRule(afterLectures: break1AfterLectures, durationMinutes: break1DurationMinutes, label: 'Short Break'),
+        if (break2Enabled) BreakRule(afterLectures: break2AfterLectures, durationMinutes: break2DurationMinutes, label: 'Lunch Break'),
+        ...extraBreaks,
+      ];
 
   factory ScheduleConfigModel.fromJson(Map<String, dynamic> json) {
     return ScheduleConfigModel(
@@ -154,7 +238,7 @@ class ScheduleConfigModel {
       break2AfterLectures: json['break2_after_lectures'] as int? ?? 5,
       break2DurationMinutes: json['break2_duration_minutes'] as int? ?? 30,
       breakSlots: (json['break_slots'] as List?)?.cast<int>() ?? [],
-      breakLabels: (json['break_labels'] as Map?)?.cast<String, String>() ?? {},
+      breakLabels: ((json['break_labels'] as Map?) ?? {}).map((k, v) => MapEntry(k.toString(), v.toString())),
       collegeName: json['college_name'] as String? ?? '',
       departmentName: json['department_name'] as String? ?? '',
       academicYear: json['academic_year'] as String? ?? '',
@@ -162,6 +246,7 @@ class ScheduleConfigModel {
       hodName: json['hod_name'] as String? ?? '',
       timeLimitSeconds: json['time_limit_seconds'] as int? ?? 30,
       maxLecturesPerDayPerFaculty: json['max_lectures_per_day_per_faculty'] as int?,
+      extraBreaks: _decodeExtraBreaks((json['break_labels'] as Map?)?['extra_breaks']),
     );
   }
 
@@ -182,7 +267,10 @@ class ScheduleConfigModel {
         'break2_after_lectures': break2AfterLectures,
         'break2_duration_minutes': break2DurationMinutes,
         'break_slots': breakSlots,
-        'break_labels': breakLabels,
+        'break_labels': {
+          ...breakLabels,
+          if (extraBreaks.isNotEmpty) 'extra_breaks': extraBreaks.map((b) => b.encode()).join('|'),
+        },
         'college_name': collegeName,
         'department_name': departmentName,
         'academic_year': academicYear,
@@ -482,8 +570,16 @@ class TimetableRepository {
     Map<String, dynamic>? gridData,
     bool allClasses = false,
     Map<String, dynamic>? multiGridData,
+    Map<String, String>? header,
+    Map<String, String>? classTeachers,
+    List<Map<String, String>>? signatures,
+    List<String>? classes,
   }) async {
     final response = await ApiClient.postJson('/timetable/export/pdf', {
+      if (header != null) 'header': header,
+      if (classTeachers != null) 'class_teachers': classTeachers,
+      if (signatures != null) 'signatures': signatures,
+      if (classes != null) 'classes': classes,
       'view_title': viewTitle,
       'view_type': viewType,
       'target': target,

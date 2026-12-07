@@ -166,6 +166,12 @@ class TimetableProvider extends ChangeNotifier {
     _recomputeTimeSlots();
   }
 
+  void removeSlotAt(int index) {
+    if (index < 0 || index >= _timeSlots.length) return;
+    _timeSlots.removeAt(index);
+    _recomputeTimeSlots();
+  }
+
   void removeManualSlot(int lectureNumber) {
     _timeSlots.removeWhere((s) => s.lectureNumber == lectureNumber);
     _recomputeTimeSlots();
@@ -189,6 +195,7 @@ class TimetableProvider extends ChangeNotifier {
           startTime: s.startTime,
           endTime: s.endTime,
           isBreak: true,
+          label: s.label,
         ));
       } else {
         newList.add(TimeSlot(
@@ -249,67 +256,8 @@ class TimetableProvider extends ChangeNotifier {
 
   void _generateTimeSlotsFromConfig() {
     if (_scheduleConfig == null) return;
-    final cfg = _scheduleConfig!;
-    final slots = <TimeSlot>[];
-    
-    final parts = cfg.startTime.split(':');
-    int startMins = (int.tryParse(parts[0]) ?? 9) * 60 + (parts.length > 1 ? (int.tryParse(parts[1]) ?? 0) : 0);
-    
-    final endParts = cfg.endTime.split(':');
-    int endMins = (int.tryParse(endParts[0]) ?? 17) * 60 + (endParts.length > 1 ? (int.tryParse(endParts[1]) ?? 0) : 0);
-
-    int currentMins = startMins;
-    int lectureNum = 1;
-
-    // ✅ AUTO-CALCULATE: Loop until we reach the college end time (e.g., 5:00 PM)
-    while (currentMins < endMins) {
-      // Check Break 1
-      if (cfg.break1Enabled && lectureNum == cfg.break1AfterLectures + 1 && slots.isNotEmpty && !slots.last.isBreak) {
-        int bEndMins = currentMins + cfg.break1DurationMinutes;
-        if (bEndMins > endMins) bEndMins = endMins;
-        slots.add(TimeSlot(
-          lectureNumber: 0,
-          startTime: _formatMins(currentMins),
-          endTime: _formatMins(bEndMins),
-          isBreak: true,
-        ));
-        currentMins = bEndMins;
-        if (currentMins >= endMins) break;
-      }
-
-      // Check Break 2 (Lunch)
-      if (cfg.break2Enabled && lectureNum == cfg.break2AfterLectures + 1 && slots.isNotEmpty && !slots.last.isBreak) {
-        int bEndMins = currentMins + cfg.break2DurationMinutes;
-        if (bEndMins > endMins) bEndMins = endMins;
-        slots.add(TimeSlot(
-          lectureNumber: 0,
-          startTime: _formatMins(currentMins),
-          endTime: _formatMins(bEndMins),
-          isBreak: true,
-        ));
-        currentMins = bEndMins;
-        if (currentMins >= endMins) break;
-      }
-
-      // Regular lecture slot
-      int lecEndMins = currentMins + cfg.lectureDurationMinutes;
-      if (lecEndMins > endMins) lecEndMins = endMins; // Truncate to exact end time
-      
-      slots.add(TimeSlot(
-        lectureNumber: lectureNum,
-        startTime: _formatMins(currentMins),
-        endTime: _formatMins(lecEndMins),
-        isBreak: false,
-      ));
-      
-      currentMins = lecEndMins;
-      lectureNum++;
-      
-      // Safety break to prevent infinite loops if duration is 0
-      if (cfg.lectureDurationMinutes <= 0) break;
-    }
-
-    _timeSlots = slots;
+    // Single source of truth: includes Break 1, Lunch and all user-added breaks.
+    _timeSlots = _scheduleConfig!.buildTimeSlots();
   }
 
   String _formatMins(int totalMins) {
@@ -742,6 +690,7 @@ class TimetableProvider extends ChangeNotifier {
         'end_time': s.endTime,
         'isBreak': s.isBreak,
         'is_break': s.isBreak,
+        'label': s.label,
       }).toList();
 
       final constraintsPayload = _constraints.map((c) => {
@@ -1203,8 +1152,16 @@ class TimetableProvider extends ChangeNotifier {
     Map<String, dynamic>? gridData,
     bool allClasses = false,
     Map<String, dynamic>? multiGridData,
+    Map<String, String>? header,
+    Map<String, String>? classTeachers,
+    List<Map<String, String>>? signatures,
+    List<String>? classes,
   }) {
     return _repository.exportPdf(
+      header: header,
+      classTeachers: classTeachers,
+      signatures: signatures,
+      classes: classes,
       viewTitle: viewTitle,
       viewType: viewType,
       target: target,

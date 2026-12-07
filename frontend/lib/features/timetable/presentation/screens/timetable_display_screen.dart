@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import 'package:universal_html/html.dart' as html;
 import '../../providers/timetable_provider.dart';
+import '../widgets/timetable_export_dialog.dart';
 import '../../../../core/auth/auth_session.dart';
 
 class TimetableDisplayScreen extends StatefulWidget {
@@ -17,6 +18,10 @@ class _TimetableDisplayScreenState extends State<TimetableDisplayScreen> with Si
   late TabController _tabController;
   final ScrollController _displayScrollController = ScrollController();
   String? _selectedTarget;
+  // grids of the other tabs, refreshed on every build so exports use the grid being viewed
+  Map<String, Map<String, List<String>>> _facultyGrids = {};
+  Map<String, Map<String, List<String>>> _roomGrids = {};
+  Map<String, Map<String, List<String>>> _labGrids = {};
   bool _isExporting = false;
   bool _isSavingPublished = false;
   bool _hasUnsavedChanges = false;
@@ -101,9 +106,45 @@ class _TimetableDisplayScreenState extends State<TimetableDisplayScreen> with Si
     }
   }
 
+  Map<String, Map<String, List<String>>> _gridsForView(TimetableProvider provider, String viewKind) {
+    switch (viewKind) {
+      case 'faculty':
+        return _facultyGrids;
+      case 'room':
+        return _roomGrids;
+      case 'lab':
+        return _labGrids;
+      default:
+        return provider.publishedTimetable.isNotEmpty ? provider.publishedTimetable : provider.generatedTimetable;
+    }
+  }
+
   Future<void> _handleExport(String format, {bool downloadAll = false}) async {
-    setState(() => _isExporting = true);
     final provider = context.read<TimetableProvider>();
+    ExportOptions? pdfOptions;
+    if (format == 'pdf') {
+      // Preview + edit heading / class teachers / signatures BEFORE the PDF is produced.
+      final viewKind = _getViewTypeForCurrentTab();
+      final src = _gridsForView(provider, viewKind);
+      final cfg = provider.scheduleConfig;
+      pdfOptions = await showTimetableExportDialog(
+        context,
+        grids: src,
+        days: provider.days,
+        slots: provider.timeSlots,
+        viewType: viewKind == 'lab' ? 'room' : viewKind,
+        initialTarget: _selectedTarget ?? (src.isNotEmpty ? src.keys.first : ''),
+        allClasses: downloadAll,
+        defaults: {
+          'institute': cfg?.collegeName ?? '',
+          'department': cfg?.departmentName ?? '',
+          'academic_year': cfg?.academicYear ?? '',
+          'semester': cfg?.semester ?? '',
+        },
+      );
+      if (pdfOptions == null) return; // cancelled
+    }
+    setState(() => _isExporting = true);
     final viewType = _getViewTypeForCurrentTab();
     final targetName = _selectedTarget ?? "All";
     final viewTitle = downloadAll ? 'All Classes Master Timetable' : '${viewType.toUpperCase()} View - $targetName';
@@ -114,9 +155,9 @@ class _TimetableDisplayScreenState extends State<TimetableDisplayScreen> with Si
       'start_time': s.startTime,
       'end_time': s.endTime,
       'is_break': s.isBreak,
-      'label': s.isBreak ? 'Break' : 'Slot ${s.lectureNumber}'
+      'label': s.isBreak ? (s.label.isNotEmpty ? s.label : 'Break') : 'Slot ${s.lectureNumber}'
     }).toList();
-    final source = provider.publishedTimetable.isNotEmpty ? provider.publishedTimetable : provider.generatedTimetable;
+    final source = _gridsForView(provider, viewType);
     final Map<String, List<String>>? rawGrid = (_selectedTarget != null && source.containsKey(_selectedTarget))
         ? source[_selectedTarget]
         : (source.isNotEmpty ? source.values.first : null);
@@ -127,13 +168,18 @@ class _TimetableDisplayScreenState extends State<TimetableDisplayScreen> with Si
       final List<int> bytes = format == 'pdf'
           ? await provider.exportPdf(
               viewTitle: viewTitle,
-              viewType: viewType,
+              viewType: viewType == 'lab' ? 'room' : viewType,
               target: downloadAll ? 'ALL' : (_selectedTarget ?? ''),
               days: days,
               timeSlots: timeSlots,
               gridData: downloadAll ? null : gridData,
               allClasses: downloadAll,
-              multiGridData: multiGrid,
+              // always send every grid: needed to recognise combined lectures shared by several classes
+              multiGridData: Map<String, dynamic>.from(source),
+              header: pdfOptions?.header,
+              classTeachers: pdfOptions?.classTeachers,
+              signatures: pdfOptions?.signatures,
+              classes: pdfOptions?.classes,
             )
           : await provider.exportExcel(
               viewTitle: viewTitle,
@@ -1632,6 +1678,9 @@ class _TimetableDisplayScreenState extends State<TimetableDisplayScreen> with Si
       }
     }
 
+    _facultyGrids = facultyMap;
+    _roomGrids = roomMap;
+    _labGrids = labMap;
     return Scaffold(
       backgroundColor: const Color(0xFFF8FAFC),
       appBar: AppBar(
