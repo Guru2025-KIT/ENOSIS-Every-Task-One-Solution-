@@ -4,6 +4,8 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import 'package:universal_html/html.dart' as html;
 import '../../providers/timetable_provider.dart';
+import '../widgets/timetable_export_dialog.dart';
+import '../../../../core/auth/auth_session.dart';
 
 class TimetableDisplayScreen extends StatefulWidget {
   const TimetableDisplayScreen({super.key});
@@ -16,6 +18,10 @@ class _TimetableDisplayScreenState extends State<TimetableDisplayScreen> with Si
   late TabController _tabController;
   final ScrollController _displayScrollController = ScrollController();
   String? _selectedTarget;
+  // grids of the other tabs, refreshed on every build so exports use the grid being viewed
+  Map<String, Map<String, List<String>>> _facultyGrids = {};
+  Map<String, Map<String, List<String>>> _roomGrids = {};
+  Map<String, Map<String, List<String>>> _labGrids = {};
   bool _isExporting = false;
   bool _isSavingPublished = false;
   bool _hasUnsavedChanges = false;
@@ -100,9 +106,45 @@ class _TimetableDisplayScreenState extends State<TimetableDisplayScreen> with Si
     }
   }
 
+  Map<String, Map<String, List<String>>> _gridsForView(TimetableProvider provider, String viewKind) {
+    switch (viewKind) {
+      case 'faculty':
+        return _facultyGrids;
+      case 'room':
+        return _roomGrids;
+      case 'lab':
+        return _labGrids;
+      default:
+        return provider.publishedTimetable.isNotEmpty ? provider.publishedTimetable : provider.generatedTimetable;
+    }
+  }
+
   Future<void> _handleExport(String format, {bool downloadAll = false}) async {
-    setState(() => _isExporting = true);
     final provider = context.read<TimetableProvider>();
+    ExportOptions? pdfOptions;
+    if (format == 'pdf') {
+      // Preview + edit heading / class teachers / signatures BEFORE the PDF is produced.
+      final viewKind = _getViewTypeForCurrentTab();
+      final src = _gridsForView(provider, viewKind);
+      final cfg = provider.scheduleConfig;
+      pdfOptions = await showTimetableExportDialog(
+        context,
+        grids: src,
+        days: provider.days,
+        slots: provider.timeSlots,
+        viewType: viewKind == 'lab' ? 'room' : viewKind,
+        initialTarget: _selectedTarget ?? (src.isNotEmpty ? src.keys.first : ''),
+        allClasses: downloadAll,
+        defaults: {
+          'institute': cfg?.collegeName ?? '',
+          'department': cfg?.departmentName ?? '',
+          'academic_year': cfg?.academicYear ?? '',
+          'semester': cfg?.semester ?? '',
+        },
+      );
+      if (pdfOptions == null) return; // cancelled
+    }
+    setState(() => _isExporting = true);
     final viewType = _getViewTypeForCurrentTab();
     final targetName = _selectedTarget ?? "All";
     final viewTitle = downloadAll ? 'All Classes Master Timetable' : '${viewType.toUpperCase()} View - $targetName';
@@ -113,9 +155,9 @@ class _TimetableDisplayScreenState extends State<TimetableDisplayScreen> with Si
       'start_time': s.startTime,
       'end_time': s.endTime,
       'is_break': s.isBreak,
-      'label': s.isBreak ? 'Break' : 'Slot ${s.lectureNumber}'
+      'label': s.isBreak ? (s.label.isNotEmpty ? s.label : 'Break') : 'Slot ${s.lectureNumber}'
     }).toList();
-    final source = provider.publishedTimetable.isNotEmpty ? provider.publishedTimetable : provider.generatedTimetable;
+    final source = _gridsForView(provider, viewType);
     final Map<String, List<String>>? rawGrid = (_selectedTarget != null && source.containsKey(_selectedTarget))
         ? source[_selectedTarget]
         : (source.isNotEmpty ? source.values.first : null);
@@ -126,13 +168,18 @@ class _TimetableDisplayScreenState extends State<TimetableDisplayScreen> with Si
       final List<int> bytes = format == 'pdf'
           ? await provider.exportPdf(
               viewTitle: viewTitle,
-              viewType: viewType,
+              viewType: viewType == 'lab' ? 'room' : viewType,
               target: downloadAll ? 'ALL' : (_selectedTarget ?? ''),
               days: days,
               timeSlots: timeSlots,
               gridData: downloadAll ? null : gridData,
               allClasses: downloadAll,
-              multiGridData: multiGrid,
+              // always send every grid: needed to recognise combined lectures shared by several classes
+              multiGridData: Map<String, dynamic>.from(source),
+              header: pdfOptions?.header,
+              classTeachers: pdfOptions?.classTeachers,
+              signatures: pdfOptions?.signatures,
+              classes: pdfOptions?.classes,
             )
           : await provider.exportExcel(
               viewTitle: viewTitle,
@@ -209,7 +256,18 @@ class _TimetableDisplayScreenState extends State<TimetableDisplayScreen> with Si
     }
 
     final keys = timetableData.keys.toList()..sort();
-    final activeKey = _selectedTarget ?? keys.first;
+    String? defaultKey;
+    if (_tabController.index == 1 && AuthSession.fullName != null && AuthSession.fullName!.trim().isNotEmpty) {
+      final userFacName = AuthSession.fullName!.trim().toLowerCase();
+      for (final k in keys) {
+        final kClean = k.trim().toLowerCase();
+        if (kClean == userFacName || kClean.contains(userFacName) || userFacName.contains(kClean)) {
+          defaultKey = k;
+          break;
+        }
+      }
+    }
+    final activeKey = _selectedTarget ?? defaultKey ?? (keys.isNotEmpty ? keys.first : '');
     final grid = timetableData[activeKey] ?? {};
 
     return Column(
@@ -223,21 +281,28 @@ class _TimetableDisplayScreenState extends State<TimetableDisplayScreen> with Si
               borderRadius: BorderRadius.circular(10),
               border: Border.all(color: const Color(0xFF6366F1), width: 1.5),
             ),
-            child: Row(
+            child: Wrap(
+              spacing: 10,
+              runSpacing: 8,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              alignment: WrapAlignment.spaceBetween,
               children: [
-                const Icon(Icons.edit_calendar_outlined, color: Color(0xFF818CF8), size: 20),
-                const SizedBox(width: 10),
-                const Expanded(
-                  child: Text(
-                    'You have modified published slots (added/rearranged/edited lectures).',
-                    style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 12.5),
-                  ),
+                const Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(Icons.edit_calendar_outlined, color: Color(0xFF818CF8), size: 20),
+                    SizedBox(width: 8),
+                    Text(
+                      'Modified published slots detected.',
+                      style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 12.5),
+                    ),
+                  ],
                 ),
                 ElevatedButton.icon(
                   icon: _isSavingPublished
                       ? const SizedBox(width: 12, height: 12, child: CircularProgressIndicator(color: Colors.white, strokeWidth: 2))
                       : const Icon(Icons.save_rounded, size: 14),
-                  label: const Text('Save Changes to Server 💾', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 11)),
+                  label: const Text('Save Changes 💾', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 11)),
                   style: ElevatedButton.styleFrom(
                     backgroundColor: const Color(0xFF4F46E5),
                     foregroundColor: Colors.white,
@@ -292,11 +357,11 @@ class _TimetableDisplayScreenState extends State<TimetableDisplayScreen> with Si
               const SizedBox(width: 10),
               ElevatedButton.icon(
                 icon: const Icon(Icons.add_circle_outline, size: 16),
-                label: const Text('Add / Fill Lecture', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13)),
+                label: const Text('Add Lecture', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12.5)),
                 style: ElevatedButton.styleFrom(
                   backgroundColor: const Color(0xFF4F46E5),
                   foregroundColor: Colors.white,
-                  padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 14),
+                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
                   shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
                   elevation: 1,
                 ),
@@ -774,9 +839,11 @@ class _TimetableDisplayScreenState extends State<TimetableDisplayScreen> with Si
                 ],
               ),
               content: SingleChildScrollView(
-                child: SizedBox(
-                  width: 460,
-                  child: Column(
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 460),
+                  child: SizedBox(
+                    width: double.maxFinite,
+                    child: Column(
                     mainAxisSize: MainAxisSize.min,
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
@@ -1014,6 +1081,7 @@ class _TimetableDisplayScreenState extends State<TimetableDisplayScreen> with Si
                   ),
                 ),
               ),
+            ),
               actions: [
                 if (initialSubject.isNotEmpty && initialSubject != 'Free')
                   TextButton.icon(
@@ -1577,36 +1645,42 @@ class _TimetableDisplayScreenState extends State<TimetableDisplayScreen> with Si
         final rawRm = cell.length > 2 ? cell[2] : '';
         final rawBatch = cell.length > 3 ? cell[3] : '';
 
-        // Map Faculty
-        if (rawFac.isNotEmpty) {
-          final facs = rawFac.split(' | ');
-          for (final f in facs) {
-            final fTrim = f.trim();
-            if (fTrim.isEmpty) continue;
-            facultyMap.putIfAbsent(fTrim, () => {});
-            facultyMap[fTrim]![slotKey] = [rawSubj, className, rawRm, rawBatch];
-          }
-        }
+        final subjs = rawSubj.split(' | ');
+        final facs = rawFac.split(' | ');
+        final rms = rawRm.split(' | ');
+        final batches = rawBatch.split(' | ');
+        final int trackCount = [subjs.length, facs.length, rms.length, batches.length].reduce((curr, next) => curr > next ? curr : next);
 
-        // Map Room / Lab
-        if (rawRm.isNotEmpty) {
-          final rms = rawRm.split(' | ');
-          for (final r in rms) {
-            final rTrim = r.trim();
-            if (rTrim.isEmpty) continue;
-            final isLab = rTrim.toLowerCase().contains('lab') || rawSubj.toLowerCase().contains('lab');
+        for (int i = 0; i < trackCount; i++) {
+          final thisSubj = i < subjs.length ? subjs[i].trim() : subjs.first.trim();
+          final thisFac = i < facs.length ? facs[i].trim() : (facs.isNotEmpty ? facs.first.trim() : '');
+          final thisRm = i < rms.length ? rms[i].trim() : (rms.isNotEmpty ? rms.first.trim() : '');
+          final thisBatch = i < batches.length ? batches[i].trim() : (batches.isNotEmpty ? batches.first.trim() : '');
+
+          // Map Faculty View
+          if (thisFac.isNotEmpty && thisFac != 'Unknown') {
+            facultyMap.putIfAbsent(thisFac, () => {});
+            facultyMap[thisFac]![slotKey] = [thisSubj, className, thisRm, thisBatch];
+          }
+
+          // Map Room & Lab Views
+          if (thisRm.isNotEmpty) {
+            final isLab = thisRm.toLowerCase().contains('lab') || thisSubj.toLowerCase().contains('lab');
             if (isLab) {
-              labMap.putIfAbsent(rTrim, () => {});
-              labMap[rTrim]![slotKey] = [rawSubj, rawFac, className, rawBatch];
+              labMap.putIfAbsent(thisRm, () => {});
+              labMap[thisRm]![slotKey] = [thisSubj, thisFac, className, thisBatch];
             } else {
-              roomMap.putIfAbsent(rTrim, () => {});
-              roomMap[rTrim]![slotKey] = [rawSubj, rawFac, className, rawBatch];
+              roomMap.putIfAbsent(thisRm, () => {});
+              roomMap[thisRm]![slotKey] = [thisSubj, thisFac, className, thisBatch];
             }
           }
         }
       }
     }
 
+    _facultyGrids = facultyMap;
+    _roomGrids = roomMap;
+    _labGrids = labMap;
     return Scaffold(
       backgroundColor: const Color(0xFFF8FAFC),
       appBar: AppBar(
@@ -1617,9 +1691,12 @@ class _TimetableDisplayScreenState extends State<TimetableDisplayScreen> with Si
           children: [
             Icon(Icons.calendar_month_outlined, color: Color(0xFF818CF8), size: 22),
             SizedBox(width: 8),
-            Text(
-              'Master Timetable Explorer',
-              style: TextStyle(fontWeight: FontWeight.w800, fontSize: 16, color: Colors.white),
+            Flexible(
+              child: Text(
+                'Master Timetable Explorer',
+                style: TextStyle(fontWeight: FontWeight.w800, fontSize: 16, color: Colors.white),
+                overflow: TextOverflow.ellipsis,
+              ),
             ),
           ],
         ),
@@ -1683,6 +1760,8 @@ class _TimetableDisplayScreenState extends State<TimetableDisplayScreen> with Si
         ],
         bottom: TabBar(
           controller: _tabController,
+          isScrollable: true,
+          tabAlignment: TabAlignment.start,
           indicatorColor: const Color(0xFF6366F1),
           indicatorWeight: 3,
           labelColor: Colors.white,
