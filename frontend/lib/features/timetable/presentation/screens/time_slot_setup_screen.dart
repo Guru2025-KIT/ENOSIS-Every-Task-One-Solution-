@@ -130,7 +130,9 @@ class _TimeSlotSetupScreenState extends State<TimeSlotSetupScreen> {
   ScheduleConfigModel _draftConfig() {
     final lec = int.tryParse(_lectureDurationController.text) ?? _lectureDurationMinutes;
     final lab = int.tryParse(_labDurationController.text) ?? _labDurationMinutes;
-    final days = _selectedDays.isNotEmpty ? _selectedDays.toList() : ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+    final days = _selectedDays.isNotEmpty
+        ? _allDays.where(_selectedDays.contains).toList() // always Monday -> Sunday, whatever order they were ticked in
+        : ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
     final tmp = ScheduleConfigModel(
       workingDays: days.length,
       dayNames: days,

@@ -62,7 +62,7 @@ class TimetableProvider extends ChangeNotifier {
   List<String> get divisions => classesAndBatches;
   List<String> get days {
     if (_scheduleConfig != null && _scheduleConfig!.dayNames.isNotEmpty) {
-      return _scheduleConfig!.dayNames;
+      return sortWeekdays(_scheduleConfig!.dayNames);
     }
     return const ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
   }
@@ -85,12 +85,77 @@ class TimetableProvider extends ChangeNotifier {
       _scheduleConfig = await _repository.fetchScheduleConfig();
       _roomModels = await _repository.fetchRooms();
       _generateTimeSlotsFromConfig();
+      // ✅ CRITICAL FIX: Load teaching assignments so Step 4 workbench can show subjects
+      if (_assignments.isEmpty) {
+        await _fetchAssignmentsFromBackend();
+      }
+      await fetchSavedConstraints();
       await fetchPublishedTimetable();
     } catch (e) {
       debugPrint('Error initializing timetable provider: $e');
     } finally {
       _isLoading = false;
       notifyListeners();
+    }
+  }
+
+  /// Fetches all teaching assignments from the backend workload sheet
+  /// and populates _assignments so the Step 4 workbench can display subjects.
+  Future<void> _fetchAssignmentsFromBackend() async {
+    try {
+      final rawList = await _repository.fetchAssignments();
+      final loaded = <TeachingAssignment>[];
+      for (final raw in rawList) {
+        if (raw is! Map) continue;
+        final m = Map<String, dynamic>.from(raw);
+        final faculty = (m['faculty_name'] ?? m['facultyName'] ?? 'Faculty').toString().trim();
+        final subject = (m['subject_name'] ?? m['subjectName'] ?? '').toString().trim();
+        final code = (m['subject_code'] ?? m['subjectCode'] ?? '').toString().trim();
+        final rawClass = (m['class_name'] ?? m['className'] ?? m['division_name'] ?? '').toString().trim();
+        final className = rawClass.isEmpty ? 'All' : rawClass;
+        final batch = (m['batch'] ?? '-').toString().trim();
+        final type = (m['type'] ?? 'Theory').toString().trim();
+        final hours = int.tryParse((m['weekly_hours'] ?? m['weeklyHours'] ?? 3).toString()) ?? 3;
+        final jointId = (m['joint_group_id'] ?? '').toString().trim();
+        final rawCat = (m['category'] ?? '').toString().trim().toLowerCase();
+
+        if (subject.isEmpty) continue;
+
+        loaded.add(TeachingAssignment(
+          facultyName: faculty.isEmpty ? 'Faculty' : faculty,
+          subjectName: subject,
+          subjectCode: code.isEmpty ? subject.toUpperCase() : code,
+          className: className,
+          batch: batch.isEmpty ? '-' : batch,
+          weeklyHours: hours,
+          type: type,
+          jointGroupId: jointId,
+        ));
+
+        // Auto-classify based on category payload or subject name keywords
+        final lo = subject.toLowerCase();
+        if (rawCat == 'institutional' || lo.contains('(oe)') || lo.contains('open elective') ||
+            lo.contains('institute') || lo.contains('honours') || lo.contains('minors') ||
+            lo.startsWith('oe:') || lo.startsWith('oe-') || lo.startsWith('oe ')) {
+          _institutionalSubjectNames.add(subject);
+        } else if (rawCat == 'departmental' || lo.contains('(mdm)') || lo.contains('mdm') ||
+            lo.contains('(pe)') || lo.contains('pe-') || lo.startsWith('pe ') || lo.startsWith('pe:') ||
+            lo.contains('dept elective') || lo.contains('program elective') || lo.contains('professional elective')) {
+          _departmentalSubjectNames.add(subject);
+        }
+      }
+      if (loaded.isNotEmpty) {
+        _assignments.clear();
+        final seenRows = <String>{};
+        for (final a in loaded) {
+          // identical rows (same teacher, subject, class, type, batch, hours) are one workload line
+          final k = '${a.facultyName}|${a.subjectName}|${a.className}|${a.type}|${a.batch}|${a.weeklyHours}'.toLowerCase();
+          if (seenRows.add(k)) _assignments.add(a);
+        }
+        debugPrint('Loaded ${loaded.length} assignments from backend for workbench.');
+      }
+    } catch (e) {
+      debugPrint('fetchAssignmentsFromBackend error: $e');
     }
   }
 
@@ -171,8 +236,26 @@ class TimetableProvider extends ChangeNotifier {
     notifyListeners();
   }
 
+  TeachingAssignment _asManual(TeachingAssignment a) => TeachingAssignment(
+        facultyName: a.facultyName,
+        subjectName: a.subjectName,
+        subjectCode: a.subjectCode,
+        className: a.className,
+        batch: a.batch,
+        weeklyHours: a.weeklyHours,
+        type: a.type,
+        jointGroupId: a.jointGroupId,
+        isManual: true,
+      );
+
+  /// Drops everything that was added by hand (called on refresh / new workload).
+  void clearManualAssignments() {
+    _assignments.removeWhere((a) => a.isManual);
+    notifyListeners();
+  }
+
   void addAssignment(TeachingAssignment assignment) {
-    _assignments.add(assignment);
+    _assignments.add(_asManual(assignment));
     notifyListeners();
   }
 
@@ -528,6 +611,75 @@ class TimetableProvider extends ChangeNotifier {
     return true;
   }
 
+  /// Fetches saved active constraints from backend database and merges into _constraints
+  Future<void> fetchSavedConstraints() async {
+    try {
+      final res = await ApiClient.get('/timetable/constraints');
+      if (res.statusCode == 200) {
+        final list = jsonDecode(res.body) as List<dynamic>;
+        _constraints.removeWhere((c) => c.id.startsWith('db_lock_'));
+        for (final item in list) {
+          final cType = item['constraint_type']?.toString().toLowerCase() ?? '';
+          final rType = item['rule_type']?.toString().toLowerCase() ?? '';
+          final desc = item['description']?.toString() ?? '';
+          final isActive = item['is_active'] != false;
+          if (!isActive) continue;
+          if (cType.contains('fixed') || rType.contains('fixed') || desc.toLowerCase().contains('lock')) {
+            final p = item['payload'] is Map ? item['payload'] as Map<String, dynamic> : <String, dynamic>{};
+            String cls = p['class_name']?.toString() ?? p['className']?.toString() ?? item['class_name']?.toString() ?? '';
+            String day = p['day_name']?.toString() ?? p['day']?.toString() ?? item['day_name']?.toString() ?? '';
+            var slotRaw = p['slot_number'] ?? p['slot'] ?? item['slot_number'];
+            String subj = p['subject_name']?.toString() ?? p['subject']?.toString() ?? item['subject_name']?.toString() ?? '';
+            String fac = p['faculty_name']?.toString() ?? p['faculty']?.toString() ?? item['faculty_name']?.toString() ?? '';
+
+            if (desc.isNotEmpty && (cls.isEmpty || day.isEmpty || slotRaw == null || subj.isEmpty)) {
+              final reg = RegExp(r'Locked\s+(.*?)\s+on\s+(\w+)\s+Slot\s+(\d+)\s+for\s+(.*)', caseSensitive: false);
+              final match = reg.firstMatch(desc);
+              if (match != null) {
+                if (subj.isEmpty) subj = match.group(1)?.trim() ?? '';
+                if (day.isEmpty) day = match.group(2)?.trim() ?? '';
+                slotRaw ??= int.tryParse(match.group(3)?.trim() ?? '');
+                if (cls.isEmpty) cls = match.group(4)?.trim() ?? '';
+              }
+            }
+
+            if (day.isNotEmpty && int.tryParse(day) != null) {
+              final dayIndex = int.parse(day);
+              final dayNames = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
+              if (dayIndex >= 0 && dayIndex < dayNames.length) {
+                day = dayNames[dayIndex];
+              }
+            }
+
+            final slot = slotRaw is int ? slotRaw : int.tryParse(slotRaw?.toString() ?? '');
+            if (cls.isNotEmpty && day.isNotEmpty && slot != null && subj.isNotEmpty) {
+              final key = '${cls}_${day}_$slot';
+              final alreadyExists = _constraints.any((c) =>
+                  c.classNames.contains(cls) &&
+                  c.days.contains(day) &&
+                  c.slotNumbers.contains(slot));
+              if (!alreadyExists) {
+                _constraints.add(
+                  TimetableConstraint(
+                    id: 'db_lock_${item['id'] ?? key}',
+                    category: 'Fixed Slot | Locked ($subj)',
+                    facultyNames: fac.isNotEmpty ? [fac] : [],
+                    subjectNames: [subj],
+                    classNames: [cls],
+                    days: [day],
+                    slotNumbers: [slot],
+                  ),
+                );
+              }
+            }
+          }
+        }
+      }
+    } catch (e) {
+      debugPrint('fetchSavedConstraints error: $e');
+    }
+  }
+
   // Generation
   Future<void> generateTimetable() async {
     _generatedTimetable.clear();
@@ -538,6 +690,8 @@ class TimetableProvider extends ChangeNotifier {
     notifyListeners();
 
     try {
+      // Ensure any saved locks in database are loaded
+      await fetchSavedConstraints();
       final assignmentsPayload = _assignments.map((a) => {
         'facultyName': a.facultyName,
         'subjectName': a.subjectName,
@@ -578,7 +732,7 @@ class TimetableProvider extends ChangeNotifier {
       final List<List<String>> combinedGroups = [];
 
       final chosenDays = (_scheduleConfig?.dayNames != null && _scheduleConfig!.dayNames.isNotEmpty)
-          ? _scheduleConfig!.dayNames
+          ? sortWeekdays(_scheduleConfig!.dayNames)
           : ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
 
       final payload = <String, dynamic>{
@@ -590,7 +744,7 @@ class TimetableProvider extends ChangeNotifier {
         'schedule_config': _scheduleConfig?.toJson(),
         'lecture_duration_minutes': _scheduleConfig?.lectureDurationMinutes ?? 60,
         'lab_duration_minutes': _scheduleConfig?.labDurationMinutes ?? 120,
-        'time_limit_seconds': 30,
+        'time_limit_seconds': 80,
         // ✅ SEND THE DIVISION STRUCTURE TO THE BACKEND
         'division_structure': _divisionStructure, 
       };
@@ -598,7 +752,7 @@ class TimetableProvider extends ChangeNotifier {
       final response = await ApiClient.postJson(
         '/timetable/generate',
         payload,
-        timeout: const Duration(seconds: 120),
+        timeout: const Duration(seconds: 170),
       );
       final body = jsonDecode(response.body) as Map<String, dynamic>;
       final status = body['status'] as String? ?? 'UNKNOWN';
@@ -659,16 +813,28 @@ class TimetableProvider extends ChangeNotifier {
     final parts = con.category.split('|');
     if (parts.length >= 2) {
       final lastPart = parts.last.trim().toLowerCase();
-      if (['fixed', 'blacklist', 'whitelist', 'fill', 'holiday', 'parallel',
+      if (['fixed', 'blacklist', 'whitelist', 'fill', 'holiday', 'parallel', 'joint',
            'preferred', 'avoid_first_period', 'avoid_last_period',
            'no_theory_after_lunch', 'workload_balance'].contains(lastPart)) {
         return lastPart;
       }
       final firstPart = parts.first.trim().toLowerCase();
-      if (['fixed', 'blacklist', 'whitelist', 'fill', 'holiday', 'parallel'].contains(firstPart)) {
+      if (['fixed', 'blacklist', 'whitelist', 'fill', 'holiday', 'parallel', 'joint'].contains(firstPart)) {
         return firstPart;
       }
     }
+    // Structured categories
+    if (cat.contains('fixed session') || cat.contains('lab continuity') || cat.contains('fixed institutional')) return 'fixed';
+    if (cat.contains('parallel') || cat.contains('elective')) return 'parallel';
+    if (cat.contains('combined') || cat.contains('joint session') || cat.contains('joint')) return 'joint';
+    if (cat.contains('replacement') || cat.contains('substitute free')) return 'fill';
+    
+    // Soft preferences
+    if (cat.contains('preferred day') || cat.contains('preferred slot')) return 'preferred';
+    if (cat.contains('avoid first period')) return 'avoid_first_period';
+    if (cat.contains('avoid last period')) return 'avoid_last_period';
+    if (cat.contains('workload balance')) return 'workload_balance';
+    if (cat.contains('no theory after lunch')) return 'no_theory_after_lunch';
 
     // Handle NLP rules
     if (cat.startsWith('nlp|')) {
@@ -827,7 +993,13 @@ class TimetableProvider extends ChangeNotifier {
 
   // Quick Manual Assignment Creation
   void addManualAssignment(TeachingAssignment assignment) {
-    _assignments.add(assignment);
+    _assignments.add(_asManual(assignment));
+    notifyListeners();
+  }
+
+  /// Public method to force-refresh assignments from backend (called by Step 4 workbench)
+  Future<void> refreshAssignments() async {
+    await _fetchAssignmentsFromBackend();
     notifyListeners();
   }
 
@@ -896,9 +1068,10 @@ class TimetableProvider extends ChangeNotifier {
     try {
       final payload = {
         'timetable': timetableSource,
-        'working_days': _scheduleConfig?.dayNames ?? days,
+        'working_days': sortWeekdays(_scheduleConfig?.dayNames ?? days),
         'schedule_config': _scheduleConfig?.toJson(),
-        'assignments': _assignments.map((a) => {
+        // manually added subjects are temporary: they are used to generate, never stored
+        'assignments': _assignments.where((a) => !a.isManual).map((a) => {
           'facultyName': a.facultyName,
           'subjectName': a.subjectName,
           'subjectCode': a.subjectCode,
@@ -958,9 +1131,35 @@ class TimetableProvider extends ChangeNotifier {
             grid[slot.key] = cellList.map((e) => e.toString()).toList();
           }
           _publishedTimetable[className] = grid;
+          _generatedTimetable[className] = Map<String, List<String>>.from(grid);
         }
         isTimetableSaved = true;
+        try {
+          final prefs = await SharedPreferences.getInstance();
+          await prefs.setString('enosis_cached_published_timetable', jsonEncode(_publishedTimetable));
+        } catch (_) {}
         notifyListeners();
+      } else {
+        try {
+          final prefs = await SharedPreferences.getInstance();
+          final cached = prefs.getString('enosis_cached_published_timetable');
+          if (cached != null && cached.isNotEmpty && _publishedTimetable.isEmpty) {
+            final decoded = jsonDecode(cached) as Map<String, dynamic>;
+            for (final entry in decoded.entries) {
+              final className = entry.key;
+              final slots = entry.value as Map<String, dynamic>;
+              final grid = <String, List<String>>{};
+              for (final slot in slots.entries) {
+                final cellList = slot.value as List<dynamic>;
+                grid[slot.key] = cellList.map((e) => e.toString()).toList();
+              }
+              _publishedTimetable[className] = grid;
+              _generatedTimetable[className] = Map<String, List<String>>.from(grid);
+            }
+            isTimetableSaved = true;
+            notifyListeners();
+          }
+        } catch (_) {}
       }
     } catch (e) {
       debugPrint('Error fetching published timetable: $e');

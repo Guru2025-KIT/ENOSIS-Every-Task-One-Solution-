@@ -4,12 +4,14 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import 'package:universal_html/html.dart' as html;
+import '../../../../core/auth/auth_session.dart';
 import '../../../dashboard/presentation/providers/dashboard_provider.dart';
 import '../../../faculty_insights/presentation/providers/sli_end_provider.dart';
 import '../../../faculty_insights/presentation/providers/sli_mid_provider.dart';
 import '../../../faculty_insights/presentation/providers/sli_pre_provider.dart';
 import '../../models/timetable_constraint.dart';
 import '../../providers/timetable_provider.dart';
+import '../widgets/timetable_export_dialog.dart';
 import 'timetable_display_screen.dart';
 
 class GenerateTimetableScreen extends StatefulWidget {
@@ -111,6 +113,15 @@ class _GenerateTimetableScreenState extends State<GenerateTimetableScreen> with 
   }
 
   Future<void> _executeGenerationWithAutoRelaxation() async {
+    if (!AuthSession.canAccessTimetableGeneration) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Timetable generation is restricted to administrators and designated timetable coordinators.'),
+          backgroundColor: Color(0xFFEF4444),
+        ),
+      );
+      return;
+    }
     setState(() {
       _isSolvingInteractive = true;
       _relaxationBannerMessage = null;
@@ -160,9 +171,31 @@ class _GenerateTimetableScreenState extends State<GenerateTimetableScreen> with 
   }
 
   Future<void> _downloadTimetable(String format, {bool downloadAll = false}) async {
-    setState(() => _isExporting = true);
     final provider = context.read<TimetableProvider>();
     final targetClass = _selectedDivision ?? (provider.generatedTimetable.keys.isNotEmpty ? provider.generatedTimetable.keys.first : 'All');
+    ExportOptions? pdfOptions;
+    if (format == 'pdf') {
+      // Preview + edit heading / class teachers / HOD signature BEFORE the PDF is produced.
+      final cfg = provider.scheduleConfig;
+      pdfOptions = await showTimetableExportDialog(
+        context,
+        grids: Map<String, Map<String, List<String>>>.from(provider.generatedTimetable),
+        days: provider.days,
+        slots: provider.timeSlots,
+        viewType: 'class',
+        initialTarget: targetClass,
+        allClasses: downloadAll,
+        defaults: {
+          'institute': cfg?.collegeName ?? '',
+          'department': cfg?.departmentName ?? '',
+          'academic_year': cfg?.academicYear ?? '',
+          'semester': cfg?.semester ?? '',
+        },
+      );
+      if (pdfOptions == null) return; // cancelled
+    }
+    if (!mounted) return;
+    setState(() => _isExporting = true);
     final viewTitle = downloadAll ? 'All Classes Master Timetable' : 'Generated Timetable - $targetClass';
     final days = provider.days;
     final timeSlots = provider.timeSlots.map((s) => {
@@ -171,7 +204,7 @@ class _GenerateTimetableScreenState extends State<GenerateTimetableScreen> with 
       'start_time': s.startTime,
       'end_time': s.endTime,
       'is_break': s.isBreak,
-      'label': s.isBreak ? 'Break' : 'Slot ${s.lectureNumber}'
+      'label': s.isBreak ? (s.label.isNotEmpty ? s.label : 'Break') : 'Slot ${s.lectureNumber}'
     }).toList();
     final Map<String, dynamic>? gridData = provider.generatedTimetable.containsKey(targetClass)
         ? Map<String, dynamic>.from(provider.generatedTimetable[targetClass]!)
@@ -188,7 +221,11 @@ class _GenerateTimetableScreenState extends State<GenerateTimetableScreen> with 
               timeSlots: timeSlots,
               gridData: downloadAll ? null : gridData,
               allClasses: downloadAll,
-              multiGridData: multiGrid,
+              multiGridData: Map<String, dynamic>.from(provider.generatedTimetable),
+              header: pdfOptions?.header,
+              classTeachers: pdfOptions?.classTeachers,
+              signatures: pdfOptions?.signatures,
+              classes: pdfOptions?.classes,
             )
           : await provider.exportExcel(
               viewTitle: viewTitle,
@@ -256,8 +293,9 @@ class _GenerateTimetableScreenState extends State<GenerateTimetableScreen> with 
         backgroundColor: const Color(0xFF0F172A),
         foregroundColor: Colors.white,
         title: const Text(
-          'Timetable Generation Engine',
-          style: TextStyle(fontWeight: FontWeight.w800, fontSize: 18, color: Colors.white),
+          'Timetable Generation',
+          style: TextStyle(fontWeight: FontWeight.w800, fontSize: 17, color: Colors.white),
+          overflow: TextOverflow.ellipsis,
         ),
         actions: [
           if (generated.isNotEmpty)
@@ -265,12 +303,13 @@ class _GenerateTimetableScreenState extends State<GenerateTimetableScreen> with 
               padding: const EdgeInsets.only(right: 12.0),
               child: ElevatedButton.icon(
                 icon: _isSaving
-                    ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(color: Colors.white, strokeWidth: 2))
-                    : const Icon(Icons.cloud_upload_outlined, size: 18),
-                label: const Text('Publish Entire Timetable', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12)),
+                    ? const SizedBox(width: 14, height: 14, child: CircularProgressIndicator(color: Colors.white, strokeWidth: 2))
+                    : const Icon(Icons.cloud_upload_outlined, size: 16),
+                label: const Text('Publish', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12)),
                 style: ElevatedButton.styleFrom(
                   backgroundColor: const Color(0xFF10B981),
                   foregroundColor: Colors.white,
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
                   shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
                 ),
                 onPressed: _isSaving
@@ -392,13 +431,24 @@ class _GenerateTimetableScreenState extends State<GenerateTimetableScreen> with 
                               height: 20,
                               child: CircularProgressIndicator(color: Colors.white, strokeWidth: 2.5),
                             )
-                          : const Icon(Icons.play_arrow_rounded, size: 24),
+                          : Icon(
+                              !AuthSession.canAccessTimetableGeneration
+                                  ? Icons.lock_outline_rounded
+                                  : Icons.play_arrow_rounded,
+                              size: 24,
+                            ),
                       label: Text(
-                        isGenerating ? 'Optimizing Schedule...' : 'Generate Academic Timetable',
+                        isGenerating
+                            ? 'Optimizing Schedule...'
+                            : (!AuthSession.canAccessTimetableGeneration
+                                ? 'Generation Restricted (Admin Only)'
+                                : 'Generate Academic Timetable'),
                         style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w800),
                       ),
                       style: ElevatedButton.styleFrom(
-                        backgroundColor: const Color(0xFFF97316),
+                        backgroundColor: !AuthSession.canAccessTimetableGeneration
+                            ? const Color(0xFF475569)
+                            : const Color(0xFFF97316),
                         foregroundColor: Colors.white,
                         elevation: 3,
                         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
@@ -537,7 +587,7 @@ class _GenerateTimetableScreenState extends State<GenerateTimetableScreen> with 
                         ],
                       ),
                       const SizedBox(height: 8),
-                      Text(error, style: const TextStyle(fontSize: 12, color: Color(0xFECACA))),
+                      Text(error, style: const TextStyle(fontSize: 12, color: Color(0xFFFECACA))),
                       if (provider.conflictingConstraints.isNotEmpty) ...[
                         const SizedBox(height: 8),
                         const Text('Conflicting Constraints:', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12, color: Colors.white)),
@@ -564,8 +614,11 @@ class _GenerateTimetableScreenState extends State<GenerateTimetableScreen> with 
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Row(
-                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      Wrap(
+                        spacing: 12,
+                        runSpacing: 10,
+                        alignment: WrapAlignment.spaceBetween,
+                        crossAxisAlignment: WrapCrossAlignment.center,
                         children: [
                           Container(
                             padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 2),
@@ -575,6 +628,7 @@ class _GenerateTimetableScreenState extends State<GenerateTimetableScreen> with 
                               border: Border.all(color: const Color(0xFFE2E8F0)),
                             ),
                             child: Row(
+                              mainAxisSize: MainAxisSize.min,
                               children: [
                                 const Icon(Icons.school_outlined, color: Color(0xFF4F46E5), size: 18),
                                 const SizedBox(width: 8),
@@ -605,6 +659,7 @@ class _GenerateTimetableScreenState extends State<GenerateTimetableScreen> with 
                           Wrap(
                             spacing: 8,
                             runSpacing: 8,
+                            crossAxisAlignment: WrapCrossAlignment.center,
                             children: [
                               ElevatedButton.icon(
                                 icon: const Icon(Icons.add_circle_outline, size: 16),
@@ -771,41 +826,55 @@ class _GenerateTimetableScreenState extends State<GenerateTimetableScreen> with 
                     borderRadius: BorderRadius.circular(10),
                     border: Border.all(color: const Color(0xFFF97316), width: 1.5),
                   ),
-                  child: Row(
+                  child: Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    alignment: WrapAlignment.spaceBetween,
                     children: [
-                      const Icon(Icons.swap_horiz_rounded, color: Color(0xFFFB923C), size: 20),
-                      const SizedBox(width: 10),
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              'Shifted "${_lastShiftedSlot!['subject']}" → ${_lastShiftedSlot!['targetDay']} Period ${_lastShiftedSlot!['targetSlot']}',
-                              style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 12.5),
+                      Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          const Icon(Icons.swap_horiz_rounded, color: Color(0xFFFB923C), size: 20),
+                          const SizedBox(width: 8),
+                          Flexible(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  'Shifted "${_lastShiftedSlot!['subject']}" → ${_lastShiftedSlot!['targetDay']} Period ${_lastShiftedSlot!['targetSlot']}',
+                                  style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 12.5),
+                                ),
+                                const Text(
+                                  'Tap "Auto-Rebalance" to rearrange other lectures and classes conflict-free with CP-SAT.',
+                                  style: TextStyle(color: Color(0xFF94A3B8), fontSize: 10.5),
+                                ),
+                              ],
                             ),
-                            const Text(
-                              'Tap "Auto-Rebalance" to rearrange other lectures and classes conflict-free with CP-SAT.',
-                              style: TextStyle(color: Color(0xFF94A3B8), fontSize: 10.5),
+                          ),
+                        ],
+                      ),
+                      Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          ElevatedButton.icon(
+                            icon: const Icon(Icons.auto_awesome, size: 14),
+                            label: const Text('Auto-Rebalance ⚡', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 11)),
+                            style: ElevatedButton.styleFrom(
+                              backgroundColor: const Color(0xFFEA580C),
+                              foregroundColor: Colors.white,
+                              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(6)),
                             ),
-                          ],
-                        ),
-                      ),
-                      ElevatedButton.icon(
-                        icon: const Icon(Icons.auto_awesome, size: 14),
-                        label: const Text('Auto-Rebalance ⚡', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 11)),
-                        style: ElevatedButton.styleFrom(
-                          backgroundColor: const Color(0xFFEA580C),
-                          foregroundColor: Colors.white,
-                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(6)),
-                        ),
-                        onPressed: _rebalanceWithMovedSlot,
-                      ),
-                      const SizedBox(width: 4),
-                      IconButton(
-                        icon: const Icon(Icons.close, color: Colors.white70, size: 16),
-                        onPressed: () => setState(() => _lastShiftedSlot = null),
-                        visualDensity: VisualDensity.compact,
+                            onPressed: _rebalanceWithMovedSlot,
+                          ),
+                          const SizedBox(width: 4),
+                          IconButton(
+                            icon: const Icon(Icons.close, color: Colors.white70, size: 16),
+                            onPressed: () => setState(() => _lastShiftedSlot = null),
+                            visualDensity: VisualDensity.compact,
+                          ),
+                        ],
                       ),
                     ],
                   ),
@@ -817,9 +886,11 @@ class _GenerateTimetableScreenState extends State<GenerateTimetableScreen> with 
                   children: [
                     Icon(Icons.touch_app_outlined, size: 14, color: Color(0xFFEA580C)),
                     SizedBox(width: 6),
-                    Text(
-                      'Drag & Drop any lecture chip to move/swap slots. Shifted lectures can be auto-rebalanced across all divisions.',
-                      style: TextStyle(fontSize: 11, color: Color(0xFF64748B), fontWeight: FontWeight.w600),
+                    Expanded(
+                      child: Text(
+                        'Drag & Drop any lecture chip to move/swap slots. Shifted lectures can be auto-rebalanced across all divisions.',
+                        style: TextStyle(fontSize: 11, color: Color(0xFF64748B), fontWeight: FontWeight.w600),
+                      ),
                     ),
                   ],
                 ),
@@ -1236,9 +1307,11 @@ class _GenerateTimetableScreenState extends State<GenerateTimetableScreen> with 
                 ],
               ),
               content: SingleChildScrollView(
-                child: SizedBox(
-                  width: 460,
-                  child: Column(
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 460),
+                  child: SizedBox(
+                    width: double.maxFinite,
+                    child: Column(
                     mainAxisSize: MainAxisSize.min,
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
@@ -1476,6 +1549,7 @@ class _GenerateTimetableScreenState extends State<GenerateTimetableScreen> with 
                   ),
                 ),
               ),
+            ),
               actions: [
                 if (initialSubject.isNotEmpty && initialSubject != 'Free')
                   TextButton.icon(

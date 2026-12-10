@@ -7,6 +7,9 @@ class TeachingAssignment {
   final int weeklyHours;
   final String type;
   final String jointGroupId; // ✅ NEW FIELD FOR COMBINED CLASSES
+  /// Added by hand with the "Add" button: used for generation in this session only,
+  /// never saved to the database, and gone after a refresh or a new workload upload.
+  final bool isManual;
 
   TeachingAssignment({
     required this.facultyName,
@@ -17,5 +20,6 @@ class TeachingAssignment {
     required this.weeklyHours,
     required this.type,
     this.jointGroupId = '', // Defaults to empty (no joint group)
+    this.isManual = false,
   });
 }

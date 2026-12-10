@@ -78,7 +78,18 @@ def test_labs_contiguous_never_across_break_and_once_per_week(solved):
             idx = [teaching.index(n) for n in ns]
             assert idx == list(range(idx[0], idx[0] + len(idx))), (cls, day, subj, ns)   # no gap and no break inside
             seen[(cls, subj, batch)] += 1
-    assert seen and max(seen.values()) == 1, [k for k, v in seen.items() if v > 1][:5]
+    # in a class with several batches, each batch does a lab course once a week; a class with a single
+    # (whole-class) group may legitimately have a course meet twice to reach its sheet hours
+    nb = collections.defaultdict(set)
+    for (cls, _s, batch) in seen:
+        nb[cls].add(batch)
+    per_course = collections.defaultdict(dict)
+    for (cls, subj, batch), v in seen.items():
+        per_course[(cls, subj)][batch] = v
+    # balanced: no batch repeats a lab course while another batch of the class has not done it yet
+    dup = [k for k, d in per_course.items() if len(nb[k[0]]) > 1 and
+           (max(d.values()) - (min(d.values()) if len(d) == len(nb[k[0]]) else 0)) > 1]
+    assert seen and not dup, dup[:5]
 
 
 def test_parallel_labs_exist(solved):
@@ -165,3 +176,120 @@ def test_each_course_gets_exactly_the_hours_in_the_workload(solved):
             if c == cls and got_l.get(subj, 0) != h:
                 bad.append(f"{cls} lab '{subj}': sheet {h}h per batch-group, timetable {got_l.get(subj, 0)}h")
     assert not bad, bad[:8]
+
+
+def test_labs_use_a_fixed_set_of_batches_and_rotate(solved):
+    """Parallel labs never exceed the number of batches, and every batch does every lab course."""
+    r, _ = solved
+    for cls, grid in r.detailed_timetable.items():
+        batches, per_slot, courses = set(), 0, collections.defaultdict(set)
+        for c in grid.values():
+            if c.get("type") != "Lab":
+                continue
+            parts = c.get("batches", [c])
+            per_slot = max(per_slot, len(parts))
+            for b in parts:
+                batches.add(b["batch"])
+                courses[b["subject"]].add(b["batch"])
+        if not batches:
+            continue
+        assert per_slot <= len(batches), (cls, per_slot, batches)
+        if len(batches) == 2:
+            assert all(v == batches for v in courses.values()), (cls, dict(courses))   # Batch1 and Batch2 swap labs
+
+
+def test_pdf_days_are_in_weekday_order_and_unused_tail_is_dropped(solved):
+    from app.services.timetable_pdf import sort_days, trim_unused_tail
+    assert sort_days(["Tuesday", "Monday", "Saturday", "Wednesday"]) == ["Monday", "Tuesday", "Wednesday", "Saturday"]
+    slots = [{"slot_number": 1}, {"slot_number": 2}, {"slot_number": 3}]
+    grid = {"Monday_1": ["Maths", "T", "R", ""], "Monday_2": ["Maths", "T", "R", ""]}
+    assert [s["slot_number"] for s in trim_unused_tail(grid, ["Monday"], slots)] == [1, 2]
+
+
+def test_never_more_than_two_labs_at_once_per_class(solved):
+    r, _ = solved
+    for cls, grid in r.detailed_timetable.items():
+        for k, c in grid.items():
+            if c.get("type") == "Lab":
+                assert len(c.get("batches", [c])) <= 2, (cls, k)
+
+
+def _lock(i, subj, fac, cls, day, slot):
+    return {"id": f"k{i}", "category": "Fixed Slot | Locked", "intent": "fixed", "facultyNames": [fac],
+            "subjectNames": [subj], "classNames": cls, "days": [day], "slotNumbers": [slot]}
+
+
+@pytest.fixture(scope="module")
+def solved_with_locks():
+    """Department level electives locked per division at the SAME slot (parallel baskets + combined lectures)."""
+    rows = load_workload(XLSX)
+    asg = [{"faculty": r["faculty"], "subject": r["subject"], "subjectCode": r["code"], "className": r["class"],
+            "type": r["type"], "batch": "-" if r["type"] == "Theory" else "Batch 1", "weeklyHours": r["hours"]} for r in rows]
+    classes = sorted({a["className"] for a in asg})
+    sy = [c for c in classes if c.startswith("SY-AIML")]
+    ty = [c for c in classes if c.startswith("TY-")]
+    # discover (subject, teacher) of the electives from the sheet itself - nothing is typed in by hand
+    basket = collections.OrderedDict()
+    for a in asg:
+        if a["type"] == "Theory" and a["className"] in sy and "mdm" in a["subject"].lower():
+            basket.setdefault(a["subject"], a["faculty"])
+    pe = next((a for a in asg if a["type"] == "Theory" and a["className"] in ty and "(pe" in a["subject"].lower()), None)
+    cons, n = [], 0
+    for day in ("Tuesday", "Wednesday"):
+        for subj, fac in basket.items():
+            for c in sy:
+                n += 1
+                cons.append(_lock(n, subj, fac, [c], day, 1))
+    if pe:
+        for c in ty:
+            n += 1
+            cons.append(_lock(n, pe["subject"], pe["faculty"], [c], "Friday", 4))
+    rooms = [{"id": f"c{i}", "name": f"CR{i + 1:02d}", "type": "lecture", "capacity": 80} for i in range(len(classes) + 1)]
+    rooms += [{"id": f"h{i}", "name": f"Hall {i + 1}", "type": "lecture", "capacity": 300} for i in range(3)]
+    rooms += [{"id": f"l{i}", "name": f"Lab {i + 1}", "type": "lab", "capacity": 40} for i in range(5)]
+    r = solve_from_dicts(asg, cons, time_slots_raw=time_slots_raw(), working_days=DAYS, time_limit_seconds=90,
+                         rooms=rooms, class_strengths={c: 60 for c in classes})
+    return r, sy, ty, basket, pe
+
+
+def test_locked_electives_are_generated_not_rejected(solved_with_locks):
+    r, *_ = solved_with_locks
+    assert r.status in ("OPTIMAL", "FEASIBLE"), (r.message, r.conflicts[:3])
+
+
+def test_locked_subjects_sit_in_their_assigned_slots(solved_with_locks):
+    r, sy, ty, basket, pe = solved_with_locks
+    for c in sy:
+        for day in ("Tuesday", "Wednesday"):
+            cell = r.timetable[c][f"{day}_1"][0]
+            assert any(s.split(" -")[0].lower() in cell.lower() for s in basket), (c, day, cell)
+    if pe:
+        for c in ty:
+            assert pe["subject"].split(" (")[0].lower() in r.timetable[c]["Friday_4"][0].lower(), c
+
+
+def test_locked_run_has_no_idle_periods_and_free_slots_are_at_the_end(solved_with_locks):
+    r, *_ = solved_with_locks
+    teaching = [1, 2, 4, 6, 7, 8]
+    for cls, grid in r.timetable.items():
+        for d in DAYS:
+            used = [i for i, n in enumerate(teaching) if grid[f"{d}_{n}"][0] != "Free"]
+            if used:
+                assert used == list(range(0, len(used))), (cls, d, used)   # busy from period 1, free periods only at the END
+
+
+def test_short_forms_are_short_unique_and_explained_in_the_key(solved):
+    """Cells show short forms (DL Lab, AWD Lab...) and the key below the grid gives full name, colour and faculty."""
+    from app.services.timetable_pdf import person_abbrevs, render_pdf, subject_abbrevs
+    r, _ = solved
+    subjects = {p for g in r.timetable.values() for c in g.values() for p in str(c[0]).split(" | ") if p not in ("Free", "Break", "")}
+    ab = subject_abbrevs(sorted(subjects))
+    assert len(set(v.lower() for v in ab.values())) == len(ab), "two subjects share one short form"
+    assert all(len(v) <= 12 for v in ab.values()), ab
+    people = {f.strip() for g in r.timetable.values() for c in g.values() for f in str(c[1]).replace(" & ", " | ").split(" | ") if f.strip()}
+    pa = person_abbrevs(sorted(people))
+    assert len(set(v.lower() for v in pa.values())) == len(pa)
+    from collections import OrderedDict
+    pdf = render_pdf(views=OrderedDict(list(r.timetable.items())[:2]), days=DAYS, time_slots=time_slots_raw(),
+                     header={"institute": "X"}, view_type="class")
+    assert pdf[:4] == b"%PDF"

@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import '../../../core/network/api_client.dart';
 import '../models/time_slot.dart';
@@ -151,6 +152,19 @@ class BreakRule {
   }
 }
 
+/// Canonical weekday order (Monday first). Used everywhere days are listed so the
+/// timetable never shows e.g. Tuesday in the middle because it was ticked last.
+List<String> sortWeekdays(Iterable<String> days) {
+  const order = ['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday'];
+  int rank(String d) {
+    final i = order.indexOf(d.trim().toLowerCase());
+    return i < 0 ? 99 : i;
+  }
+  final list = days.toList();
+  list.sort((a, b) => rank(a).compareTo(rank(b)));
+  return list;
+}
+
 class ScheduleConfigModel {
   final int workingDays;
   final List<String> dayNames;
@@ -222,7 +236,7 @@ class ScheduleConfigModel {
   factory ScheduleConfigModel.fromJson(Map<String, dynamic> json) {
     return ScheduleConfigModel(
       workingDays: json['working_days'] as int? ?? 6,
-      dayNames: (json['day_names'] as List?)?.cast<String>() ?? ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'],
+      dayNames: sortWeekdays((json['day_names'] as List?)?.cast<String>() ?? ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday']),
       periodsPerDay: json['periods_per_day'] as int? ?? 8,
       periodDurationMinutes: json['period_duration_minutes'] as int? ?? 50,
       lectureDurationMinutes: json['lecture_duration_minutes'] as int? ?? 50,
@@ -542,8 +556,13 @@ class TimetableRepository {
   }
 
   Future<bool> updateScheduleConfig(ScheduleConfigModel config) async {
-    final response = await ApiClient.postJson('/timetable/schedule-config', config.toJson());
-    return response.statusCode == 200;
+    try {
+      final response = await ApiClient.postJson('/timetable/schedule-config', config.toJson());
+      return response.statusCode == 200 || response.statusCode == 201;
+    } catch (e) {
+      debugPrint('[TimetableRepository] updateScheduleConfig error: $e');
+      return false;
+    }
   }
 
   Future<Map<String, dynamic>> fetchPublishedTimetable({String? viewType, String? target}) async {

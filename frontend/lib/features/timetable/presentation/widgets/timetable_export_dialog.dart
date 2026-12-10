@@ -23,11 +23,91 @@ class ExportOptions {
 // Same palette (and the same "sorted by name" assignment) as the backend PDF renderer,
 // so the preview shows exactly the colours that are printed.
 const List<List<int>> _palette = [
-  [0xFFBFDBFE, 0xFF1E3A8A], [0xFFBBF7D0, 0xFF14532D], [0xFFFDE68A, 0xFF78350F], [0xFFFBCFE8, 0xFF831843],
-  [0xFFDDD6FE, 0xFF4C1D95], [0xFFFED7AA, 0xFF7C2D12], [0xFFA5F3FC, 0xFF164E63], [0xFFFECACA, 0xFF7F1D1D],
-  [0xFFD9F99D, 0xFF365314], [0xFFE9D5FF, 0xFF581C87], [0xFF99F6E4, 0xFF134E4A], [0xFFFDE1C8, 0xFF7C2D12],
-  [0xFFC7D2FE, 0xFF312E81], [0xFFF5D0FE, 0xFF701A75], [0xFFBAE6FD, 0xFF0C4A6E], [0xFFE7E5A8, 0xFF3F3F16],
+  [0xFFDCE8F5, 0xFF1F3A5F],
+  [0xFFE0EDE3, 0xFF2F4F3A],
+  [0xFFF3EAD3, 0xFF5C4A1E],
+  [0xFFF2DFE3, 0xFF6B2D3B],
+  [0xFFE6E3F3, 0xFF40386B],
+  [0xFFF6E3D6, 0xFF6B3A1F],
+  [0xFFD8ECEC, 0xFF1F4F52],
+  [0xFFE3E8EF, 0xFF2D3B4F],
+  [0xFFEBEED6, 0xFF4A5220],
+  [0xFFEBDDEB, 0xFF5A2F5A],
+  [0xFFD9EAF7, 0xFF1B4B6B],
+  [0xFFF7E8CF, 0xFF6B4A12],
+  [0xFFDDF0E6, 0xFF1F5A3D],
+  [0xFFF5DDD8, 0xFF6B2E24],
+  [0xFFE0E4F6, 0xFF2F3A75],
+  [0xFFE9E6DC, 0xFF4A4636],
 ];
+
+
+// ---- short forms (mirror of backend timetable_pdf.py: short_subject / short_person) ----
+const _stop = {'and', 'of', 'the', 'for', 'to', 'in', 'on', 'a', 'an', 'with'};
+const _labWords = {'lab', 'laboratory', 'practical', 'practicals'};
+const _titles = {'dr', 'prof', 'mr', 'mrs', 'ms', 'miss', 'shri', 'smt', 'er', 'sir'};
+final _romanRe = RegExp(r'^(?:i{1,3}|iv|v|vi{0,3}|ix|x)$', caseSensitive: false);
+
+List<String> _wordsOf(String name) => RegExp(r'[A-Za-z]+|\d+').allMatches(name.replaceAll(RegExp(r'\([^)]*\)'), ' ')).map((m) => m.group(0)!).toList();
+
+const _noise = {'minor', 'level', 'courses', 'course', 'program', 'programme', 'elective', 'tech', 'btech', 'sem', 'semester'};
+final _tagRe = RegExp(r'\b(MDM|PE|OE|IE|DE)[\s\-_]*([0-9]+|IV|V?I{1,3}|V|X)\b', caseSensitive: false);
+
+String shortSubject(String name) {
+  var tag = '';
+  final m = _tagRe.firstMatch(name);
+  if (m != null) tag = (m.group(1)! + m.group(2)!).toUpperCase();
+  var n = name.replaceAll(_tagRe, ' ');
+  n = n.replaceAll(RegExp(r'\b(?:[A-Za-z]\.)+[A-Za-z]+\b'), ' ');
+  n = n.replaceAll(RegExp(r'\b[A-Za-z]{2,}\d{3,}\b'), ' ');
+  n = n.replaceAll(RegExp(r'\bsem(?:ester)?[\s\-]*(?:[ivx]+|\d+)\b', caseSensitive: false), ' ');
+  var ws = _wordsOf(n).where((w) => !_noise.contains(w.toLowerCase())).toList();
+  if (ws.isEmpty) ws = _wordsOf(name);
+  final lab = ws.any((w) => _labWords.contains(w.toLowerCase()));
+  final core = ws.where((w) => !_labWords.contains(w.toLowerCase()) && !_stop.contains(w.toLowerCase())).toList();
+  final tail = <String>[];
+  while (core.length > 1 && (RegExp(r'^\d+$').hasMatch(core.last) || _romanRe.hasMatch(core.last))) {
+    tail.insert(0, core.removeLast().toUpperCase());
+  }
+  String base;
+  if (core.length <= 1) {
+    base = core.isNotEmpty ? core.first : (ws.isNotEmpty ? ws.first : name);
+    if (base.length > 6) base = base.substring(0, 4).toUpperCase();
+    if (core.length == 1 && base.length <= 3) base = base.toUpperCase();
+  } else {
+    base = core.map((w) => w[0].toUpperCase()).join();
+    if (base.length > 6) base = base.substring(0, 6);
+  }
+  return base + (tail.isNotEmpty ? '-${tail.join()}' : '') + (tag.isNotEmpty ? '-$tag' : '') + (lab ? ' Lab' : '');
+}
+
+String shortPerson(String name) {
+  final ws = _wordsOf(name).where((w) => !_titles.contains(w.toLowerCase())).toList();
+  if (ws.isEmpty) return name.trim().length > 3 ? name.trim().substring(0, 3).toUpperCase() : name.trim().toUpperCase();
+  if (ws.length == 1) return ws.first.length > 3 ? ws.first.substring(0, 3) : ws.first;
+  final i = ws.map((w) => w[0].toUpperCase()).join();
+  return i.length > 4 ? i.substring(0, 4) : i;
+}
+
+/// short form per name; a clash lengthens the later name so two names never share a short form
+Map<String, String> uniqueShorts(Iterable<String> names, String Function(String) fn) {
+  final out = <String, String>{};
+  final taken = <String, String>{};
+  final list = names.where((n) => n.isNotEmpty).toSet().toList()..sort((a, b) => a.toLowerCase().compareTo(b.toLowerCase()));
+  for (final n in list) {
+    var cand = fn(n);
+    var k = 0;
+    while (taken.containsKey(cand.toLowerCase()) && taken[cand.toLowerCase()] != n) {
+      k++;
+      final ws = _wordsOf(n);
+      final last = ws.isNotEmpty ? ws.last : '';
+      cand = fn(n).replaceAll(' Lab', '') + (last.length > k ? last.substring(1, k + 1).toUpperCase() : '$k') + (fn(n).endsWith(' Lab') ? ' Lab' : '');
+    }
+    taken[cand.toLowerCase()] = n;
+    out[n] = cand;
+  }
+  return out;
+}
 
 class _Item {
   final String subject, faculty, room, batch;
@@ -468,6 +548,9 @@ class _PagePreview extends StatelessWidget {
         }
       }
     }
+    final sAb = uniqueShorts(sorted, shortSubject);
+    final fAb = uniqueShorts(fac.values.expand((e) => e), shortPerson);
+    String shortFac(String v) => v.split(', ').where((f) => f.isNotEmpty).map((f) => fAb[f] ?? shortPerson(f)).join(', ');
 
     final roomCount = <String, int>{};
     for (final bl in perDay.values.expand((e) => e)) {
@@ -513,11 +596,11 @@ class _PagePreview extends StatelessWidget {
                   child: Center(
                     child: b.items.length == 1
                         ? Column(mainAxisSize: MainAxisSize.min, children: [
-                            txt(it.subject, 7.2, bold: true, c: Color(color[it.subject]![1])),
-                            if (it.faculty.isNotEmpty) txt(it.faculty, 6.4, c: Color(color[it.subject]![1])),
+                            txt(sAb[it.subject] ?? it.subject, 7.2, bold: true, c: Color(color[it.subject]![1])),
+                            if (it.faculty.isNotEmpty) txt(shortFac(it.faculty), 6.4, c: Color(color[it.subject]![1])),
                             txt([it.batch, it.room].where((e) => e.isNotEmpty).join(' · '), 6.4, c: Color(color[it.subject]![1])),
                           ])
-                        : txt('${it.subject}\n${[it.faculty, it.batch, it.room].where((e) => e.isNotEmpty).join(' · ')}', 5.2,
+                        : txt('${sAb[it.subject] ?? it.subject}\n${[shortFac(it.faculty), it.batch, it.room].where((e) => e.isNotEmpty).join(' · ')}', 5.2,
                             c: Color(color[it.subject]![1])),
                   ),
                 ),
@@ -566,7 +649,10 @@ class _PagePreview extends StatelessWidget {
       color: Colors.white,
       padding: const EdgeInsets.all(_m),
       child: ClipRect(
-       child: Column(
+       child: Stack(children: [
+        // permanent ENOSIS mark, top-left of every page (also printed in the PDF)
+        Positioned(left: 0, top: 0, child: Image.asset('assets/branding/enosis_logo.png', height: 44, fit: BoxFit.contain)),
+        Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           if ((header['institute'] ?? '').isNotEmpty) SizedBox(width: double.infinity, child: txt(header['institute']!, 15, bold: true)),
@@ -591,7 +677,7 @@ class _PagePreview extends StatelessWidget {
           const SizedBox(height: 4),
           Container(
             height: 28,
-            color: const Color(0xFF1E293B),
+            color: const Color(0xFF0B2A5B),
             child: Row(children: [
               SizedBox(width: _dayW, child: txt('Day / Time', 8, bold: true, c: Colors.white)),
               for (final s in cols)
@@ -608,33 +694,42 @@ class _PagePreview extends StatelessWidget {
           ),
           for (final d in days) dayRow(d),
           const SizedBox(height: 6),
-          txt('Subjects (one colour per subject; stacked parts = parallel)', 8.5, bold: true, a: TextAlign.left),
+          txt('Key (row colour = subject colour in the timetable; stacked parts = parallel batches / electives)', 8.5, bold: true, a: TextAlign.left),
           const SizedBox(height: 2),
-          Wrap(
-            spacing: 14,
-            runSpacing: 1,
-            children: [
-              for (final s in sorted)
-                SizedBox(
-                  width: (_w - 2 * _m) / 2 - 14,
-                  child: Row(children: [
-                    Container(width: 10, height: 8, color: Color(color[s]![0])),
-                    const SizedBox(width: 4),
-                    Expanded(
-                      child: Text(
-                        '$s - ${(fac[s] ?? []).join(', ')} - ${[
-                          if ((lec[s] ?? 0) > 0) '${lec[s]} lectures',
-                          if ((lab[s] ?? 0) > 0) '${lab[s]} lab session(s) (${labH[s]}h)',
-                        ].join('; ')}',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(fontSize: 6.5),
-                      ),
-                    ),
+          Builder(builder: (_) {
+            final cols = sorted.length > 8 ? 2 : 1;
+            final per = (sorted.length + cols - 1) ~/ cols;
+            Widget cell(String t, double fs, {bool bold = false, Color? bg, Color? fg}) => Container(
+                  color: bg,
+                  padding: const EdgeInsets.symmetric(horizontal: 3, vertical: 1),
+                  child: Text(t, maxLines: 1, overflow: TextOverflow.ellipsis,
+                      style: TextStyle(fontSize: fs, fontWeight: bold ? FontWeight.bold : FontWeight.normal, color: fg ?? const Color(0xFF0F172A))),
+                );
+            Widget table(List<String> rows) {
+              return Table(
+                columnWidths: const {0: FlexColumnWidth(15), 1: FlexColumnWidth(38), 2: FlexColumnWidth(47)},
+                border: TableBorder.all(color: const Color(0xFF94A3B8), width: 0.4),
+                children: [
+                  TableRow(children: [
+                    for (final h in ['Short form', 'Subject', 'Faculty'])
+                      cell(h, 6.5, bold: true, bg: const Color(0xFF0B2A5B), fg: Colors.white),
                   ]),
-                ),
-            ],
-          ),
+                  for (final s in rows)
+                    TableRow(decoration: BoxDecoration(color: Color(color[s]![0])), children: [
+                      cell(sAb[s] ?? s, 6.5, bold: true),
+                      cell(s, 6.5),
+                      cell((fac[s] ?? []).map((f) => '${fAb[f]} - $f').join('; '), 6.5),
+                    ]),
+                ],
+              );
+            }
+            return Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              for (int p = 0; p < cols; p++) ...[
+                if (p > 0) const SizedBox(width: 10),
+                Expanded(child: table(sorted.skip(p * per).take(per).toList())),
+              ],
+            ]);
+          }),
           const Spacer(),
           if (signatures.isNotEmpty)
             Row(children: [
@@ -653,6 +748,7 @@ class _PagePreview extends StatelessWidget {
             ]),
         ],
       ),
+       ]),
      ),
     );
   }
