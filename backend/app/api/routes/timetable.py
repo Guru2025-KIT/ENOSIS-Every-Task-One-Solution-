@@ -423,6 +423,8 @@ def _validate_and_normalize_constraint(payload: ConstraintCreate, db: Session) -
         "class_name": raw_payload.get("class_name") or raw_payload.get("className") or (divisions_in[0] if divisions_in else ""),
         "subject_name": raw_payload.get("subject_name") or raw_payload.get("subjectName") or (subjects_in[0] if subjects_in else ""),
         "faculty_name": raw_payload.get("faculty_name") or raw_payload.get("facultyName") or (faculty_in[0] if faculty_in else ""),
+        "batch_name": raw_payload.get("batch_name") or raw_payload.get("batch") or "",
+        "batchNames": raw_payload.get("batchNames") or raw_payload.get("batch_names") or ([] if not (raw_payload.get("batch_name") or raw_payload.get("batch")) else [raw_payload.get("batch_name") or raw_payload.get("batch")]),
         "day_name": raw_payload.get("day_name") or raw_payload.get("day") or "",
         "slot_number": raw_payload.get("slot_number") or raw_payload.get("slot") or (params.get("slot")),
     }
@@ -475,6 +477,81 @@ def delete_constraint(
     db.delete(constraint)
     db.commit()
     return {"status": "deleted"}
+
+
+@router.put("/locks/sync")
+def sync_locked_slots(
+    payload: dict[str, Any] = Body(...),
+    db: Session = Depends(get_db),
+    _: User = Depends(require_timetable_manager),
+):
+    """
+    Atomically replaces all fixed/locked slot constraints in the DB with the
+    current client list, ensuring unlocked slots (like removed locks) are
+    permanently deleted.
+    """
+    locks = payload.get("locks") or []
+
+    # Remove all existing fixed/locked constraints first
+    db.query(TimetableConstraint).filter(
+        (TimetableConstraint.constraint_type.in_(["fixed_slot", "fixed", "lock"]))
+        | (TimetableConstraint.description.ilike("Locked %"))
+    ).delete(synchronize_session=False)
+
+    created = 0
+    for item in locks:
+        if not isinstance(item, dict):
+            continue
+        cls_name = str(item.get("class_name") or item.get("className") or "").strip()
+        subj_name = str(item.get("subject_name") or item.get("subject") or "").strip()
+        fac_name = str(item.get("faculty_name") or item.get("faculty") or "").strip()
+        batch_name = str(item.get("batch_name") or item.get("batch") or "").strip()
+        day_name = str(item.get("day_name") or item.get("day") or "").strip()
+        slot_raw = item.get("slot_number") or item.get("slot")
+        try:
+            slot_num = int(slot_raw) if slot_raw is not None else None
+        except (TypeError, ValueError):
+            slot_num = None
+
+        if not cls_name or not subj_name or not day_name or slot_num is None:
+            continue
+
+        clean_batch = "" if batch_name in ("", "-", "All") else batch_name
+        batch_list = [clean_batch] if clean_batch else []
+        desc = item.get("description") or f"Locked {subj_name} on {day_name} Slot {slot_num} for {cls_name}"
+        if clean_batch and clean_batch not in desc:
+            desc = f"{desc} ({clean_batch})"
+
+        constraint = TimetableConstraint(
+            id=str(uuid.uuid4()),
+            constraint_type="fixed_slot",
+            priority="hard",
+            weight=10,
+            payload={
+                "rule_type": "fixed_slot",
+                "class_name": cls_name,
+                "subject_name": subj_name,
+                "faculty_name": fac_name,
+                "batch_name": clean_batch,
+                "day": day_name,
+                "day_name": day_name,
+                "slot": slot_num,
+                "slot_number": slot_num,
+                "classNames": [cls_name],
+                "subjectNames": [subj_name],
+                "facultyNames": [fac_name] if fac_name else [],
+                "batchNames": batch_list,
+                "days": [day_name],
+                "slotNumbers": [slot_num],
+            },
+            description=desc,
+            is_active=True,
+        )
+        db.add(constraint)
+        created += 1
+
+    db.commit()
+    return {"status": "synced", "active_locks": created}
 
 
 # ---------------------------------------------------------------------------
@@ -646,7 +723,7 @@ def create_room(payload: RoomCreate, db: Session = Depends(get_db), _: User = De
 
 @router.get("/rooms", response_model=list[RoomOut])
 def list_rooms(db: Session = Depends(get_db), _: User = Depends(get_current_user)):
-    return db.query(Room).all()
+    return db.query(Room).filter(Room.name != "__UNASSIGNED__").all()
 
 
 @router.put("/rooms/{room_id}", response_model=RoomOut)
@@ -863,15 +940,25 @@ def list_assignments_detailed(db: Session = Depends(get_db), _: User = Depends(g
         else:
             div_name = "All"
 
+        sub_name = a.subject.name if a.subject else "Unknown"
+        sub_lo = sub_name.lower()
+        has_batch = bool(a.batch_name and a.batch_name.strip() not in ("", "-", "all", "All", "none", "None"))
+        is_lab_row = (
+            (a.session_type or "").lower() == "lab"
+            or has_batch
+            or any(kw in sub_lo for kw in ("lab", "laboratory", "practical", "workshop"))
+        )
+        stype = "Lab" if is_lab_row else "Theory"
         hrs = (a.weekly_count or 1) * (a.duration_slots or 1) if (a.weekly_count and a.duration_slots) else (a.weekly_count or 3)
-        stype = "Lab" if (a.session_type or "").lower() == "lab" else "Theory"
+        if stype == "Lab" and hrs < 2:
+            hrs = 2
 
         result.append({
             "id": a.id,
             "faculty_id": a.faculty_id,
             "faculty_name": a.faculty.full_name if a.faculty else "Unknown",
             "subject_id": a.subject_id,
-            "subject_name": a.subject.name if a.subject else "Unknown",
+            "subject_name": sub_name,
             "subject_code": a.subject.code if a.subject else "",
             "division_id": a.division_id,
             "division_name": div_name,
@@ -1234,13 +1321,17 @@ def generate(
             c_days = c.get("days") or []
             c_slots = c.get("slotNumbers") or c.get("slot_numbers") or []
             c_classes = c.get("classNames") or c.get("class_names") or []
+            c_batches = c.get("batchNames") or c.get("batch_names") or [""]
+            if not c_batches:
+                c_batches = [""]
             for d in c_days:
                 for s in c_slots:
                     for cl in c_classes:
-                        try:
-                            existing_lock_keys.add((str(cl).strip().upper(), str(d).strip().title(), int(s)))
-                        except Exception:
-                            pass
+                        for cb in c_batches:
+                            try:
+                                existing_lock_keys.add((str(cl).strip().upper(), str(d).strip().title(), int(s), str(cb).strip().upper()))
+                            except Exception:
+                                pass
 
         db_fixed_cons = db.query(TimetableConstraint).filter(
             TimetableConstraint.is_active == True,
@@ -1277,6 +1368,8 @@ def generate(
             sub_name = p.get("subject_name") or p.get("subject") or ""
             cls_name = p.get("class_name") or p.get("className") or ""
             fac_name = p.get("faculty_name") or p.get("faculty") or ""
+            batch_list = p.get("batchNames") or p.get("batch_names") or []
+            batch_name = (batch_list[0] if isinstance(batch_list, list) and batch_list else "") or p.get("batch_name") or p.get("batch") or ""
 
             if not sub_name or not cls_name:
                 m = re.search(r"Locked (.*?) on (\w+) Slot (\d+) for (.*)", dbc.description)
@@ -1287,7 +1380,7 @@ def generate(
             if not cls_name or not sub_name:
                 continue
 
-            lock_key = (cls_name.strip().upper(), day_name.strip().title(), slot_num)
+            lock_key = (cls_name.strip().upper(), day_name.strip().title(), slot_num, str(batch_name).strip().upper())
             if lock_key not in existing_lock_keys:
                 existing_lock_keys.add(lock_key)
                 merged_constraints.append({
@@ -1297,6 +1390,7 @@ def generate(
                     "facultyNames": [fac_name] if fac_name else [],
                     "subjectNames": [sub_name],
                     "classNames": [cls_name],
+                    "batchNames": [str(batch_name).strip()] if str(batch_name).strip() not in ("", "-", "All") else [],
                     "days": [day_name],
                     "slotNumbers": [slot_num],
                 })
@@ -1627,6 +1721,11 @@ def publish_timetable(
 
     # 2. Process and store imported assignments from Excel
     assignments_input = payload.get("assignments", [])
+    has_assignments_payload = isinstance(assignments_input, list) and len(assignments_input) > 0
+    if has_assignments_payload:
+        # Replace stale workload rows cleanly so subsequent workbench/re-runs never see old Batches or types
+        db.query(TeachingAssignment).delete()
+        db.flush()
     if isinstance(assignments_input, list):
         for a in assignments_input:
             if not isinstance(a, dict):
@@ -1637,7 +1736,7 @@ def publish_timetable(
             a_class = str(a.get("className") or a.get("class_name") or "").strip()
             a_type = str(a.get("type", "Theory")).lower()
             a_hours = int(a.get("weeklyHours") or a.get("weekly_hours") or 3)
-            a_batch = str(a.get("batch") or "All")
+            a_batch = str(a.get("batch") or "All").strip()
             a_joint = a.get("joint_group_id")
 
             if not a_class or not a_sub_name:
@@ -1706,11 +1805,13 @@ def publish_timetable(
             # Match Faculty User
             fac_user = _match_or_create_faculty_user(a_fac, user_cache, all_existing_users, db)
 
-            # Upsert TeachingAssignment
+            # Upsert TeachingAssignment (keyed including session_type and batch_name so batches never collide)
             ta = db.query(TeachingAssignment).filter(
                 TeachingAssignment.faculty_id == fac_user.id,
                 TeachingAssignment.subject_id == sub.id,
                 TeachingAssignment.division_id == div.id,
+                TeachingAssignment.session_type == a_type,
+                TeachingAssignment.batch_name == a_batch,
             ).first()
             if not ta:
                 ta = TeachingAssignment(
@@ -1720,10 +1821,15 @@ def publish_timetable(
                     division_id=div.id,
                     session_type=a_type,
                     weekly_count=a_hours,
+                    duration_slots=1,
                     batch_name=a_batch,
                     joint_group_id=a_joint,
                 )
                 db.add(ta)
+                db.flush()
+            else:
+                ta.weekly_count = a_hours
+                ta.joint_group_id = a_joint
                 db.flush()
 
     # Clear old timetable entries
@@ -1801,29 +1907,26 @@ def publish_timetable(
                 fac_user = _match_or_create_faculty_user(cur_fac, user_cache, all_existing_users, db)
 
                 clean_rm_name = cur_rm.strip()
-                room = room_cache.get(clean_rm_name.lower()) if clean_rm_name else None
+                room = room_cache.get(clean_rm_name.lower()) if clean_rm_name else room_cache.get("__unassigned__")
                 if not room:
                     is_lab_room = "lab" in clean_sub_name.lower() or "lab" in clean_rm_name.lower()
-                    target_room_name = clean_rm_name if clean_rm_name else ("Lab 1" if is_lab_room else "Classroom 1")
+                    target_room_name = clean_rm_name if clean_rm_name else "__UNASSIGNED__"
                     existing_room = db.query(Room).filter(Room.name.ilike(target_room_name)).first()
                     if existing_room:
                         room = existing_room
                     else:
-                        existing_by_type = db.query(Room).filter(Room.type == (RoomType.LAB if is_lab_room else RoomType.LECTURE)).first()
-                        if existing_by_type:
-                            room = existing_by_type
-                        else:
-                            room = Room(
-                                id=str(uuid.uuid4()),
-                                name=target_room_name,
-                                type=RoomType.LAB if is_lab_room else RoomType.LECTURE,
-                                capacity=60,
-                            )
-                            db.add(room)
-                            db.flush()
+                        room = Room(
+                            id=str(uuid.uuid4()),
+                            name=target_room_name,
+                            type=RoomType.LAB if is_lab_room else RoomType.LECTURE,
+                            capacity=60,
+                            is_active=bool(clean_rm_name),
+                        )
+                        db.add(room)
+                        db.flush()
                     room_cache[target_room_name.lower().strip()] = room
 
-                is_lab = "lab" in clean_sub_name.lower() or "practical" in clean_sub_name.lower()
+                is_lab = "lab" in clean_sub_name.lower() or "practical" in clean_sub_name.lower() or (cur_bat not in ("", "-", "All"))
 
                 entry = TimetableEntry(
                     id=str(uuid.uuid4()),
@@ -1835,31 +1938,33 @@ def publish_timetable(
                     day=day_idx,
                     slot=slot_idx,
                     is_lab_block=is_lab,
-                    batch_name=cur_bat,
+                    batch_name=(cur_bat or "All")[:50],
                     session_type="lab" if is_lab else "lecture",
                     generated_at=now,
                 )
                 db.add(entry)
                 total_saved += 1
 
-            # Ensure TeachingAssignment exists for faculty
-            ta = db.query(TeachingAssignment).filter(
-                TeachingAssignment.faculty_id == fac_user.id,
-                TeachingAssignment.subject_id == sub.id,
-                TeachingAssignment.division_id == div.id,
-            ).first()
-            if not ta:
-                ta = TeachingAssignment(
-                    id=str(uuid.uuid4()),
-                    faculty_id=fac_user.id,
-                    subject_id=sub.id,
-                    division_id=div.id,
-                    session_type="lab" if is_lab else "theory",
-                    weekly_count=1,
-                    duration_slots=2 if is_lab else 1,
-                    batch_name=batch_name if batch_name != "All" else None,
-                )
-                db.add(ta)
+                if not has_assignments_payload:
+                    ta = db.query(TeachingAssignment).filter(
+                        TeachingAssignment.faculty_id == fac_user.id,
+                        TeachingAssignment.subject_id == sub.id,
+                        TeachingAssignment.division_id == div.id,
+                        TeachingAssignment.session_type == ("lab" if is_lab else "theory"),
+                        TeachingAssignment.batch_name == (cur_bat if cur_bat != "All" else None),
+                    ).first()
+                    if not ta:
+                        ta = TeachingAssignment(
+                            id=str(uuid.uuid4()),
+                            faculty_id=fac_user.id,
+                            subject_id=sub.id,
+                            division_id=div.id,
+                            session_type="lab" if is_lab else "theory",
+                            weekly_count=1,
+                            duration_slots=2 if is_lab else 1,
+                            batch_name=cur_bat if cur_bat != "All" else None,
+                        )
+                        db.add(ta)
 
             # Ensure AcademicClass exists for SLI
             ac = db.query(AcademicClass).filter(AcademicClass.division_id == div.id).first()
@@ -2027,7 +2132,8 @@ def get_published_timetable(
             fac_cache[e.faculty_id] = f.full_name if f else e.faculty_id
         if e.room_id not in room_cache:
             r = db.get(Room, e.room_id)
-            room_cache[e.room_id] = r.name if r else e.room_id
+            rm_name = r.name if r else e.room_id
+            room_cache[e.room_id] = "" if rm_name == "__UNASSIGNED__" else rm_name
 
         day_name = day_names[e.day] if 0 <= e.day < len(day_names) else f"Day_{e.day}"
         slot_key = f"{day_name}_{e.slot + 1}"  # 1-indexed for display
@@ -2045,6 +2151,8 @@ def get_published_timetable(
             c3 = room_cache[e.room_id]
             c4 = e.batch_name or "All"
         else:
+            if not room_cache[e.room_id]:
+                continue
             group_key = room_cache[e.room_id]
             c1 = sub_cache[e.subject_id]
             c2 = fac_cache[e.faculty_id]

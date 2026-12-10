@@ -203,6 +203,43 @@ class TimetableEngine:
         p, t = canon_person(pattern) or pattern.lower().strip(), canon_person(target) or target.lower().strip()
         return bool(p and t and (p == t or p in t or t in p))
 
+    def _norm_day(self, d, days):
+        """Normalise a day value to the canonical string used in ``days``.
+
+        Lock / availability constraints sometimes arrive with integer days
+        (a 0-based or 1-based index into ``working_days``) while the engine works
+        with the day *strings* from ``working_days``.  A bare ``d in days`` then
+        fails for every integer day and the whole lock is silently dropped, and
+        ``atoms.sort`` over mixed int/str days raises ``TypeError``.  This maps
+        any of {the string itself, an int index (interpreted per
+        ``solver.day_index_base``), a prefix/abbreviation} to the
+        matching canonical day string, or ``None`` when nothing matches.
+        """
+        if d in days:
+            return d
+        wd = self.S.working_days
+        if isinstance(d, bool):  # bool is a subclass of int — never a real day
+            return None
+        if isinstance(d, int):
+            # Integer days are ambiguous (0-based vs 1-based) and guessing wrong
+            # silently places a lock on the WRONG day.  Resolve the convention
+            # explicitly via ``solver.day_index_base``: 0 = Monday is
+            # working_days[0] (the Python/natural default); 1 = Monday is
+            # working_days[1] (ISO-style, Monday=1).  If locks land on the wrong
+            # day, set day_index_base = 1 on the solver (or, better, normalise
+            # days to strings in the solver's _parse_constraints).
+            base = int(getattr(self.S, "day_index_base", 0) or 0)
+            idx = d - base
+            if 0 <= idx < len(wd) and wd[idx] in days:
+                return wd[idx]
+        ds = str(d).strip().lower()
+        for w in wd:
+            if w in days:
+                wl = str(w).strip().lower()
+                if wl and (wl == ds or wl.startswith(ds) or ds.startswith(wl)):
+                    return w
+        return None
+
     def _bind_locks(self, sessions, active, days):
         from app.services.timetable_cpsat_solver import Constraint, SolverSession
 
@@ -211,7 +248,7 @@ class TimetableEngine:
         for c in active:
             if c.intent not in ("fixed", "force"):
                 continue
-            c_days = [d for d in (c.days or days) if d in days]
+            c_days = [nd for nd in (self._norm_day(d, days) for d in (c.days or days)) if nd is not None]
             c_slots = c.slot_numbers
             if not c_slots:
                 continue
@@ -452,6 +489,27 @@ class TimetableEngine:
                     reasons.append("Theory after lunch")
                     strict_block = True
                 continue
+            if con.intent == "avoid_first_period":
+                # Global soft rule (like no_theory_after_lunch): checked BEFORE
+                # _con_matches so an entity-less "avoid first period" still applies
+                # to every session.  Without this the engine silently dropped the
+                # intent (it matched neither the 'avoid'/'blacklist' nor the
+                # 'whitelist'/'preferred' branch).  (#3 engine side.)
+                if self.tslots and slots and slots[0] == self.tslots[0].slot_number:
+                    if is_hard:
+                        return 0, [], True, False
+                    pen += 1500
+                    reasons.append("First period")
+                    strict_block = True
+                continue
+            if con.intent == "avoid_last_period":
+                if self.tslots and slots and slots[-1] == self.tslots[-1].slot_number:
+                    if is_hard:
+                        return 0, [], True, False
+                    pen += 1500
+                    reasons.append("Last period")
+                    strict_block = True
+                continue
             if not self._con_matches(con, sess):
                 continue
             day_ok = not con.days or any(S._string_match(dd, day) for dd in con.days)
@@ -550,10 +608,13 @@ class TimetableEngine:
                 continue
             if not any(self._strict_match(fn, fkey) for fn in con.faculty_names):
                 continue
-            for d in [d for d in (con.days or days) if d in days]:
+            for d in (con.days or days):
+                nd = self._norm_day(d, days)
+                if nd is None:
+                    continue
                 for ts in self.tslots:
                     if not con.slot_numbers or ts.slot_number in con.slot_numbers:
-                        blocked.add((d, ts.slot_number))
+                        blocked.add((nd, ts.slot_number))
         return len(blocked)
 
     # ------------------------------------------------------------------ #

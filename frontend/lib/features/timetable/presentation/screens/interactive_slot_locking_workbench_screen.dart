@@ -52,18 +52,20 @@ class _InteractiveSlotLockingWorkbenchScreenState
     for (final con in provider.constraints) {
       final cat = con.category.toLowerCase();
       if (cat.contains('locked') || cat.contains('fixed') || cat.contains('force') || con.id.startsWith('lock_')) {
+        final batch = con.batchNames.isNotEmpty ? con.batchNames.first.trim() : '';
         for (final day in con.days) {
           for (final slot in con.slotNumbers) {
             for (final cls in con.classNames) {
-              final key = '${cls}_${day}_$slot';
+              final key = '${cls}_${day}_$slot${batch.isNotEmpty ? "::$batch" : ""}';
               _lockedSlots[key] = {
                 'subject': con.subjectNames.isNotEmpty ? con.subjectNames.first : 'Locked Course',
                 'faculty': con.facultyNames.isNotEmpty ? con.facultyNames.first : '',
                 'className': cls,
+                'batch': batch,
                 'day': day,
                 'slot': slot,
                 'isLocked': true,
-                'type': 'Theory',
+                'type': batch.isNotEmpty ? 'Lab' : 'Theory',
                 'category': con.category,
               };
             }
@@ -109,17 +111,24 @@ class _InteractiveSlotLockingWorkbenchScreenState
               }
             }
 
+            final batchList = p['batchNames'] ?? p['batch_names'];
+            final String batch = (batchList is List && batchList.isNotEmpty)
+                ? batchList.first.toString().trim()
+                : (p['batch_name']?.toString().trim() ?? p['batch']?.toString().trim() ?? '');
+
             final slot = slotRaw is int ? slotRaw : int.tryParse(slotRaw?.toString() ?? '');
             if (cls.isNotEmpty && day.isNotEmpty && slot != null && subj.isNotEmpty) {
-              final key = '${cls}_${day}_$slot';
+              final cleanBatch = (batch == 'All' || batch == '-') ? '' : batch;
+              final key = '${cls}_${day}_$slot${cleanBatch.isNotEmpty ? "::$cleanBatch" : ""}';
               _lockedSlots[key] = {
                 'subject': subj,
                 'faculty': fac,
                 'className': cls,
+                'batch': cleanBatch,
                 'day': day,
                 'slot': slot,
                 'isLocked': true,
-                'type': 'Theory',
+                'type': cleanBatch.isNotEmpty ? 'Lab' : 'Theory',
                 'category': 'Fixed Slot | Locked ($subj)',
               };
             }
@@ -139,6 +148,7 @@ class _InteractiveSlotLockingWorkbenchScreenState
 
     // Add current locked slots as constraints into provider
     _lockedSlots.forEach((key, val) {
+      final b = (val['batch'] ?? '').toString().trim();
       provider.addConstraint(
         TimetableConstraint(
           id: 'lock_$key',
@@ -148,6 +158,7 @@ class _InteractiveSlotLockingWorkbenchScreenState
               : [],
           subjectNames: [val['subject'].toString().trim()],
           classNames: [val['className'].toString().trim()],
+          batchNames: (b.isNotEmpty && b != 'All' && b != '-') ? [b] : [],
           days: [val['day'].toString().trim()],
           slotNumbers: [val['slot'] is int ? val['slot'] as int : int.parse(val['slot'].toString())],
         ),
@@ -160,6 +171,8 @@ class _InteractiveSlotLockingWorkbenchScreenState
     final subjectName = subjectData['subjectName'] ?? subjectData['subject'] ?? 'Subject';
     final facultyName = subjectData['facultyName'] ?? subjectData['faculty'] ?? '';
     final type = subjectData['type'] ?? 'Theory';
+    final rawBatch = (subjectData['batch'] ?? '').toString().trim();
+    final batch = (rawBatch == 'All' || rawBatch == '-') ? '' : rawBatch;
     final subjectCategory = provider.getSubjectCategory(subjectName);
 
     // Multi-class cohort sync for Institutional & Departmental subjects
@@ -171,11 +184,19 @@ class _InteractiveSlotLockingWorkbenchScreenState
 
     setState(() {
       for (final d in targetDivs) {
-        final key = '${d}_${day}_$slot';
+        if (batch.isNotEmpty) {
+          // Locking a batch lab removes any whole-class lock on that slot, but preserves other batches
+          _lockedSlots.remove('${d}_${day}_$slot');
+        } else {
+          // Locking a whole-class theory replaces any prior locks on that slot
+          _lockedSlots.removeWhere((_, v) => v['className'] == d && v['day'] == day && v['slot'] == slot);
+        }
+        final key = '${d}_${day}_$slot${batch.isNotEmpty ? "::$batch" : ""}';
         _lockedSlots[key] = {
           'subject': subjectName,
           'faculty': facultyName,
           'className': d,
+          'batch': batch,
           'day': day,
           'slot': slot,
           'isLocked': true,
@@ -203,9 +224,28 @@ class _InteractiveSlotLockingWorkbenchScreenState
     }
   }
 
-  void _unlockSlot(String div, String day, int slot) {
+  Future<void> _syncLocksToBackend() async {
+    try {
+      final locksList = _lockedSlots.entries.map((entry) {
+        final val = entry.value;
+        final b = (val['batch'] ?? '').toString().trim();
+        return {
+          'class_name': val['className'],
+          'subject_name': val['subject'],
+          'faculty_name': val['faculty'],
+          'batch_name': (b != 'All' && b != '-') ? b : '',
+          'day_name': val['day'],
+          'slot_number': val['slot'],
+          'description': 'Locked ${val['subject']} on ${val['day']} Slot ${val['slot']} for ${val['className']}',
+        };
+      }).toList();
+      await ApiClient.putJson('/timetable/locks/sync', {'locks': locksList}).catchError((_) => http.Response('{}', 200));
+    } catch (_) {}
+  }
+
+  Future<void> _unlockSlot(String div, String day, int slot, {String? exactKey}) async {
     final provider = context.read<TimetableProvider>();
-    final key = '${div}_${day}_$slot';
+    final key = exactKey ?? '${div}_${day}_$slot';
     final slotData = _lockedSlots[key];
     if (slotData == null) return;
 
@@ -216,64 +256,23 @@ class _InteractiveSlotLockingWorkbenchScreenState
       if (subjectCategory == 'institutional' || subjectCategory == 'departmental') {
         final siblingDivs = provider.getCohortSiblingClasses(div);
         for (final d in siblingDivs) {
-          _lockedSlots.remove('${d}_${day}_$slot');
+          _lockedSlots.removeWhere((_, v) => v['className'] == d && v['day'] == day && v['slot'] == slot);
         }
       } else {
         _lockedSlots.remove(key);
       }
-      _hasUnsavedChanges = true;
+      _hasUnsavedChanges = false;
     });
 
     _syncLockedSlotsToProvider();
+    await _syncLocksToBackend();
   }
 
   Future<void> _saveLockedSlots({bool showSuccessMessage = true}) async {
     setState(() => _isSavingLocks = true);
 
     _syncLockedSlotsToProvider();
-
-    // Persist locked slots to backend DB via API so they are stored permanently
-    try {
-      final futures = <Future>[];
-      for (final entry in _lockedSlots.entries) {
-        final val = entry.value;
-        final payload = {
-          'constraint_type': 'fixed_slot',
-          'rule_type': 'fixed_slot',
-          'priority': 'hard',
-          'description': 'Locked ${val['subject']} on ${val['day']} Slot ${val['slot']} for ${val['className']}',
-          'is_active': true,
-          'class_name': val['className'],
-          'subject_name': val['subject'],
-          'faculty_name': val['faculty'],
-          'day_name': val['day'],
-          'slot_number': val['slot'],
-          'classNames': [val['className']],
-          'subjectNames': [val['subject']],
-          'facultyNames': (val['faculty'] != null && val['faculty'].toString().isNotEmpty) ? [val['faculty']] : [],
-          'days': [val['day']],
-          'slotNumbers': [val['slot']],
-          'payload': {
-            'class_name': val['className'],
-            'subject_name': val['subject'],
-            'faculty_name': val['faculty'],
-            'day': val['day'],
-            'day_name': val['day'],
-            'slot': val['slot'],
-            'slot_number': val['slot'],
-            'classNames': [val['className']],
-            'subjectNames': [val['subject']],
-            'facultyNames': (val['faculty'] != null && val['faculty'].toString().isNotEmpty) ? [val['faculty']] : [],
-            'days': [val['day']],
-            'slotNumbers': [val['slot']],
-          }
-        };
-        futures.add(ApiClient.postJson('/timetable/constraints', payload).catchError((_) => http.Response('{}', 200)));
-      }
-      if (futures.isNotEmpty) {
-        await Future.wait(futures);
-      }
-    } catch (_) {}
+    await _syncLocksToBackend();
 
     setState(() {
       _isSavingLocks = false;
@@ -289,7 +288,9 @@ class _InteractiveSlotLockingWorkbenchScreenState
               const SizedBox(width: 12),
               Expanded(
                 child: Text(
-                  '${_lockedSlots.length} subject slot(s) locked & confirmed! They will strictly apply during timetable generation.',
+                  _lockedSlots.isEmpty
+                      ? 'All locks cleared & saved! Tap Auto-Generate to update the timetable.'
+                      : '${_lockedSlots.length} subject slot(s) locked & synced! Tap Auto-Generate to update the timetable.',
                   style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 13),
                 ),
               ),
@@ -831,6 +832,7 @@ class _InteractiveSlotLockingWorkbenchScreenState
 
     final nameCtrl = TextEditingController();
     final facultyCtrl = TextEditingController();
+    final batchCtrl = TextEditingController();
     String selectedType = 'Theory';
     String selectedCategory = 'class';
 
@@ -896,6 +898,9 @@ class _InteractiveSlotLockingWorkbenchScreenState
                           if (match.facultyName.isNotEmpty && facultyCtrl.text.isEmpty) {
                             facultyCtrl.text = match.facultyName;
                           }
+                          if (match.batch.isNotEmpty && match.batch != '-' && match.batch != 'All' && batchCtrl.text.isEmpty) {
+                            batchCtrl.text = match.batch;
+                          }
                           setDialogState(() {
                             selectedCategory = provider.getSubjectCategory(val);
                             selectedType = match.type;
@@ -949,6 +954,23 @@ class _InteractiveSlotLockingWorkbenchScreenState
                         },
                       ),
                       const SizedBox(height: 14),
+                      const Text('Batch (Optional, for Labs):', style: TextStyle(color: Colors.white70, fontSize: 12, fontWeight: FontWeight.bold)),
+                      const SizedBox(height: 6),
+                      TextField(
+                        controller: batchCtrl,
+                        style: const TextStyle(color: Colors.white, fontSize: 13.5),
+                        decoration: InputDecoration(
+                          hintText: 'e.g. a1,12 or batch3 (leave empty for Theory)',
+                          hintStyle: const TextStyle(color: Color(0xFF64748B), fontSize: 12),
+                          filled: true,
+                          fillColor: const Color(0xFF1E293B),
+                          contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                          border: OutlineInputBorder(borderRadius: BorderRadius.circular(10), borderSide: const BorderSide(color: Color(0xFF334155))),
+                          enabledBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(10), borderSide: const BorderSide(color: Color(0xFF334155))),
+                          focusedBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(10), borderSide: const BorderSide(color: Color(0xFFEA580C))),
+                        ),
+                      ),
+                      const SizedBox(height: 14),
                       const Text('Category (Controls Cohort Auto-Sync):', style: TextStyle(color: Colors.white70, fontSize: 12, fontWeight: FontWeight.bold)),
                       const SizedBox(height: 6),
                       Wrap(
@@ -996,11 +1018,13 @@ class _InteractiveSlotLockingWorkbenchScreenState
                     final sName = nameCtrl.text.trim();
                     if (sName.isEmpty) return;
                     final fName = facultyCtrl.text.trim();
+                    final bName = batchCtrl.text.trim();
                     provider.setSubjectCategory(sName, selectedCategory);
                     final subjectData = {
                       'subjectName': sName,
                       'facultyName': fName,
-                      'type': selectedType,
+                      'batch': bName,
+                      'type': bName.isNotEmpty ? 'Lab' : selectedType,
                       'category': selectedCategory,
                     };
                     Navigator.pop(context);
@@ -1147,7 +1171,7 @@ class _InteractiveSlotLockingWorkbenchScreenState
               child: const Icon(Icons.save_rounded, color: Colors.white, size: 22),
             ),
             tooltip: 'Save Locked Slots',
-            onPressed: _lockedSlots.isEmpty ? null : () => _saveLockedSlots(),
+            onPressed: _isSavingLocks ? null : () => _saveLockedSlots(),
           ),
           IconButton(
             icon: const Icon(Icons.category, color: Color(0xFFFB923C), size: 20),
@@ -1292,7 +1316,7 @@ class _InteractiveSlotLockingWorkbenchScreenState
 
             const SizedBox(height: 18),
 
-            // ── DIVISION SELECTOR & HOME CLASSROOM BADGE ─────────────────────
+            // ── DIVISION SELECTOR ──────────────────────────────────────────
             Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
@@ -1320,28 +1344,6 @@ class _InteractiveSlotLockingWorkbenchScreenState
                       }).toList(),
                       onChanged: (val) => setState(() => _selectedDivision = val),
                     ),
-                  ),
-                ),
-                const SizedBox(height: 10),
-                Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
-                  decoration: BoxDecoration(
-                    color: const Color(0xFF0F172A),
-                    borderRadius: BorderRadius.circular(12),
-                    border: Border.all(color: const Color(0xFF334155)),
-                  ),
-                  child: Row(
-                    children: [
-                      const Icon(Icons.meeting_room, color: Color(0xFFF97316), size: 16),
-                      const SizedBox(width: 6),
-                      Flexible(
-                        child: Text(
-                          'Home Classroom: ${_selectedDivision != null ? provider.getHomeClassroomForDivision(_selectedDivision!) : "Assigned"}',
-                          style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 12),
-                          overflow: TextOverflow.ellipsis,
-                        ),
-                      ),
-                    ],
                   ),
                 ),
               ],
@@ -1433,7 +1435,7 @@ class _InteractiveSlotLockingWorkbenchScreenState
                 onPressed: _showAddSubjectDialog,
               ),
               InkWell(
-                onTap: _lockedSlots.isEmpty ? null : () => _saveLockedSlots(),
+                onTap: _isSavingLocks ? null : () => _saveLockedSlots(),
                 borderRadius: BorderRadius.circular(6),
                 child: Container(
                   padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
@@ -1585,6 +1587,7 @@ class _InteractiveSlotLockingWorkbenchScreenState
         final facName = a['facultyName'] as String? ?? '';
         final hrs = a['weeklyHours'] as int? ?? 3;
         final type = a['type'] as String? ?? 'Theory';
+        final batch = (a['batch'] as String? ?? '').trim();
         final divs = (a['divisions'] is List) ? (a['divisions'] as List).join(', ') : '';
 
         final subjectData = {
@@ -1592,6 +1595,7 @@ class _InteractiveSlotLockingWorkbenchScreenState
           'facultyName': facName,
           'weeklyHours': hrs,
           'type': type,
+          'batch': batch,
           'category': category,
           'divisions': a['divisions'],
         };
@@ -1649,7 +1653,22 @@ class _InteractiveSlotLockingWorkbenchScreenState
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                   ),
-                  if (divs.isNotEmpty) ...[
+                  if (batch.isNotEmpty && batch != '-' && batch != 'All') ...[
+                    const SizedBox(height: 3),
+                    Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 1),
+                      decoration: BoxDecoration(
+                        color: borderColor.withValues(alpha: 0.15),
+                        borderRadius: BorderRadius.circular(4),
+                      ),
+                      child: Text(
+                        'Batch: $batch',
+                        style: TextStyle(fontSize: 9, fontWeight: FontWeight.bold, color: textColor),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                  ] else if (divs.isNotEmpty) ...[
                     const SizedBox(height: 3),
                     Container(
                       padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 1),
@@ -1747,8 +1766,9 @@ class _InteractiveSlotLockingWorkbenchScreenState
                     ...timeSlots.map((ts) {
                       final slotNum = ts.lectureNumber;
                       final isBreak = ts.isBreak;
-                      final key = '${selectedDivision}_${day}_$slotNum';
-                      final lockedData = _lockedSlots[key];
+                      final cellLocks = _lockedSlots.entries
+                          .where((e) => e.value['className'] == selectedDivision && e.value['day'] == day && e.value['slot'] == slotNum)
+                          .toList();
 
                       if (isBreak) {
                         return DataCell(
@@ -1781,35 +1801,47 @@ class _InteractiveSlotLockingWorkbenchScreenState
                             _lockSlot(selectedDivision, day, slotNum, details.data);
                           },
                           builder: (context, candidateData, rejectedData) {
-                            if (lockedData != null) {
-                              return InkWell(
-                                onTap: () => _unlockSlot(selectedDivision, day, slotNum),
-                                child: Container(
-                                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
-                                  decoration: BoxDecoration(
-                                    color: const Color(0xFFEEF2FF),
-                                    borderRadius: BorderRadius.circular(8),
-                                    border: Border.all(color: const Color(0xFF818CF8), width: 1.5),
-                                  ),
-                                  child: Row(
-                                    mainAxisSize: MainAxisSize.min,
-                                    children: [
-                                      const Icon(Icons.lock, color: Color(0xFF4F46E5), size: 14),
-                                      const SizedBox(width: 4),
-                                      Flexible(
-                                        child: Text(
-                                          lockedData['subject'],
-                                          style: const TextStyle(
-                                            fontWeight: FontWeight.w800,
-                                            fontSize: 11,
-                                            color: Color(0xFF3730A3),
-                                          ),
-                                          overflow: TextOverflow.ellipsis,
+                            if (cellLocks.isNotEmpty) {
+                              return Column(
+                                mainAxisAlignment: MainAxisAlignment.center,
+                                mainAxisSize: MainAxisSize.min,
+                                children: cellLocks.map((lockEntry) {
+                                  final ld = lockEntry.value;
+                                  final lb = (ld['batch'] ?? '').toString().trim();
+                                  final displayLabel = lb.isNotEmpty ? '${ld['subject']} ($lb)' : '${ld['subject']}';
+                                  return Padding(
+                                    padding: const EdgeInsets.symmetric(vertical: 1.5),
+                                    child: InkWell(
+                                      onTap: () => _unlockSlot(selectedDivision, day, slotNum, exactKey: lockEntry.key),
+                                      child: Container(
+                                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                                        decoration: BoxDecoration(
+                                          color: const Color(0xFFEEF2FF),
+                                          borderRadius: BorderRadius.circular(8),
+                                          border: Border.all(color: const Color(0xFF818CF8), width: 1.5),
+                                        ),
+                                        child: Row(
+                                          mainAxisSize: MainAxisSize.min,
+                                          children: [
+                                            const Icon(Icons.lock, color: Color(0xFF4F46E5), size: 13),
+                                            const SizedBox(width: 4),
+                                            Flexible(
+                                              child: Text(
+                                                displayLabel,
+                                                style: const TextStyle(
+                                                  fontWeight: FontWeight.w800,
+                                                  fontSize: 10.5,
+                                                  color: Color(0xFF3730A3),
+                                                ),
+                                                overflow: TextOverflow.ellipsis,
+                                              ),
+                                            ),
+                                          ],
                                         ),
                                       ),
-                                    ],
-                                  ),
-                                ),
+                                    ),
+                                  );
+                                }).toList(),
                               );
                             }
 

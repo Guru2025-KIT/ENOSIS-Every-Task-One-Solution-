@@ -1020,26 +1020,29 @@ class _GenerateTimetableScreenState extends State<GenerateTimetableScreen> with 
                           continue;
                         }
 
-                        // Check if this slot and the next slot form a contiguous 2-hour lab session
-                        bool isTwoHourLab = false;
-                        if (sIdx + 1 < timeSlots.length) {
-                          final nextSlot = timeSlots[sIdx + 1];
-                          if (!nextSlot.isBreak) {
-                            String nextKey = '${d}_${nextSlot.lectureNumber}';
-                            List<String>? nextData = generated[selectedClass]?[nextKey];
-                            if (nextData != null && nextData.isNotEmpty) {
-                              String nextSubj = nextData[0].trim();
-                              bool isLabSession = rawSubj.toLowerCase().contains('lab') ||
-                                  (cellData.length > 3 && cellData[3] != 'All' && cellData[3] != '-' && cellData[3].isNotEmpty);
-                              if (isLabSession && rawSubj == nextSubj && (cellData.length < 2 || nextData.length < 2 || cellData[1] == nextData[1])) {
-                                isTwoHourLab = true;
-                              }
-                            }
+                        // Check if this slot and subsequent slots form a contiguous multi-hour lab session (2+ slots)
+                        final bool isLabSession = rawSubj.toLowerCase().contains('lab') ||
+                            rawSubj.toLowerCase().contains('practical') ||
+                            (cellData.length > 3 && cellData[3] != 'All' && cellData[3] != '-' && cellData[3].isNotEmpty);
+                        int labSpan = 1;
+                        if (isLabSession) {
+                          while (sIdx + labSpan < timeSlots.length) {
+                            final nextSlot = timeSlots[sIdx + labSpan];
+                            if (nextSlot.isBreak) break;
+                            final nextKey = '${d}_${nextSlot.lectureNumber}';
+                            final List<String>? nextData = generated[selectedClass]?[nextKey];
+                            if (nextData == null || nextData.isEmpty) break;
+                            final String nextSubj = nextData[0].trim();
+                            final bool sameSubj = rawSubj == nextSubj;
+                            final bool sameFac = cellData.length < 2 || nextData.length < 2 || cellData[1] == nextData[1];
+                            final bool sameBat = cellData.length < 4 || nextData.length < 4 || cellData[3] == nextData[3];
+                            if (!sameSubj || !sameFac || !sameBat) break;
+                            labSpan++;
                           }
                         }
 
-                        if (isTwoHourLab) {
-                          final double mergedHeight = singleHeight * 2 + 4.0;
+                        if (labSpan >= 2) {
+                          final double mergedHeight = singleHeight * labSpan + (labSpan - 1) * 4.0;
                           dayWidgets.add(
                             Padding(
                               padding: const EdgeInsets.only(bottom: 4.0),
@@ -1055,7 +1058,7 @@ class _GenerateTimetableScreenState extends State<GenerateTimetableScreen> with 
                               ),
                             ),
                           );
-                          sIdx += 2;
+                          sIdx += labSpan;
                         } else {
                           dayWidgets.add(
                             Padding(
@@ -1566,9 +1569,7 @@ class _GenerateTimetableScreenState extends State<GenerateTimetableScreen> with 
                       return;
                     }
                     final fac = facultyController.text.trim();
-                    final rm = roomController.text.trim().isNotEmpty
-                        ? roomController.text.trim()
-                        : provider.getHomeClassroomForDivision(targetClass);
+                    final rm = roomController.text.trim();
                     final bt = batchController.text.trim().isNotEmpty ? batchController.text.trim() : 'All';
 
                     provider.updateSlotLecture(
@@ -1737,19 +1738,17 @@ class _GenerateTimetableScreenState extends State<GenerateTimetableScreen> with 
     String room = cellData.length > 2 ? cellData[2] : '';
     String batch = cellData.length > 3 ? cellData[3] : '';
 
-    if (batch != 'All' && batch != '-') {
-      batch = provider.getBatchAlias(className, batch);
-    } else {
-      batch = '';
-    }
-
     List<String> subjs = rawSubj.split(' | ');
     List<String> facs = fac.split(' | ');
     List<String> rooms = room.split(' | ');
-    List<String> batches = batch.split(' | ');
+    List<String> batches = batch
+        .split(' | ')
+        .map((b) => (b.trim() == 'All' || b.trim() == '-') ? '' : provider.getBatchAlias(className, b.trim()))
+        .toList();
+    final hasAnyBatch = batches.any((b) => b.isNotEmpty);
 
     final cat = provider.getSubjectCategory(rawSubj);
-    bool isLab = isTwoHourLab || rawSubj.toLowerCase().contains('lab') || batch.isNotEmpty;
+    bool isLab = isTwoHourLab || rawSubj.toLowerCase().contains('lab') || hasAnyBatch;
 
     // Distinct Theme Palette:
     // Blue for Lectures (Theory) & Orange for Labs (Practicals) as per ENOSIS theme

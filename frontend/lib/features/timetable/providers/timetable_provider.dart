@@ -68,13 +68,8 @@ class TimetableProvider extends ChangeNotifier {
   }
 
   String getHomeClassroomForDivision(String divisionName) {
-    if (divisionName.isEmpty) return 'Room 101';
-    final classrooms = _roomModels.where((r) => r.type.toLowerCase() != 'lab').toList();
-    if (classrooms.isNotEmpty) {
-      final idx = divisionName.hashCode.abs() % classrooms.length;
-      return classrooms[idx].name;
-    }
-    return 'Room 101';
+    // Classroom & lab room allocation temporarily disabled
+    return '';
   }
 
   // Initialization & Data Loading
@@ -463,24 +458,10 @@ class TimetableProvider extends ChangeNotifier {
   }
 
   String getBatchAlias(String className, String batchName) {
-    if (batchName.isEmpty || batchName == 'All' || batchName == '-') return '';
-    try {
-      var parts = className.split('-');
-      if (parts.length >= 3) {
-        String year = parts[0]; 
-        String div = parts[2];  
-        var divInfo = _divisionStructure[year]?.firstWhere((d) => d['division'] == div);
-        if (divInfo != null) {
-          int idx = int.tryParse(batchName.replaceAll(RegExp(r'[^0-9]'), '')) ?? 1;
-          idx--; 
-          var aliases = divInfo['aliases'] as List<dynamic>;
-          if (idx >= 0 && idx < aliases.length) {
-            return aliases[idx];
-          }
-        }
-      }
-    } catch (_) {}
-    return batchName; 
+    final trimmed = batchName.trim();
+    if (trimmed.isEmpty || trimmed == 'All' || trimmed == '-') return '';
+    // Always preserve exact batch names specified in the uploaded workload sheet
+    return trimmed;
   }
   // Natural Language Rule Parsing
   bool _stringMatches(String a, String b) {
@@ -514,7 +495,16 @@ class TimetableProvider extends ChangeNotifier {
     final t = text.toLowerCase();
     if (t.contains('replace') || t.contains('fill')) return 'fill';
     if (t.contains('between') || t.contains('only in') || t.contains('only at')) return 'whitelist';
-    if (t.contains('not ') || t.contains("don't") || t.contains('unavailable') || t.contains('avoid') || t.contains('no lecture') || t.contains("shouldn't") || t.contains('no theory after lunch') || t.contains('off') || t.contains('leave')) return 'blacklist';
+    // Specific soft-preference intents MUST be checked BEFORE the generic
+    // 'avoid'/'not ' clause below: "avoid first period" / "no theory after lunch"
+    // contain 'avoid' / were in the blacklist bucket, so they'd be misclassified
+    // as 'blacklist' (a hard-ish avoid) — turning a soft preference into a hard
+    // block.  Same #3 root cause as _resolveIntent. (#3 NLP side.)
+    if (t.contains('no theory after lunch')) return 'no_theory_after_lunch';
+    if (t.contains('avoid first period')) return 'avoid_first_period';
+    if (t.contains('avoid last period')) return 'avoid_last_period';
+    if (t.contains('workload balance')) return 'workload_balance';
+    if (t.contains('not ') || t.contains("don't") || t.contains('unavailable') || t.contains('avoid') || t.contains('no lecture') || t.contains("shouldn't") || t.contains('off') || t.contains('leave')) return 'blacklist';
     if (t.contains('1st') || t.contains('first') || t.contains('last') || t.contains('keep') || t.contains('fix') || t.contains('assign') || t.contains('schedule') || t.contains('always') || t.contains('set')) return 'fixed';
     return 'fixed';
   }
@@ -628,13 +618,19 @@ class TimetableProvider extends ChangeNotifier {
               }
             }
 
+            final batchList = p['batchNames'] ?? p['batch_names'];
+            final String batch = (batchList is List && batchList.isNotEmpty)
+                ? batchList.first.toString().trim()
+                : (p['batch_name']?.toString().trim() ?? p['batch']?.toString().trim() ?? '');
+
             final slot = slotRaw is int ? slotRaw : int.tryParse(slotRaw?.toString() ?? '');
             if (cls.isNotEmpty && day.isNotEmpty && slot != null && subj.isNotEmpty) {
-              final key = '${cls}_${day}_$slot';
+              final key = '${cls}_${day}_$slot${batch.isNotEmpty ? "_$batch" : ""}';
               final alreadyExists = _constraints.any((c) =>
                   c.classNames.contains(cls) &&
                   c.days.contains(day) &&
-                  c.slotNumbers.contains(slot));
+                  c.slotNumbers.contains(slot) &&
+                  (batch.isEmpty ? c.batchNames.isEmpty : c.batchNames.contains(batch)));
               if (!alreadyExists) {
                 _constraints.add(
                   TimetableConstraint(
@@ -643,6 +639,7 @@ class TimetableProvider extends ChangeNotifier {
                     facultyNames: fac.isNotEmpty ? [fac] : [],
                     subjectNames: [subj],
                     classNames: [cls],
+                    batchNames: (batch.isNotEmpty && batch != '-' && batch != 'All') ? [batch] : [],
                     days: [day],
                     slotNumbers: [slot],
                   ),
@@ -700,6 +697,7 @@ class TimetableProvider extends ChangeNotifier {
         'facultyNames': c.facultyNames,
         'subjectNames': c.subjectNames,
         'classNames': c.classNames,
+        'batchNames': c.batchNames,
         'days': c.days,
         'slotNumbers': c.slotNumbers,
       }).toList();
@@ -779,12 +777,16 @@ class TimetableProvider extends ChangeNotifier {
     if (cat.contains('parallel') || cat.contains('combined') || cat.contains('joint session') || cat.contains('elective')) return 'parallel';
     if (cat.contains('replacement') || cat.contains('substitute free') || cat.contains('fill')) return 'fill';
     if (cat.contains('holiday') || cat.contains('closed')) return 'holiday';
-    if (cat.contains('unavailable') || cat.contains('block') || cat.contains('avoid') || cat.contains('not ')) return 'blacklist';
-    if (cat.contains('preferred') || cat.contains('only') || cat.contains('whitelist')) return 'preferred';
+    // Specific soft-preference intents MUST be checked BEFORE the generic
+    // 'avoid'/'not ' clause below: "avoid first period" contains "avoid", so the
+    // generic check would misclassify it as 'blacklist' (a hard-ish avoid) and
+    // silently turn a soft preference into a hard block. (#3 Flutter side.)
+    if (cat.contains('no theory after lunch')) return 'no_theory_after_lunch';
     if (cat.contains('avoid first period')) return 'avoid_first_period';
     if (cat.contains('avoid last period')) return 'avoid_last_period';
     if (cat.contains('workload balance')) return 'workload_balance';
-    if (cat.contains('no theory after lunch')) return 'no_theory_after_lunch';
+    if (cat.contains('unavailable') || cat.contains('block') || cat.contains('avoid') || cat.contains('not ')) return 'blacklist';
+    if (cat.contains('preferred') || cat.contains('only') || cat.contains('whitelist')) return 'preferred';
 
     // Check if category has '|' separated parts with an explicit intent code
     final parts = con.category.split('|');
