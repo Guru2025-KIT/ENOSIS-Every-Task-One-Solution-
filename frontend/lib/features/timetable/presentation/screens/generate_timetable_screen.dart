@@ -225,7 +225,7 @@ class _GenerateTimetableScreenState extends State<GenerateTimetableScreen> with 
           html.document.body?.append(anchor);
           anchor.click();
           anchor.remove();
-          html.Url.revokeObjectUrl(url);
+          Future.delayed(const Duration(seconds: 2), () => html.Url.revokeObjectUrl(url));
         }
 
         if (mounted) {

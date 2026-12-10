@@ -561,6 +561,16 @@ class TimetableRepository {
     return {};
   }
 
+  String _extractErrorMessage(dynamic response, String fallback) {
+    try {
+      final decoded = jsonDecode(response.body);
+      if (decoded is Map<String, dynamic> && decoded['detail'] != null) {
+        return '$fallback (${response.statusCode}): ${decoded['detail']}';
+      }
+    } catch (_) {}
+    return '$fallback (HTTP ${response.statusCode})';
+  }
+
   Future<List<int>> exportPdf({
     required String viewTitle,
     required String viewType,
@@ -575,24 +585,29 @@ class TimetableRepository {
     List<Map<String, String>>? signatures,
     List<String>? classes,
   }) async {
-    final response = await ApiClient.postJson('/timetable/export/pdf', {
-      if (header != null) 'header': header,
-      if (classTeachers != null) 'class_teachers': classTeachers,
-      if (signatures != null) 'signatures': signatures,
-      if (classes != null) 'classes': classes,
-      'view_title': viewTitle,
-      'view_type': viewType,
-      'target': target,
-      'all_classes': allClasses,
-      if (days != null) 'days': days,
-      if (timeSlots != null) 'time_slots': timeSlots,
-      if (gridData != null) 'grid_data': gridData,
-      if (multiGridData != null) 'multi_grid_data': multiGridData,
-    });
+    final response = await ApiClient.postJson(
+      '/timetable/export/pdf',
+      {
+        if (header != null) 'header': header,
+        if (classTeachers != null) 'class_teachers': classTeachers,
+        if (signatures != null) 'signatures': signatures,
+        if (classes != null) 'classes': classes,
+        'view_title': viewTitle,
+        'view_type': viewType,
+        'target': target,
+        'all_classes': allClasses,
+        if (days != null) 'days': days,
+        if (timeSlots != null) 'time_slots': timeSlots,
+        if (gridData != null) 'grid_data': gridData,
+        if (multiGridData != null) 'multi_grid_data': multiGridData,
+      },
+      timeout: const Duration(seconds: 60),
+      retryOnTimeout: false,
+    );
     if (response.statusCode == 200) {
       return response.bodyBytes;
     }
-    throw TimetableException('Failed to export PDF');
+    throw TimetableException(_extractErrorMessage(response, 'Failed to export PDF'));
   }
 
   Future<List<int>> exportExcel({
@@ -605,20 +620,25 @@ class TimetableRepository {
     bool allClasses = false,
     Map<String, dynamic>? multiGridData,
   }) async {
-    final response = await ApiClient.postJson('/timetable/export/excel', {
-      'view_title': viewTitle,
-      'view_type': viewType,
-      'target': target,
-      'all_classes': allClasses,
-      if (days != null) 'days': days,
-      if (timeSlots != null) 'time_slots': timeSlots,
-      if (gridData != null) 'grid_data': gridData,
-      if (multiGridData != null) 'multi_grid_data': multiGridData,
-    });
+    final response = await ApiClient.postJson(
+      '/timetable/export/excel',
+      {
+        'view_title': viewTitle,
+        'view_type': viewType,
+        'target': target,
+        'all_classes': allClasses,
+        if (days != null) 'days': days,
+        if (timeSlots != null) 'time_slots': timeSlots,
+        if (gridData != null) 'grid_data': gridData,
+        if (multiGridData != null) 'multi_grid_data': multiGridData,
+      },
+      timeout: const Duration(seconds: 60),
+      retryOnTimeout: false,
+    );
     if (response.statusCode == 200) {
       return response.bodyBytes;
     }
-    throw TimetableException('Failed to export Excel');
+    throw TimetableException(_extractErrorMessage(response, 'Failed to export Excel'));
   }
 
   Future<Map<String, dynamic>> fetchAiAdvisor({

@@ -26,7 +26,9 @@ const List<int> _labPalette = [0xFFEDE9FE, 0xFF4C1D95, 0xFF7C3AED];
 
 bool _isLabSubject(String name) {
   final lo = name.toLowerCase();
-  return RegExp(r'\b(lab|laboratory|practical|workshop)\b').hasMatch(lo) || lo.contains('mini project');
+  return RegExp(r'\b(lab|laboratory|practical|workshop|pr)\b').hasMatch(lo) ||
+      lo.contains('mini project') ||
+      lo.contains('mini-project');
 }
 
 bool _isLabItem(_Item i, {int span = 1}) => i.batch.isNotEmpty || span > 1 || _isLabSubject(i.subject);
@@ -60,12 +62,24 @@ List<_Item> _parseCell(List<String>? cell) {
   final facs = align(_parts(at(1)));
   final rooms = align(_parts(at(2)));
   final bats = align(_parts(at(3)));
-  return List.generate(subs.length, (i) {
-    final b = bats[i];
-    final bl = b.toLowerCase();
-    final batch = (bl == 'all' || bl == '-' || bl.isEmpty || bl.startsWith('track')) ? '' : b;
-    return _Item(subs[i], facs[i], rooms[i], batch);
+  final items = [
+    for (int i = 0; i < subs.length; i++)
+      if (!_isFree(subs[i]))
+        () {
+          final b = bats[i];
+          final bl = b.toLowerCase();
+          final batch = (bl == 'all' || bl == '-' || bl.isEmpty || bl.startsWith('track')) ? '' : b;
+          return _Item(subs[i], facs[i], rooms[i], batch);
+        }()
+  ];
+  items.sort((a, b) {
+    final c1 = a.batch.toLowerCase().compareTo(b.batch.toLowerCase());
+    if (c1 != 0) return c1;
+    final c2 = a.subject.toLowerCase().compareTo(b.subject.toLowerCase());
+    if (c2 != 0) return c2;
+    return a.room.toLowerCase().compareTo(b.room.toLowerCase());
   });
+  return items;
 }
 
 class _Block {
@@ -493,17 +507,20 @@ class _PagePreview extends StatelessWidget {
       }
     });
 
-    const rowH = 52.0;
-    Widget txt(String s, double size, {bool bold = false, Color? c, TextAlign a = TextAlign.center}) => Text(
+    final double rowH = ((_h - 2 * _m - 136 - (signatures.isNotEmpty ? 34 : 0)) / (days.isEmpty ? 1 : days.length)).clamp(32.0, 68.0);
+    Widget txt(String s, double size, {bool bold = false, Color? c, TextAlign a = TextAlign.center, int maxLines = 3}) => Text(
           s,
           textAlign: a,
-          maxLines: 3,
+          maxLines: maxLines,
           overflow: TextOverflow.ellipsis,
-          style: TextStyle(fontSize: size, fontWeight: bold ? FontWeight.bold : FontWeight.normal, color: c ?? const Color(0xFF0F172A), height: 1.15),
+          style: TextStyle(fontSize: size, fontWeight: bold ? FontWeight.bold : FontWeight.normal, color: c ?? const Color(0xFF0F172A), height: 1.12),
         );
 
     Widget blockWidget(_Block b) {
       final w = List.generate(b.span, (k) => cols[b.col + k].isBreak ? _brkW : slotW).fold<double>(0, (a, e) => a + e);
+      final tStart = cols[b.col].startTime.replaceAll(' AM', '').replaceAll(' PM', '').trim();
+      final tEnd = cols[b.col + b.span - 1].endTime.replaceAll(' AM', '').replaceAll(' PM', '').trim();
+      final timeRange = (tStart.isNotEmpty && tEnd.isNotEmpty) ? '$tStart - $tEnd' : '';
       return SizedBox(
         width: w,
         height: rowH,
@@ -522,12 +539,26 @@ class _PagePreview extends StatelessWidget {
                   child: Center(
                     child: b.items.length == 1
                         ? Column(mainAxisSize: MainAxisSize.min, children: [
-                            txt(it.subject, 7.2, bold: true, c: Color(color[it.subject]![1])),
-                            if (it.batch.isNotEmpty) txt('Batch: ${it.batch}', 6.2, bold: true, c: Color(color[it.subject]![1])),
-                            if (it.faculty.isNotEmpty) txt(it.faculty, 6.4, c: const Color(0xFF1E293B)),
+                            txt(it.subject, 6.8, bold: true, c: Color(color[it.subject]![1])),
+                            if (it.batch.isNotEmpty || it.room.isNotEmpty || (b.isLab && b.span > 1))
+                              txt(
+                                [
+                                  if (it.batch.isNotEmpty) 'Batch: ${it.batch}',
+                                  if (it.room.isNotEmpty) it.room,
+                                  if (b.isLab && b.span > 1) (timeRange.isNotEmpty ? 'Lab ($timeRange)' : '${b.span}-Slot Lab'),
+                                ].join(' · '),
+                                5.8,
+                                bold: true,
+                                c: Color(color[it.subject]![1]),
+                              ),
+                            if (it.faculty.isNotEmpty) txt(it.faculty, 5.9, c: const Color(0xFF1E293B)),
                           ])
-                        : txt('${it.batch.isNotEmpty ? "[${it.batch}] " : ""}${it.subject}\n${it.faculty}', 5.3,
-                            c: Color(color[it.subject]![1])),
+                        : txt(
+                            '${it.batch.isNotEmpty ? "[${it.batch}] " : ""}${it.subject}${it.room.isNotEmpty ? " (${it.room})" : ""}${it.faculty.isNotEmpty ? "\n${it.faculty}" : ""}',
+                            4.9,
+                            maxLines: 2,
+                            c: Color(color[it.subject]![1]),
+                          ),
                   ),
                 ),
               ),
@@ -616,34 +647,6 @@ class _PagePreview extends StatelessWidget {
             ]),
           ),
           for (final d in days) dayRow(d),
-          const SizedBox(height: 6),
-          txt('Subjects & Teachers  (Blue = Lecture, Purple = Lab)', 8.5, bold: true, a: TextAlign.left),
-          const SizedBox(height: 2),
-          Wrap(
-            spacing: 14,
-            runSpacing: 1,
-            children: [
-              for (final s in sorted)
-                SizedBox(
-                  width: (_w - 2 * _m) / 2 - 14,
-                  child: Row(children: [
-                    Container(width: 10, height: 8, color: Color(color[s]![0])),
-                    const SizedBox(width: 4),
-                    Expanded(
-                      child: Text(
-                        '$s - ${(fac[s] ?? []).join(', ')} - ${[
-                          if ((lec[s] ?? 0) > 0) '${lec[s]} lectures',
-                          if ((lab[s] ?? 0) > 0) '${lab[s]} lab session(s) (${labH[s]}h)',
-                        ].join('; ')}',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(fontSize: 6.5),
-                      ),
-                    ),
-                  ]),
-                ),
-            ],
-          ),
           const Spacer(),
           if (signatures.isNotEmpty)
             Row(children: [

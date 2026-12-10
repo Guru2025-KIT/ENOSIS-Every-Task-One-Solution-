@@ -305,3 +305,64 @@ def test_excel_upload_validation_rejection(admin_token):
     )
     assert response.status_code == 400
     assert "Failed to parse" in response.json()["detail"]
+
+
+def test_timetable_pdf_export_single_all_and_mixed_free_cells():
+    time_slots = [
+        {"slot_number": 1, "lecture_number": 1, "start_time": "09:00 AM", "end_time": "10:00 AM", "is_break": False, "label": "Slot 1"},
+        {"slot_number": 0, "lecture_number": 0, "start_time": "10:00 AM", "end_time": "10:15 AM", "is_break": True, "label": "Break"},
+        {"slot_number": 2, "lecture_number": 2, "start_time": "10:15 AM", "end_time": "11:15 AM", "is_break": False, "label": "Slot 2"},
+        {"slot_number": 3, "lecture_number": 3, "start_time": "11:15 AM", "end_time": "12:15 PM", "is_break": False, "label": "Slot 3"},
+    ]
+    grid = {
+        "Monday_1": ["Free | Data Structures", " | Dr. A. Sharma", " | CR-101", " | All"],
+        "Monday_2": ["DSA Lab | OS Lab", "Dr. A. Sharma | Prof. B. Verma", "Lab-1 | Lab-2", "B1 | B2"],
+        "Monday_3": ["DSA Lab | OS Lab", "Dr. A. Sharma | Prof. B. Verma", "Lab-1 | Lab-2", "B1 | B2"],
+    }
+
+    single_resp = client.post(
+        "/timetable/export/pdf",
+        json={
+            "view_title": "CLASS View - SY-A",
+            "view_type": "class",
+            "target": "SY-A",
+            "all_classes": False,
+            "days": ["Monday", "Tuesday"],
+            "time_slots": time_slots,
+            "grid_data": grid,
+            "multi_grid_data": {"SY-A": grid, "SY-B": grid},
+        },
+    )
+    assert single_resp.status_code == 200
+    assert single_resp.headers["content-type"] == "application/pdf"
+    assert single_resp.content.startswith(b"%PDF-")
+
+    all_resp = client.post(
+        "/timetable/export/pdf",
+        json={
+            "view_title": "All Classes Master Timetable",
+            "view_type": "class",
+            "target": "ALL",
+            "all_classes": True,
+            "days": ["Monday", "Tuesday"],
+            "time_slots": time_slots,
+            "multi_grid_data": {"SY-A": grid, "SY-B": grid},
+            "classes": ["SY-A", "SY-B"],
+        },
+    )
+    assert all_resp.status_code == 200
+    assert all_resp.content.startswith(b"%PDF-")
+
+    # Verify consecutive lab slots merge even when parallel batch track order differs
+    from app.services.timetable_pdf import build_page_model
+    reordered_grid = {
+        "Monday_1": ["Free | Data Structures", " | Dr. A. Sharma", " | CR-101", " | All"],
+        "Monday_2": ["DSA Lab | OS Lab", "Dr. A. Sharma | Prof. B. Verma", "Lab-1 | Lab-2", "B1 | B2"],
+        "Monday_3": ["OS Lab | DSA Lab", "Prof. B. Verma | Dr. A. Sharma", "Lab-2 | Lab-1", "B2 | B1"],
+    }
+    model = build_page_model(reordered_grid, ["Monday"], time_slots)
+    lab_blocks = [b for b in model["blocks"] if b["is_lab"]]
+    assert len(lab_blocks) == 1
+    assert lab_blocks[0]["span"] == 2
+    assert len(lab_blocks[0]["items"]) == 2
+

@@ -119,21 +119,42 @@ class _TimetableDisplayScreenState extends State<TimetableDisplayScreen> with Si
     }
   }
 
+  String _resolveActiveKey(Map<String, Map<String, List<String>>> timetableData) {
+    if (timetableData.isEmpty) return '';
+    final keys = timetableData.keys.toList()..sort();
+    if (_selectedTarget != null && timetableData.containsKey(_selectedTarget)) {
+      return _selectedTarget!;
+    }
+    String? defaultKey;
+    if (_tabController.index == 1 && AuthSession.fullName != null && AuthSession.fullName!.trim().isNotEmpty) {
+      final userFacName = AuthSession.fullName!.trim().toLowerCase();
+      for (final k in keys) {
+        final kClean = k.trim().toLowerCase();
+        if (kClean == userFacName || kClean.contains(userFacName) || userFacName.contains(kClean)) {
+          defaultKey = k;
+          break;
+        }
+      }
+    }
+    return defaultKey ?? keys.first;
+  }
+
   Future<void> _handleExport(String format, {bool downloadAll = false}) async {
     final provider = context.read<TimetableProvider>();
+    final viewKind = _getViewTypeForCurrentTab();
+    final source = _gridsForView(provider, viewKind);
+    final activeTarget = _resolveActiveKey(source);
     ExportOptions? pdfOptions;
     if (format == 'pdf') {
       // Preview + edit heading / class teachers / signatures BEFORE the PDF is produced.
-      final viewKind = _getViewTypeForCurrentTab();
-      final src = _gridsForView(provider, viewKind);
       final cfg = provider.scheduleConfig;
       pdfOptions = await showTimetableExportDialog(
         context,
-        grids: src,
+        grids: source,
         days: provider.days,
         slots: provider.timeSlots,
         viewType: viewKind == 'lab' ? 'room' : viewKind,
-        initialTarget: _selectedTarget ?? (src.isNotEmpty ? src.keys.first : ''),
+        initialTarget: activeTarget,
         allClasses: downloadAll,
         defaults: {
           'institute': cfg?.collegeName ?? '',
@@ -146,7 +167,7 @@ class _TimetableDisplayScreenState extends State<TimetableDisplayScreen> with Si
     }
     setState(() => _isExporting = true);
     final viewType = _getViewTypeForCurrentTab();
-    final targetName = _selectedTarget ?? "All";
+    final targetName = activeTarget.isNotEmpty ? activeTarget : "All";
     final viewTitle = downloadAll ? 'All Classes Master Timetable' : '${viewType.toUpperCase()} View - $targetName';
     final days = provider.days;
     final timeSlots = provider.timeSlots.map((s) => {
@@ -157,9 +178,8 @@ class _TimetableDisplayScreenState extends State<TimetableDisplayScreen> with Si
       'is_break': s.isBreak,
       'label': s.isBreak ? (s.label.isNotEmpty ? s.label : 'Break') : 'Slot ${s.lectureNumber}'
     }).toList();
-    final source = _gridsForView(provider, viewType);
-    final Map<String, List<String>>? rawGrid = (_selectedTarget != null && source.containsKey(_selectedTarget))
-        ? source[_selectedTarget]
+    final Map<String, List<String>>? rawGrid = (activeTarget.isNotEmpty && source.containsKey(activeTarget))
+        ? source[activeTarget]
         : (source.isNotEmpty ? source.values.first : null);
     final Map<String, dynamic>? gridData = rawGrid != null ? Map<String, dynamic>.from(rawGrid) : null;
     final Map<String, dynamic>? multiGrid = downloadAll ? Map<String, dynamic>.from(source) : null;
@@ -169,7 +189,7 @@ class _TimetableDisplayScreenState extends State<TimetableDisplayScreen> with Si
           ? await provider.exportPdf(
               viewTitle: viewTitle,
               viewType: viewType == 'lab' ? 'room' : viewType,
-              target: downloadAll ? 'ALL' : (_selectedTarget ?? ''),
+              target: downloadAll ? 'ALL' : activeTarget,
               days: days,
               timeSlots: timeSlots,
               gridData: downloadAll ? null : gridData,
@@ -184,7 +204,7 @@ class _TimetableDisplayScreenState extends State<TimetableDisplayScreen> with Si
           : await provider.exportExcel(
               viewTitle: viewTitle,
               viewType: viewType,
-              target: downloadAll ? 'ALL' : (_selectedTarget ?? ''),
+              target: downloadAll ? 'ALL' : activeTarget,
               days: days,
               timeSlots: timeSlots,
               gridData: downloadAll ? null : gridData,
@@ -206,7 +226,7 @@ class _TimetableDisplayScreenState extends State<TimetableDisplayScreen> with Si
           html.document.body?.append(anchor);
           anchor.click();
           anchor.remove();
-          html.Url.revokeObjectUrl(url);
+          Future.delayed(const Duration(seconds: 2), () => html.Url.revokeObjectUrl(url));
         }
 
         if (mounted) {
@@ -256,18 +276,7 @@ class _TimetableDisplayScreenState extends State<TimetableDisplayScreen> with Si
     }
 
     final keys = timetableData.keys.toList()..sort();
-    String? defaultKey;
-    if (_tabController.index == 1 && AuthSession.fullName != null && AuthSession.fullName!.trim().isNotEmpty) {
-      final userFacName = AuthSession.fullName!.trim().toLowerCase();
-      for (final k in keys) {
-        final kClean = k.trim().toLowerCase();
-        if (kClean == userFacName || kClean.contains(userFacName) || userFacName.contains(kClean)) {
-          defaultKey = k;
-          break;
-        }
-      }
-    }
-    final activeKey = _selectedTarget ?? defaultKey ?? (keys.isNotEmpty ? keys.first : '');
+    final activeKey = _resolveActiveKey(timetableData);
     final grid = timetableData[activeKey] ?? {};
 
     return Column(
