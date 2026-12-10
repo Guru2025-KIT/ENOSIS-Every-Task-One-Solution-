@@ -20,14 +20,16 @@ class ExportOptions {
   });
 }
 
-// Same palette (and the same "sorted by name" assignment) as the backend PDF renderer,
-// so the preview shows exactly the colours that are printed.
-const List<List<int>> _palette = [
-  [0xFFBFDBFE, 0xFF1E3A8A], [0xFFBBF7D0, 0xFF14532D], [0xFFFDE68A, 0xFF78350F], [0xFFFBCFE8, 0xFF831843],
-  [0xFFDDD6FE, 0xFF4C1D95], [0xFFFED7AA, 0xFF7C2D12], [0xFFA5F3FC, 0xFF164E63], [0xFFFECACA, 0xFF7F1D1D],
-  [0xFFD9F99D, 0xFF365314], [0xFFE9D5FF, 0xFF581C87], [0xFF99F6E4, 0xFF134E4A], [0xFFFDE1C8, 0xFF7C2D12],
-  [0xFFC7D2FE, 0xFF312E81], [0xFFF5D0FE, 0xFF701A75], [0xFFBAE6FD, 0xFF0C4A6E], [0xFFE7E5A8, 0xFF3F3F16],
-];
+// Uniform two-color palette matching backend PDF renderer: Blue for Lectures, Purple for Labs.
+const List<int> _lecturePalette = [0xFFDBEAFE, 0xFF1E3A8A, 0xFF3B82F6];
+const List<int> _labPalette = [0xFFEDE9FE, 0xFF4C1D95, 0xFF7C3AED];
+
+bool _isLabSubject(String name) {
+  final lo = name.toLowerCase();
+  return RegExp(r'\b(lab|laboratory|practical|workshop)\b').hasMatch(lo) || lo.contains('mini project');
+}
+
+bool _isLabItem(_Item i, {int span = 1}) => i.batch.isNotEmpty || span > 1 || _isLabSubject(i.subject);
 
 class _Item {
   final String subject, faculty, room, batch;
@@ -432,7 +434,7 @@ class _PagePreview extends StatelessWidget {
           c++;
           continue;
         }
-        final isLab = items.any((i) => i.batch.isNotEmpty);
+        final isLab = items.any((i) => _isLabItem(i));
         int span = 1;
         final sig = items.map((e) => e.sig).join('#');
         while (isLab &&
@@ -449,8 +451,15 @@ class _PagePreview extends StatelessWidget {
       }
       perDay[d] = blocks;
     }
+    final labSubjectSet = <String>{
+      for (final bl in perDay.values.expand((e) => e))
+        for (final it in bl.items)
+          if (_isLabItem(it, span: bl.span)) it.subject,
+    };
     final sorted = subjects.toList()..sort((a, b) => a.toLowerCase().compareTo(b.toLowerCase()));
-    final color = {for (int i = 0; i < sorted.length; i++) sorted[i]: _palette[i % _palette.length]};
+    final color = {
+      for (final s in sorted) s: (labSubjectSet.contains(s) || _isLabSubject(s)) ? _labPalette : _lecturePalette,
+    };
 
     // legend counts (same rule as the PDF: lectures = periods, labs = sessions)
     final lec = <String, int>{}, lab = <String, int>{}, labH = <String, int>{};
@@ -508,16 +517,16 @@ class _PagePreview extends StatelessWidget {
                   padding: const EdgeInsets.symmetric(horizontal: 2),
                   decoration: BoxDecoration(
                     color: Color(color[it.subject]![0]),
-                    border: Border.all(color: const Color(0xFF64748B), width: 0.5),
+                    border: Border.all(color: Color(color[it.subject]![2]), width: 0.7),
                   ),
                   child: Center(
                     child: b.items.length == 1
                         ? Column(mainAxisSize: MainAxisSize.min, children: [
                             txt(it.subject, 7.2, bold: true, c: Color(color[it.subject]![1])),
-                            if (it.faculty.isNotEmpty) txt(it.faculty, 6.4, c: Color(color[it.subject]![1])),
-                            txt([it.batch, it.room].where((e) => e.isNotEmpty).join(' · '), 6.4, c: Color(color[it.subject]![1])),
+                            if (it.batch.isNotEmpty) txt('Batch: ${it.batch}', 6.2, bold: true, c: Color(color[it.subject]![1])),
+                            if (it.faculty.isNotEmpty) txt(it.faculty, 6.4, c: const Color(0xFF1E293B)),
                           ])
-                        : txt('${it.subject}\n${[it.faculty, it.batch, it.room].where((e) => e.isNotEmpty).join(' · ')}', 5.2,
+                        : txt('${it.batch.isNotEmpty ? "[${it.batch}] " : ""}${it.subject}\n${it.faculty}', 5.3,
                             c: Color(color[it.subject]![1])),
                   ),
                 ),
@@ -608,7 +617,7 @@ class _PagePreview extends StatelessWidget {
           ),
           for (final d in days) dayRow(d),
           const SizedBox(height: 6),
-          txt('Subjects (one colour per subject; stacked parts = parallel)', 8.5, bold: true, a: TextAlign.left),
+          txt('Subjects & Teachers  (Blue = Lecture, Purple = Lab)', 8.5, bold: true, a: TextAlign.left),
           const SizedBox(height: 2),
           Wrap(
             spacing: 14,

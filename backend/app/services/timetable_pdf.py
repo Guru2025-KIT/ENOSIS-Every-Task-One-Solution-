@@ -28,20 +28,31 @@ from reportlab.pdfgen import canvas
 
 SEP = " | "
 
-# (fill, text) pairs - soft fills with dark text keep every cell readable in print/greyscale
-PALETTE: List[Tuple[str, str]] = [
-    ("#BFDBFE", "#1E3A8A"), ("#BBF7D0", "#14532D"), ("#FDE68A", "#78350F"), ("#FBCFE8", "#831843"),
-    ("#DDD6FE", "#4C1D95"), ("#FED7AA", "#7C2D12"), ("#A5F3FC", "#164E63"), ("#FECACA", "#7F1D1D"),
-    ("#D9F99D", "#365314"), ("#E9D5FF", "#581C87"), ("#99F6E4", "#134E4A"), ("#FDE1C8", "#7C2D12"),
-    ("#C7D2FE", "#312E81"), ("#F5D0FE", "#701A75"), ("#BAE6FD", "#0C4A6E"), ("#E7E5A8", "#3F3F16"),
-]
+# Uniform two-color system requested: same colour for all Lectures (Theory), same colour for all Labs
+# (fill_hex, text_hex, border_hex)
+LECTURE_COLOR: Tuple[str, str, str] = ("#DBEAFE", "#1E3A8A", "#3B82F6")
+LAB_COLOR: Tuple[str, str, str] = ("#EDE9FE", "#4C1D95", "#7C3AED")
 FREE_WORDS = {"", "free", "-", "--", "none"}
 
 
-def subject_colors(subjects: List[str]) -> Dict[str, Tuple[str, str]]:
-    """Stable colour per subject: sorted by name, so the Flutter preview gives the same result."""
+def _is_lab_subject_name(name: str) -> bool:
+    lo = (name or "").lower()
+    return bool(re.search(r"\b(lab|laboratory|practical|workshop)\b", lo)) or "mini project" in lo
+
+
+def _is_lab_item(item: Dict[str, str], span: int = 1) -> bool:
+    return bool(item.get("batch")) or span > 1 or _is_lab_subject_name(item.get("subject", ""))
+
+
+def subject_colors(subjects: List[str], lab_subjects: Optional[set] = None) -> Dict[str, Tuple[str, str, str]]:
+    """Consistent colour assignment: all Labs share one colour, all Lectures share one colour."""
+    lab_subjects = lab_subjects or set()
     uniq = sorted({s for s in subjects if s and s.lower() not in FREE_WORDS and s.lower() != "break"}, key=str.lower)
-    return {s: PALETTE[i % len(PALETTE)] for i, s in enumerate(uniq)}
+    out: Dict[str, Tuple[str, str, str]] = {}
+    for s in uniq:
+        is_lab = (s in lab_subjects) or _is_lab_subject_name(s)
+        out[s] = LAB_COLOR if is_lab else LECTURE_COLOR
+    return out
 
 
 # --------------------------------------------------------------------------- cell parsing
@@ -71,7 +82,10 @@ def parse_cell(cell: Any) -> List[Dict[str, str]]:
     out = []
     for i in range(n):
         b = batches[i]
-        out.append({"subject": subs[i], "faculty": facs[i], "room": rooms[i],
+        r = rooms[i]
+        if r.strip().lower() in ("__unassigned__", "unassigned"):
+            r = ""
+        out.append({"subject": subs[i], "faculty": facs[i], "room": r,
                     "batch": "" if b.lower() in ("all", "-", "") or b.lower().startswith("track") else b})
     return out
 
@@ -112,7 +126,7 @@ def build_page_model(grid: Dict[str, List[str]], days: List[str], time_slots: Li
                 continue
             span = 1
             sig = _sig(items)
-            is_lab = any(i["batch"] for i in items)
+            is_lab = any(_is_lab_item(i, 1) for i in items)
             while is_lab and c + span < len(cols) and not cols[c + span]["is_break"] \
                     and _sig(parse_cell(grid.get(f"{day}_{cols[c + span]['slot']}"))) == sig:
                 span += 1
@@ -121,10 +135,11 @@ def build_page_model(grid: Dict[str, List[str]], days: List[str], time_slots: Li
                            "combined": combined, "day": day})
             c += span
 
-    cmap = subject_colors([i["subject"] for b in blocks for i in b["items"]])
+    lab_subjects = {i["subject"] for b in blocks for i in b["items"] if _is_lab_item(i, b["span"])}
+    cmap = subject_colors([i["subject"] for b in blocks for i in b["items"]], lab_subjects=lab_subjects)
     legend: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
     for subj in sorted(cmap, key=str.lower):
-        legend[subj] = {"subject": subj, "faculty": [], "lectures": 0, "lab_sessions": 0, "lab_hours": 0, "rooms": set()}
+        legend[subj] = {"subject": subj, "faculty": [], "lectures": 0, "lab_sessions": 0, "lab_hours": 0, "rooms": set(), "batches": [], "is_lab": subj in lab_subjects or _is_lab_subject_name(subj)}
     for b in blocks:
         for it in b["items"]:
             e = legend[it["subject"]]
@@ -133,7 +148,9 @@ def build_page_model(grid: Dict[str, List[str]], days: List[str], time_slots: Li
                     e["faculty"].append(f)
             if it["room"]:
                 e["rooms"].add(it["room"])
-            if it["batch"]:
+            if it["batch"] and it["batch"] not in e["batches"]:
+                e["batches"].append(it["batch"])
+            if _is_lab_item(it, b["span"]):
                 e["lab_sessions"] += 1
                 e["lab_hours"] += b["span"]
             else:
@@ -196,36 +213,50 @@ def _trunc(c, text: str, font: str, size: float, w: float) -> str:
 
 
 def _draw_cell_text(c, items, x, y, w, h, text_hex, combined):
-    """Text for one item box (x, y = bottom-left). Boxes that share a cell (parallel parts) are short,
-    so they get a compact two-line form; the legend carries the full names."""
+    """Draw clearly aligned, legible text inside one block/sub-box (x, y = bottom-left)."""
     it = items
-    tail = " · ".join(p for p in (it["batch"], it["room"]) if p)
-    c.setFillColor(_hex(text_hex))
-    if h < 30:
-        size = min(7.0, max(4.6, h / 2.7))
-        l1 = _trunc(c, it["subject"], "Helvetica-Bold", size, w - 4)
-        l2 = _trunc(c, " · ".join(p for p in (it["faculty"], tail) if p), "Helvetica", size, w - 4)
-        lh = size * 1.15
-        ty = y + h / 2 + lh - size * 0.8
-        c.setFont("Helvetica-Bold", size)
-        c.drawCentredString(x + w / 2, ty, l1)
-        c.setFont("Helvetica", size)
-        c.drawCentredString(x + w / 2, ty - lh, l2)
-        return
-    lines: List[Tuple[str, str]] = [(it["subject"], "b")]
-    if it["faculty"]:
-        lines.append((it["faculty"], "n"))
-    if tail:
-        lines.append((tail, "n"))
-    if combined:
-        lines.append(("Combined", "i"))
-    size, out = _fit_text(c, lines, w - 4, h - 3)
+    pad_x = 5.0
+    pad_y = 2.0
+    avail_w = max(20.0, w - 2 * pad_x)
+    avail_h = max(10.0, h - 2 * pad_y)
+    tail = " · ".join(p for p in (f"Batch: {it['batch']}" if it["batch"] else "", it["room"]) if p)
+
+    lines: List[Tuple[str, str]] = []
+    if h < 28:
+        # Compact parallel sub-box: keep [Batch] + Subject together on bold headline, Faculty clearly below
+        head = f"[{it['batch']}] {it['subject']}" if it["batch"] else it["subject"]
+        lines.append((head, "b"))
+        sub_line = " · ".join(p for p in (it["faculty"], it["room"]) if p)
+        if sub_line:
+            lines.append((sub_line, "n"))
+        max_f, min_f = 7.4, 4.6
+    else:
+        lines.append((it["subject"], "b"))
+        if tail:
+            lines.append((tail, "b"))
+        if it["faculty"]:
+            lines.append((it["faculty"], "n"))
+        if combined:
+            lines.append(("Combined", "i"))
+        max_f, min_f = 8.4, 4.8
+
+    size, out = _fit_text(c, lines, avail_w, avail_h, max_font=max_f, min_font=min_f)
     lh = size * 1.18
+    max_lines = max(1, int(avail_h // lh))
+    if len(out) > max_lines:
+        out = out[:max_lines]
+        last_ln, last_font, is_b = out[-1]
+        out[-1] = (_trunc(c, last_ln, last_font, size, avail_w), last_font, is_b)
+
     total = len(out) * lh
-    ty = y + h / 2 + total / 2 - size * 0.88
-    for ln, font, _ in out:
+    ty = y + h / 2 + total / 2 - size * 0.86
+    for idx_l, (ln, font, _) in enumerate(out):
+        if idx_l == 0 or font == "Helvetica-Bold":
+            c.setFillColor(_hex(text_hex))
+        else:
+            c.setFillColor(colors.HexColor("#1E293B"))
         c.setFont(font, size)
-        c.drawCentredString(x + w / 2, ty, ln)
+        c.drawCentredString(x + pad_x / 2 + (w - pad_x / 2) / 2, ty, ln)
         ty -= lh
 
 
@@ -299,10 +330,10 @@ def draw_page(c: canvas.Canvas, *, grid: Dict[str, List[str]], days: List[str], 
     ty0 = top - head_h
 
     # header row
-    c.setFillColor(colors.HexColor("#1E293B"))
+    c.setFillColor(colors.HexColor("#1E3A8A"))
     c.rect(M, ty0, x_end - M, head_h, stroke=0, fill=1)
     c.setFillColor(colors.white)
-    c.setFont("Helvetica-Bold", 8)
+    c.setFont("Helvetica-Bold", 8.5)
     c.drawCentredString(M + day_w / 2, ty0 + head_h / 2 - 3, "Day / Time")
     for i, k in enumerate(cols):
         cw = brk_w if k["is_break"] else slot_w
@@ -315,7 +346,7 @@ def draw_page(c: canvas.Canvas, *, grid: Dict[str, List[str]], days: List[str], 
 
     # day labels + empty cells + break columns
     c.setLineWidth(0.5)
-    c.setStrokeColor(colors.HexColor("#94A3B8"))
+    c.setStrokeColor(colors.HexColor("#CBD5E1"))
     for r, day in enumerate(days):
         ry = ty0 - (r + 1) * row_h
         c.setFillColor(colors.HexColor("#F1F5F9"))
@@ -327,6 +358,10 @@ def draw_page(c: canvas.Canvas, *, grid: Dict[str, List[str]], days: List[str], 
             cw = brk_w if k["is_break"] else slot_w
             c.setFillColor(colors.HexColor("#E2E8F0") if k["is_break"] else colors.white)
             c.rect(xs[i], ry, cw, row_h, stroke=1, fill=1)
+            if not k["is_break"]:
+                c.setFillColor(colors.HexColor("#CBD5E1"))
+                c.setFont("Helvetica", 8)
+                c.drawCentredString(xs[i] + cw / 2, ry + row_h / 2 - 2.5, "-")
     # vertical break captions
     for i, k in enumerate(cols):
         if k["is_break"]:
@@ -341,7 +376,7 @@ def draw_page(c: canvas.Canvas, *, grid: Dict[str, List[str]], days: List[str], 
             c.setFillColor(colors.HexColor("#CBD5E1"))
             c.setFont("Helvetica", 5.5)
 
-    # subject blocks
+    # subject blocks (uniform blue for all Lectures, uniform purple for all Labs)
     for b in blocks:
         bx = xs[b["col"]]
         bw = sum((brk_w if cols[j]["is_break"] else slot_w) for j in range(b["col"], b["col"] + b["span"]))
@@ -349,16 +384,19 @@ def draw_page(c: canvas.Canvas, *, grid: Dict[str, List[str]], days: List[str], 
         n = len(b["items"])
         ih = row_h / n
         for k, it in enumerate(b["items"]):
-            fill, txt = cmap[it["subject"]]
+            fill, txt, brd = cmap[it["subject"]]
             iy = by + row_h - (k + 1) * ih
             c.setFillColor(_hex(fill))
-            c.setStrokeColor(colors.HexColor("#64748B"))
-            c.setLineWidth(0.5)
-            c.rect(bx + 0.4, iy + 0.4, bw - 0.8, ih - 0.8, stroke=1, fill=1)
+            c.setStrokeColor(_hex(brd))
+            c.setLineWidth(0.75)
+            c.rect(bx + 0.5, iy + 0.5, bw - 1.0, ih - 1.0, stroke=1, fill=1)
+            # Crisp left accent bar distinguishing Lectures vs Labs clearly
+            c.setFillColor(_hex(brd))
+            c.rect(bx + 0.5, iy + 0.5, 2.5, ih - 1.0, stroke=0, fill=1)
             _draw_cell_text(c, it, bx, iy, bw, ih, txt, b["combined"] and k == 0 and n == 1)
         if b["combined"]:
             c.setStrokeColor(colors.HexColor("#0F172A"))
-            c.setLineWidth(1.4)
+            c.setLineWidth(1.5)
             c.rect(bx + 0.8, by + 0.8, bw - 1.6, row_h - 1.6, stroke=1, fill=0)
     # outer frame
     c.setStrokeColor(colors.HexColor("#334155"))
@@ -368,31 +406,48 @@ def draw_page(c: canvas.Canvas, *, grid: Dict[str, List[str]], days: List[str], 
     # ---- legend --------------------------------------------------------------------
     ly = ty0 - len(days) * row_h - gap
     if n_leg:
+        # Colour key bar: clearly shows single Lecture colour and single Lab colour
         c.setFillColor(colors.HexColor("#0F172A"))
         c.setFont("Helvetica-Bold", 8.5)
-        c.drawString(M, ly - 9, "Subjects  (one colour per subject; thick border = combined lecture shared with other classes; stacked parts = parallel)")
-        ly -= 14
+        c.drawString(M, ly - 9, "Subjects & Teachers")
+        kx = M + 102
+        for swatch_fill, swatch_brd, swatch_txt in (
+            (LECTURE_COLOR[0], LECTURE_COLOR[2], "Lecture (Theory)"),
+            (LAB_COLOR[0], LAB_COLOR[2], "Lab / Practical (parallel batches stacked)"),
+        ):
+            c.setFillColor(_hex(swatch_fill))
+            c.setStrokeColor(_hex(swatch_brd))
+            c.setLineWidth(0.75)
+            c.rect(kx, ly - 10.5, 11, 8.5, stroke=1, fill=1)
+            c.setFillColor(colors.HexColor("#334155"))
+            c.setFont("Helvetica-Bold", 7.8)
+            c.drawString(kx + 15, ly - 9, swatch_txt)
+            kx += 18 + c.stringWidth(swatch_txt, "Helvetica-Bold", 7.8) + 18
+        ly -= 15
         col_w = (W - 2 * M) / leg_cols
         fs = 7.4 if leg_row_h >= 11 else 6.4
         for idx, e in enumerate(legend):
             cx = M + (idx // leg_rows) * col_w
             cy = ly - (idx % leg_rows) * leg_row_h
-            fill, _ = cmap[e["subject"]]
+            fill, _, brd = cmap[e["subject"]]
             c.setFillColor(_hex(fill))
-            c.setStrokeColor(colors.HexColor("#64748B"))
+            c.setStrokeColor(_hex(brd))
+            c.setLineWidth(0.6)
             c.rect(cx, cy - leg_row_h + 2.2, 11, leg_row_h - 3.2, stroke=1, fill=1)
             cnt = []
             if e["lectures"]:
-                cnt.append(f"{e['lectures']} lecture{'s' if e['lectures'] != 1 else ''}")
+                cnt.append(f"{e['lectures']} lec")
             if e["lab_sessions"]:
-                cnt.append(f"{e['lab_sessions']} lab session{'s' if e['lab_sessions'] != 1 else ''} ({e['lab_hours']}h)")
-            text = f"{e['subject']}  -  {', '.join(e['faculty'])}  -  {'; '.join(cnt)}"
+                batch_info = f" [{', '.join(e['batches'])}]" if e.get("batches") else ""
+                cnt.append(f"{e['lab_sessions']} lab{'s' if e['lab_sessions'] != 1 else ''} ({e['lab_hours']}h){batch_info}")
+            full_text = f"{e['subject']}  -  {', '.join(e['faculty'])}  -  {'; '.join(cnt)}"
+            text = full_text
             c.setFillColor(colors.HexColor("#0F172A"))
             c.setFont("Helvetica", fs)
             maxw = col_w - 18
             while c.stringWidth(text, "Helvetica", fs) > maxw and len(text) > 8:
                 text = text[:-2]
-            if text != f"{e['subject']}  -  {', '.join(e['faculty'])}  -  {'; '.join(cnt)}":
+            if text != full_text:
                 text = text.rstrip() + "…"
             c.drawString(cx + 15, cy - leg_row_h + 4.2, text)
 

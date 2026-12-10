@@ -2689,52 +2689,104 @@ def _resolve_export_grid_data(payload: dict[str, Any], db: Session):
 
     time_slots = payload.get("time_slots")
     if not time_slots or len(time_slots) == 0:
-        periods = config.periods_per_day if config and config.periods_per_day else 8
+        # Build accurate slots + breaks from ScheduleConfig
+        def _hm_to_mins(hm: str, fallback: int) -> int:
+            try:
+                p = str(hm or "").split(":")
+                return int(p[0]) * 60 + int(p[1])
+            except Exception:
+                return fallback
+
+        def _fmt_clock(m: int) -> str:
+            h = (m // 60) % 24
+            mn = m % 60
+            per = "PM" if h >= 12 else "AM"
+            h12 = 12 if (h % 12 == 0) else (h % 12)
+            return f"{h12:02d}:{mn:02d} {per}"
+
+        start_m = _hm_to_mins(getattr(config, "start_time", "09:00") if config else "09:00", 9 * 60)
+        end_m = _hm_to_mins(getattr(config, "end_time", "17:00") if config else "17:00", 17 * 60)
+        lec_dur = max(15, getattr(config, "lecture_duration_minutes", 50) or 50) if config else 50
+        rules: list[tuple[int, int, str]] = []
+        if config:
+            if getattr(config, "break1_enabled", False):
+                rules.append((config.break1_after_lectures or 2, config.break1_duration_minutes or 15, "Short Break"))
+            if getattr(config, "break2_enabled", False):
+                rules.append((config.break2_after_lectures or 5, config.break2_duration_minutes or 30, "Lunch Break"))
+            raw_extra = (getattr(config, "break_labels", None) or {}).get("extra_breaks", "")
+            for chunk in str(raw_extra or "").split("|"):
+                parts = chunk.split(":")
+                if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
+                    rules.append((int(parts[0]), int(parts[1]), ":".join(parts[2:]).strip() or "Break"))
         time_slots = []
-        start_hour = 9
-        for p in range(1, periods + 1):
-            s_h = start_hour + (p - 1)
-            e_h = s_h + 1
-            s_ampm = "AM" if s_h < 12 else "PM"
-            e_ampm = "AM" if e_h < 12 else "PM"
-            s12 = s_h if s_h <= 12 else (s_h - 12)
-            e12 = e_h if e_h <= 12 else (e_h - 12)
+        cur = start_m
+        lec = 1
+        while cur < end_m and lec <= (getattr(config, "periods_per_day", 12) or 12 if config else 12):
+            for after_l, b_dur, b_lbl in rules:
+                if after_l + 1 == lec and time_slots and not time_slots[-1]["is_break"]:
+                    b_end = min(end_m, cur + b_dur)
+                    time_slots.append({
+                        "slot_number": 0, "lecture_number": 0,
+                        "start_time": _fmt_clock(cur), "end_time": _fmt_clock(b_end),
+                        "is_break": True, "label": b_lbl,
+                    })
+                    cur = b_end
+            if cur >= end_m:
+                break
+            l_end = min(end_m, cur + lec_dur)
             time_slots.append({
-                "slot_number": p,
-                "lecture_number": p,
-                "start_time": f"{s12:02d}:00 {s_ampm}",
-                "end_time": f"{e12:02d}:00 {e_ampm}",
-                "is_break": False,
-                "label": f"Slot {p}"
+                "slot_number": lec, "lecture_number": lec,
+                "start_time": _fmt_clock(cur), "end_time": _fmt_clock(l_end),
+                "is_break": False, "label": f"Slot {lec}",
             })
+            cur = l_end
+            lec += 1
+
+    def _accumulate_entries(entries_list):
+        buckets: dict[str, list[tuple[str, str, str, str]]] = defaultdict(list)
+        day_names_map = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+        for e in entries_list:
+            d_name = day_names_map[e.day] if 0 <= e.day < len(day_names_map) else "Monday"
+            s_name = e.subject.name if e.subject else "Course"
+            f_name = e.faculty.full_name if e.faculty else ""
+            raw_r = e.room.name if e.room else ""
+            r_name = "" if raw_r.strip().lower() in ("__unassigned__", "unassigned") else raw_r
+            b_name = (getattr(e, "batch_name", None) or "All").strip()
+            k = f"{d_name}_{e.slot + 1}"
+            buckets[k].append((s_name, f_name, r_name, b_name))
+        out_grid = {}
+        for k, tracks in buckets.items():
+            if len(tracks) == 1:
+                s, f, r, b = tracks[0]
+                out_grid[k] = [s, f, r, b]
+            else:
+                out_grid[k] = [
+                    " | ".join(t[0] for t in tracks),
+                    " | ".join(t[1] for t in tracks),
+                    " | ".join(t[2] for t in tracks if t[2]),
+                    " | ".join(t[3] for t in tracks if t[3] and t[3] != "All"),
+                ]
+        return out_grid
 
     multi_grid_data = payload.get("multi_grid_data") or payload.get("timetables")
     grid_data = payload.get("grid_data") or {}
     all_classes_requested = payload.get("all_classes", False) or payload.get("view_title") == "All Classes"
 
     if (not multi_grid_data or len(multi_grid_data) == 0) and all_classes_requested:
-        # Build multi_grid_data for all classes from DB
         multi_grid_data = {}
-        day_names_map = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
         latest_run = db.query(GenerationRun).order_by(GenerationRun.generated_at.desc()).first()
-        batch_id = latest_run.id if latest_run else None
-
-        all_divs = db.query(Division).all()
-        for div in all_divs:
-            q = db.query(TimetableEntry).filter(TimetableEntry.division_id == div.id)
-            if batch_id:
-                q = q.filter(TimetableEntry.batch_id == batch_id)
-            div_entries = q.all()
-            if div_entries:
-                c_grid = {}
-                for e in div_entries:
-                    d_name = day_names_map[e.day] if 0 <= e.day < len(day_names_map) else "Monday"
-                    s_name = e.subject.name if e.subject else "Course"
-                    f_name = e.faculty.full_name if e.faculty else ""
-                    r_name = e.room.name if e.room else ""
-                    k = f"{d_name}_{e.slot}"
-                    c_grid[k] = [s_name, f_name, r_name]
-                multi_grid_data[div.name or div.division_code] = c_grid
+        snap_tt = (latest_run.config_snapshot or {}).get("published_timetable") if latest_run else None
+        if isinstance(snap_tt, dict) and snap_tt:
+            multi_grid_data = snap_tt
+        else:
+            batch_id = latest_run.id if latest_run else None
+            for div in db.query(Division).all():
+                q = db.query(TimetableEntry).filter(TimetableEntry.division_id == div.id)
+                if batch_id:
+                    q = q.filter(TimetableEntry.batch_id == batch_id)
+                div_entries = q.all()
+                if div_entries:
+                    multi_grid_data[div.name or div.division_code] = _accumulate_entries(div_entries)
 
     if (not grid_data or len(grid_data) == 0) and (not multi_grid_data or len(multi_grid_data) == 0):
         target = (payload.get("target") or "").strip()
@@ -2759,15 +2811,7 @@ def _resolve_export_grid_data(payload: dict[str, Any], db: Session):
         if latest_run:
             query = query.filter(TimetableEntry.batch_id == latest_run.id)
 
-        entries = query.all()
-        day_names_map = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
-        for e in entries:
-            d_name = day_names_map[e.day] if 0 <= e.day < len(day_names_map) else "Monday"
-            subj_name = e.subject.name if e.subject else "Course"
-            fac_name = e.faculty.full_name if e.faculty else ""
-            room_name = e.room.name if e.room else ""
-            key = f"{d_name}_{e.slot}"
-            grid_data[key] = [subj_name, fac_name, room_name]
+        grid_data = _accumulate_entries(query.all())
 
     return days, time_slots, grid_data, multi_grid_data
 
@@ -2831,7 +2875,14 @@ def export_pdf_timetable(payload: dict[str, Any], db: Session = Depends(get_db))
             days=days,
             time_slots=time_slots,
             grid_data=grid_data,
-            multi_grid_data=multi_grid_data
+            multi_grid_data=multi_grid_data,
+            header=payload.get("header") if isinstance(payload.get("header"), dict) else None,
+            class_teachers=payload.get("class_teachers") if isinstance(payload.get("class_teachers"), dict) else None,
+            signatures=payload.get("signatures") if isinstance(payload.get("signatures"), list) else None,
+            view_type=str(payload.get("view_type") or "class"),
+            all_classes=bool(payload.get("all_classes", False)),
+            target=str(payload.get("target") or ""),
+            classes=payload.get("classes") if isinstance(payload.get("classes"), list) else None,
         )
     except RuntimeError as err:
         raise HTTPException(
