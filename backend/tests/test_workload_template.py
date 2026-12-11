@@ -88,3 +88,15 @@ def test_parallel_group_runs_in_one_slot_in_separate_rooms():
         for k in opt_slots(c):
             parts = [r.strip() for r in str(out.detailed_timetable[c][k]["room"]).split("|")]
             assert len(parts) == len(set(parts)) == 3
+
+
+def test_stale_standalone_locks_are_released_when_they_make_it_impossible():
+    """A lock for an activity that is not in the workload must never stop a timetable."""
+    asg = [{"faculty": f"Dr. T{i}", "subject": f"Sub {i}", "className": "C-A", "type": "Theory", "batch": "-",
+            "weeklyHours": 6} for i in range(6)]          # 36 periods = the whole week
+    cons = [{"id": "l1", "category": "Fixed Slot | Locked (Old Honours)", "intent": "fixed", "subjectNames": ["Old Honours"],
+             "classNames": ["C-A"], "days": ["Monday"], "slotNumbers": [1]}]
+    out = solve_from_dicts(asg, cons, time_slots_raw=time_slots_raw(), working_days=DAYS, time_limit_seconds=20,
+                           rooms=make_rooms(2, 1))
+    assert out.status in ("OPTIMAL", "FEASIBLE")
+    assert any("ignored" in c or "released" in c for c in out.conflicts)

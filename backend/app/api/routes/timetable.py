@@ -456,6 +456,46 @@ def create_constraint(
 
 
 
+@router.put("/locks")
+def replace_locks(
+    body: dict,
+    db: Session = Depends(get_db),
+    _: User = Depends(require_timetable_manager),
+):
+    """Replace ALL saved slot locks with exactly the list sent (the lock screen's current state).
+
+    Old locks never survive: they are deleted first, so a removed lock cannot come back and a lock for a
+    subject that left the workload cannot be added to a class again.
+    """
+    db.query(TimetableConstraint).filter(
+        TimetableConstraint.constraint_type.in_(["fixed_slot", "fixed", "lock"])
+    ).delete(synchronize_session=False)
+    n = 0
+    seen = set()
+    for it in body.get("locks") or []:
+        cls = str(it.get("class_name") or "").strip()
+        sub = str(it.get("subject_name") or "").strip()
+        day = str(it.get("day_name") or "").strip()
+        try:
+            slot = int(it.get("slot_number"))
+        except (TypeError, ValueError):
+            continue
+        fac = str(it.get("faculty_name") or "").strip()
+        key = (cls.upper(), day.title(), slot)
+        if not (cls and sub and day) or key in seen:
+            continue
+        seen.add(key)
+        db.add(TimetableConstraint(
+            id=str(uuid.uuid4()), constraint_type="fixed_slot", priority="hard", weight=10,
+            description=f"Locked {sub} on {day} Slot {slot} for {cls}", is_active=True,
+            payload={"class_name": cls, "subject_name": sub, "faculty_name": fac, "day": day, "day_name": day,
+                     "slot": slot, "slot_number": slot},
+        ))
+        n += 1
+    db.commit()
+    return {"saved": n}
+
+
 @router.get("/constraints", response_model=list[ConstraintOut])
 def list_constraints(db: Session = Depends(get_db), _: User = Depends(get_current_user)):
     """Lists all active and inactive constraints saved in the database."""
@@ -635,7 +675,28 @@ _AUTO_ROOM_RE = re.compile(r"^(lab|room|classroom)[\s\-]*x?\d+(\s*-.*)?$", re.I)
 
 def _is_auto_room(r) -> bool:
     """Leftovers created automatically by an earlier publish (generic name, default capacity, no building/equipment)."""
-    return (not (r.building or "").strip()) and not (r.equipment or []) and _AUTO_ROOM_RE.match(str(r.name or "").strip()) is not None
+    if (r.building or "").strip() or (r.equipment or []):
+        return False
+    name = str(r.name or "").strip()
+    # "Lab 3 | Lab 5 | Lab 7" is a parallel-batch cell that an old publish saved as ONE room: never a real room
+    return _is_composite_room_name(name) or _AUTO_ROOM_RE.match(name) is not None
+
+
+def _is_composite_room_name(name: str) -> bool:
+    return "|" in name or " / " in name or "&" in name
+
+
+def _retire_auto_rooms(db) -> None:
+    """Deactivate rooms the app invented (combined names always; generic ones once real rooms exist)."""
+    rooms = db.query(Room).filter(Room.is_active == True).all()
+    has_real = any(not _is_auto_room(r) for r in rooms)
+    changed = False
+    for r in rooms:
+        if _is_auto_room(r) and (has_real or _is_composite_room_name(str(r.name or ""))):
+            r.is_active = False
+            changed = True
+    if changed:
+        db.commit()
 
 
 @router.post("/rooms", response_model=RoomOut, status_code=status.HTTP_201_CREATED)
@@ -659,6 +720,7 @@ def create_room(payload: RoomCreate, db: Session = Depends(get_db), _: User = De
 
 @router.get("/rooms", response_model=list[RoomOut])
 def list_rooms(db: Session = Depends(get_db), _: User = Depends(get_current_user)):
+    _retire_auto_rooms(db)
     return db.query(Room).filter(Room.is_active == True).all()
 
 
@@ -1268,15 +1330,8 @@ def generate(
                     setattr(config, k, v)
         db.commit()
 
+        _retire_auto_rooms(db)
         db_rooms = db.query(Room).filter(Room.is_active == True).all()
-        # rooms invented by earlier publishes ("Lab 7", "Room 101"...) are retired as soon as real,
-        # described rooms (building/equipment) exist - they must never be used as real rooms
-        if any(not _is_auto_room(r) for r in db_rooms):
-            for r in db_rooms:
-                if _is_auto_room(r):
-                    r.is_active = False
-            db.commit()
-            db_rooms = [r for r in db_rooms if r.is_active]
         rooms_payload = [
             {
                 "id": r.id,
@@ -1301,10 +1356,9 @@ def generate(
                         except Exception:
                             pass
 
-        db_fixed_cons = db.query(TimetableConstraint).filter(
-            TimetableConstraint.is_active == True,
-            TimetableConstraint.constraint_type.in_(["fixed_slot", "fixed", "lock"])
-        ).all()
+        # Locks come ONLY from the request (the lock screen's current state); saved DB rows are never re-added,
+        # otherwise removed or outdated locks would silently come back.
+        db_fixed_cons = []
 
         day_names_list = effective_working_days or ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
         day_int_to_name = {idx: d for idx, d in enumerate(["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"])}

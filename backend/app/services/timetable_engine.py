@@ -76,6 +76,31 @@ class TimetableEngine:
     # public                                                               #
     # ------------------------------------------------------------------ #
     def run(self):
+        """Locks are honoured first. If that is provably impossible, the stand-alone locks (activities that are
+        not in the workload) are released, then all locks - a timetable is better than an error. The result
+        says exactly what was released."""
+        notes = {1: "Locks for activities that are not in the workload were ignored so a timetable could be built.",
+                 2: "The locked slots could not all be kept (they make the timetable impossible), so ALL locks were released. "
+                    "Remove or move clashing locks and generate again to keep them."}
+        r = None
+        first_conflicts: List[str] = []
+        for mode in (0, 1, 2):
+            self._lock_mode = mode
+            self._had_locks = False
+            r = self._run()
+            if r.status in ("OPTIMAL", "FEASIBLE"):
+                if mode:
+                    lock_msgs = [c for c in first_conflicts if c.startswith("Locked-slot conflict")]
+                    r.conflicts = [notes[mode]] + lock_msgs + list(r.conflicts or [])
+                    r.message = "Timetable generated with relaxed locks. " + (r.message or "")
+                return r
+            if r.status != "INFEASIBLE" or not self._had_locks:
+                return r
+            if not first_conflicts:
+                first_conflicts = list(r.conflicts or [])
+        return r
+
+    def _run(self):
         from app.services.timetable_cpsat_solver import SolverResult, SolverSession
 
         S = self.S
@@ -92,6 +117,13 @@ class TimetableEngine:
 
         # ---- locks: bind atomic (day, slot) locks to sessions, leftovers become fixed sessions ----
         fixed_map, extra, lock_problems = self._bind_locks(sessions, active, days)
+        self._had_locks = bool(fixed_map or extra)
+        mode = getattr(self, "_lock_mode", 0)
+        if mode >= 1:
+            fixed_map = {k: v for k, v in fixed_map.items() if not k.startswith("lock_")}
+            extra = []
+        if mode >= 2:
+            fixed_map, lock_problems = {}, []
         sessions = sessions + extra
         sessions, fixed_map = self._merge_locked_combined(sessions, fixed_map)
         self._all_sessions = [x for x in sessions if not x.session_id.startswith("lock_")]   # audit hours baseline
@@ -424,6 +456,13 @@ class TimetableEngine:
             sessions = [merged.get(x.session_id, x) for x in sessions if x.session_id not in drop]
             fixed_map = {k: v for k, v in fixed_map.items() if k not in drop}
         return sessions, fixed_map
+
+    def _standalone_lock_note(self, sessions) -> List[str]:
+        names = sorted({x.subject for x in sessions if x.session_id.startswith("lock_")})
+        if not names:
+            return []
+        return ["Locked activities that are NOT in the workload were added to the timetable: " + ", ".join(names)
+                + ". If they are old locks, delete them from the lock screen."]
 
     def _lock_collisions(self, sessions, fixed_map) -> List[str]:
         by_id = {s.session_id: s for s in sessions}

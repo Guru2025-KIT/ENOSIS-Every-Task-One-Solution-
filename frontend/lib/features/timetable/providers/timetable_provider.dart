@@ -690,8 +690,7 @@ class TimetableProvider extends ChangeNotifier {
     notifyListeners();
 
     try {
-      // Ensure any saved locks in database are loaded
-      await fetchSavedConstraints();
+      // locks are exactly what is in _constraints now (never re-read from the database here)
       final assignmentsPayload = _assignments.map((a) => {
         'facultyName': a.facultyName,
         'subjectName': a.subjectName,

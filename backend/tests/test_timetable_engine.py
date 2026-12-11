@@ -125,7 +125,8 @@ def test_clashing_locks_are_reported_not_dropped():
              "subjectNames": [a["subject"]], "classNames": [a["className"]], "days": ["Tuesday"], "slotNumbers": [1]}
             for i, a in enumerate(pair)]
     res = _gen(asg, make_rooms(), cons, limit=10)
-    assert res.status == "INFEASIBLE"
+    # clashing locks no longer block the timetable: they are released and the clash is named
+    assert res.status in ("OPTIMAL", "FEASIBLE")
     assert any("Locked-slot conflict" in c for c in res.conflicts), res.conflicts
 
 
@@ -356,3 +357,58 @@ def test_room_repair_moves_a_double_booked_session():
     a, b = _Placement(mk(1), "Monday", [5, 6], ["Lab 1"], []), _Placement(mk(2), "Monday", [5, 6], ["lab 1"], [])
     eng._repair_rooms([a, b])
     assert a.rooms != b.rooms and b.rooms[0] == "Lab 2"
+
+
+def test_final_room_guard_separates_two_sessions_in_one_room():
+    from app.services.timetable_engine import TimetableEngine, _Placement
+    from app.services.timetable_cpsat_solver import SolverSession
+    eng = TimetableEngine.__new__(TimetableEngine)
+    eng.virtual_lab_names, eng.virtual_class_names = [], []
+    mk = lambda i, sub: SolverSession(f"s{i}", "F", sub, "C", "Lab", "Batch 1", ["X"], 2, 0)
+    a, b = _Placement(mk(1, "Lab A"), "Monday", [5, 6], ["Lab 3"], []), _Placement(mk(2, "Lab B"), "Monday", [5, 6], ["lab 3"], [])
+    eng._final_room_guard([a, b])
+    assert a.rooms[0].lower() != b.rooms[0].lower()
+
+
+def test_grid_room_fix_separates_two_sessions_sharing_a_room():
+    """Last-resort net: even if a room is double-booked in the rendered grid, it is split before the audit."""
+    from types import SimpleNamespace
+    from app.services.timetable_engine import TimetableEngine
+    from app.services.timetable_audit import audit_timetable
+    eng = TimetableEngine.__new__(TimetableEngine)
+    eng.real_lab = [{"name": "Lab 3"}, {"name": "Lab 4"}]
+    eng.real_class = []
+    eng.virtual_lab_names, eng.virtual_class_names = [], []
+
+    def cell(subj, room, batch="Batch 1"):
+        e = {"subject": subj, "faculty": "T " + subj, "room": room, "batch": batch, "type": "Lab", "code": ""}
+        return {**e, "batches": [e]}
+    dt = {"A": {"Monday_1": cell("Lab X", "Lab 3"), "Monday_2": cell("Lab X", "Lab 3")},
+          "B": {"Monday_1": cell("Lab Y", "Lab 3"), "Monday_2": cell("Lab Y", "Lab 3")}}
+    tt = {c: {k: [[v["subject"], v["faculty"], v["room"], v["batch"]]] for k, v in d.items()} for c, d in dt.items()}
+    eng._grid_room_fix(tt, dt)
+    assert dt["A"]["Monday_1"]["room"] != dt["B"]["Monday_1"]["room"]
+    assert dt["B"]["Monday_1"]["room"] == dt["B"]["Monday_2"]["room"] == "Lab 4"
+    assert tt["B"]["Monday_1"][0][2] == "Lab 4"
+    ok, v = audit_timetable(dt, break_slots=[], holidays=[], rooms=[{"name": "Lab 3", "type": "lab"}, {"name": "Lab 4", "type": "lab"}], assignments=None, check_hours=False)
+    assert not [x for x in v if x.startswith("ROOM CLASH")]
+
+
+def test_room_problems_never_block_the_timetable():
+    """Double-booked / unknown rooms become 'To be assigned'; day, slot and teacher stay."""
+    from app.services.timetable_engine import TimetableEngine
+    from app.services.timetable_audit import audit_timetable, UNASSIGNED_ROOM
+    eng = TimetableEngine.__new__(TimetableEngine)
+
+    def cell(subj, room):
+        e = {"subject": subj, "faculty": "T " + subj, "room": room, "batch": "Batch 1", "type": "Lab", "code": ""}
+        return {**e, "batches": [e]}
+    dt = {"A": {"Monday_1": cell("Lab X", "Lab 3"), "Tuesday_1": cell("Lab X", "Lab 9")},
+          "B": {"Monday_1": cell("Lab Y", "Lab 3")}}
+    tt = {c: {k: [[v["subject"], v["faculty"], v["room"], v["batch"]]] for k, v in d.items()} for c, d in dt.items()}
+    n = eng._blank_room_problems(dt, tt, {"lab 3"})
+    assert n == 2
+    assert dt["A"]["Monday_1"]["room"] == "Lab 3" and dt["B"]["Monday_1"]["room"] == UNASSIGNED_ROOM
+    assert dt["A"]["Tuesday_1"]["room"] == UNASSIGNED_ROOM
+    ok, v = audit_timetable(dt, break_slots=[], holidays=[], rooms=[{"name": "Lab 3", "type": "lab"}], assignments=None, check_hours=False)
+    assert not [x for x in v if "ROOM" in x]
