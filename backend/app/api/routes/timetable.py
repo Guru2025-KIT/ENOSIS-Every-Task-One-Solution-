@@ -706,6 +706,27 @@ def delete_room(
     return {"status": "deleted"}
 
 
+@router.get("/workload/template")
+def download_workload_template(_: User = Depends(require_timetable_manager)):
+    """Blank structured workload template: Regular / Parallel Groups / Labs."""
+    from app.services.workload_template import build_workbook
+    return Response(
+        content=build_workbook(),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": "attachment; filename=enosis_workload_template.xlsx"},
+    )
+
+
+@router.post("/workload/parse")
+def parse_workload_excel(file: UploadFile = File(...), _: User = Depends(require_timetable_manager)):
+    """Reads a workbook in the structured template. structured=false means: use the legacy sheet reader."""
+    from app.services.workload_template import parse_workbook
+    try:
+        return parse_workbook(file.file.read())
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
 @router.get("/rooms/template-excel")
 def download_room_excel_template(_: User = Depends(require_timetable_manager)):
     """Returns a real Excel workbook template for room imports."""

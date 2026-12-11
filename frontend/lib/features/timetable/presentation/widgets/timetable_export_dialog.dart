@@ -567,7 +567,11 @@ class _PagePreview extends StatelessWidget {
       }
     });
 
-    const rowH = 52.0;
+    // rows shrink so heading + grid + key + signatures always fit the page (a long signature title never overflows)
+    final legendRows = sorted.length > 8 ? (sorted.length + 1) ~/ 2 : sorted.length;
+    final legendH = sorted.isEmpty ? 0.0 : 16.0 + (legendRows + 1) * 11.0;
+    final sigH = signatures.isEmpty ? 0.0 : 46.0;
+    final rowH = ((_h - 2 * _m - 118.0 - legendH - sigH - 8.0) / (days.isEmpty ? 1 : days.length)).clamp(24.0, 52.0).toDouble();
     Widget txt(String s, double size, {bool bold = false, Color? c, TextAlign a = TextAlign.center}) => Text(
           s,
           textAlign: a,
@@ -732,7 +736,7 @@ class _PagePreview extends StatelessWidget {
           }),
           const Spacer(),
           if (signatures.isNotEmpty)
-            Row(children: [
+            SizedBox(height: sigH, child: ClipRect(child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
               for (final s in signatures)
                 Expanded(
                   child: Padding(
@@ -745,7 +749,7 @@ class _PagePreview extends StatelessWidget {
                     ]),
                   ),
                 ),
-            ]),
+            ]))),
         ],
       ),
        ]),

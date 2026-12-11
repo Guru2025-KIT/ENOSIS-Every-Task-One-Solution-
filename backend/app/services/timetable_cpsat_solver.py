@@ -632,6 +632,11 @@ class TimetableCpSatSolver:
         for a in self.assignments:
             t = a.type.lower()
             if t == "theory":
+                # an explicit Parallel Group from the workload sheet ("PG:<name>") always wins: every course of
+                # the group is one parallel session (students choose one), each in its own room
+                if str(a.joint_group_id or "").startswith("PG:"):
+                    parallel_elective[f"pg_{self._normalize(a.joint_group_id)}"].append(a)
+                    continue
                 # Check explicit parallel constraints first
                 par_id = None
                 for con in self.constraints:
@@ -747,9 +752,12 @@ class TimetableCpSatSolver:
 
             # Strictly restrict parallel elective divisions to ONLY the target cohort year (e.g. TY only to TY)
             target_cohort = self._get_cohort(track_assignments[0].class_name if track_assignments else "")
-            all_classes_set = {a.class_name for a in group if a.class_name and self._get_cohort(a.class_name) == target_cohort}
-            cohort_siblings = [c for c in self._get_cohort_siblings(track_assignments[0].class_name if track_assignments else "") if self._get_cohort(c) == target_cohort]
-            classes = sorted(list(all_classes_set | set(cohort_siblings)))
+            if p_id.startswith("pg_"):
+                classes = sorted({a.class_name for a in group if a.class_name})      # exactly the classes the sheet lists
+            else:
+                all_classes_set = {a.class_name for a in group if a.class_name and self._get_cohort(a.class_name) == target_cohort}
+                cohort_siblings = [c for c in self._get_cohort_siblings(track_assignments[0].class_name if track_assignments else "") if self._get_cohort(c) == target_cohort]
+                classes = sorted(list(all_classes_set | set(cohort_siblings)))
 
             for h in range(hours):
                 # a track only takes part in as many parallel sessions as it has hours

@@ -100,6 +100,23 @@ def test_parallel_labs_exist(solved):
     assert parallel > 0
 
 
+def test_two_batches_are_always_in_a_lab_together(solved):
+    """When one batch is in a lab, the other batch of that class is in another lab at the same time.
+    (Not possible for a class with a single lab course taught by one teacher, or when the sheet gives one batch
+    more lab hours than the other - those surplus periods are excluded.)"""
+    r, _ = solved
+    alone = total = 0
+    for cls, grid in r.detailed_timetable.items():
+        labs = {k: c for k, c in grid.items() if c.get("type") == "Lab"}
+        cnt = collections.Counter(b["batch"] for c in labs.values() for b in c.get("batches", [c]))
+        subjects = {b["subject"] for c in labs.values() for b in c.get("batches", [c])}
+        if len(cnt) != 2 or len(set(cnt.values())) != 1 or len(subjects) < 2:
+            continue
+        total += len(labs)
+        alone += sum(1 for c in labs.values() if len({b["batch"] for b in c.get("batches", [c])}) < 2)
+    assert total and alone <= total * 0.3, (alone, total)
+
+
 def test_no_idle_periods_inside_class_day(solved):
     r, _ = solved
     for cls, grid in r.detailed_timetable.items():

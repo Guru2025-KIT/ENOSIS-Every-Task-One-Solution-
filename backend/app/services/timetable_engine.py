@@ -49,6 +49,7 @@ W_GAP_BATCH = 1500
 W_LATE_START = 3000
 W_GAP_FAC = 800
 W_SYNC_LAB = 6000
+W_UNPAIRED_LAB = 8000
 W_HOME_ROOM = 40
 W_LAB_PREF = 15
 W_SAME_LAB_SUBJECT = 300
@@ -111,8 +112,14 @@ class TimetableEngine:
         if not zero_opt and not lock_problems:
             # Phase 1: pure feasibility — finds a conflict-free timetable fast, or proves none exists.
             p1 = max(10.0, total * 0.6)
+            # paired lab batches first (Batch 1 / Batch 2 in labs at the same time); plain feasibility if that fails
             res = self._solve(sessions, options, days, require_all=True, strict_soft=False,
-                              time_limit=p1, optimize=False)
+                              time_limit=max(8.0, total * 0.3), optimize=False, pair_labs=True)
+            p1_pair = res["status"] in ("OPTIMAL", "FEASIBLE") and bool(res.get("paired"))
+            pair_set = set(res.get("paired") or ()) if p1_pair else set()
+            if not p1_pair:
+                res = self._solve(sessions, options, days, require_all=True, strict_soft=False,
+                                  time_limit=p1, optimize=False)
             # Phase 2: improve quality (gaps, preferences, spread) starting from that solution.
             if res["status"] in ("OPTIMAL", "FEASIBLE"):
                 left = total - (time.monotonic() - t0)
@@ -122,19 +129,22 @@ class TimetableEngine:
                     # the user's own soft rules (e.g. "no theory after lunch") come before compaction:
                     # try gap-free + all of them honoured first, then gap-free alone
                     hard = {"status": "UNKNOWN"}
-                    chosen = (False, 0)
+                    chosen = (False, 0, False)
                     has_soft = any(sb for opts in options for (_o, sb) in opts)        # user preference rules that can be made hard
-                    plan = [(True, 2, 0.2), (True, 1, 0.12)] if has_soft else []
-                    plan += [(False, 2, 0.3), (False, 1, 0.12)] + ([(True, 0, 0.3)] if has_soft else [])
-                    for strict, hg, frac in plan:
+                    # (strict rules, gap level, time share, paired lab batches): the paired layout is tried first
+                    plan = [(True, 2, 0.18, True), (True, 1, 0.1, True)] if (has_soft and p1_pair) else []
+                    plan += [(False, 2, 0.25, True), (False, 1, 0.12, True)] if p1_pair else []
+                    plan += [(True, 2, 0.12, False), (True, 1, 0.08, False)] if has_soft else []
+                    plan += [(False, 2, 0.2, False), (False, 1, 0.12, False)] + ([(True, 0, 0.3, False)] if has_soft else [])
+                    for strict, hg, frac, pr in plan:
                         left_a = total - (time.monotonic() - t0)
                         if left_a < 3:
                             break
                         hard = self._solve(sessions, options, days, require_all=True, strict_soft=strict,
                                            time_limit=min(left_a, max(6.0, frac * total)), optimize=False,
-                                           hard_gaps=hg, hint=hint)
+                                           hard_gaps=hg, hint=hint, pair_labs=(pair_set if pr else False))
                         if hard["status"] in ("OPTIMAL", "FEASIBLE"):
-                            chosen = (strict, hg)
+                            chosen = (strict, hg, pr)
                             break
                     if hard["status"] in ("OPTIMAL", "FEASIBLE"):
                         res = hard
@@ -144,7 +154,7 @@ class TimetableEngine:
                     if left >= 3:
                         better = self._solve(sessions, options, days, require_all=True, strict_soft=chosen[0],
                                              time_limit=min(left, min(30.0, max(10.0, 0.25 * total))), optimize=True, hint=hint,
-                                             hard_gaps=chosen[1])
+                                             hard_gaps=chosen[1], pair_labs=(pair_set if chosen[2] else False))
                         if better["status"] in ("OPTIMAL", "FEASIBLE"):
                             res = better
 
@@ -905,7 +915,7 @@ class TimetableEngine:
     # ------------------------------------------------------------------ #
     # CP-SAT                                                               #
     # ------------------------------------------------------------------ #
-    def _solve(self, sessions, options_all, days, *, require_all, strict_soft, time_limit, optimize=True, hint=None, hard_gaps=False):
+    def _solve(self, sessions, options_all, days, *, require_all, strict_soft, time_limit, optimize=True, hint=None, hard_gaps=False, pair_labs=False):
         S = self.S
         P = len(S.time_slots)
         day_idx = {d: i for i, d in enumerate(days)}
@@ -987,6 +997,63 @@ class TimetableEngine:
         for vl in lab_day.values():
             if len(vl) > 1:
                 model.AddAtMostOne(vl)
+
+        # ---- paired lab batches: Batch 1 and Batch 2 of a class start their labs TOGETHER ----
+        # (each batch does every lab course once; they swap courses across days).  Pairs are fixed here, so the
+        # solver only has to choose WHEN each pair meets.  Used in the hard-layout attempts only.
+        pair_vars: Dict[str, Any] = {}
+        if pair_labs:
+            by_cls: Dict[str, Dict[str, List[int]]] = defaultdict(lambda: defaultdict(list))
+            for i, s_ in enumerate(sessions):
+                if s_.type == "Lab" and s_.batch not in ("-", "All", "") and len(s_.classes) == 1 and options[i]:
+                    by_cls[s_.classes[0]][s_.batch].append(i)
+            for c, bm in by_cls.items():
+                if len(bm) != 2:
+                    continue
+                ba, bb = (sorted(v, key=lambda i: (sessions[i].subject, len(options[i][0].slots))) for _, v in sorted(bm.items()))
+                n_ = len(ba)
+                if n_ != len(bb) or n_ < 1:
+                    continue
+                def _fs(i):
+                    return {f.strip().lower() for f in sessions[i].faculty.replace("&", "|").split("|") if f.strip()}
+
+                def _ok(a, b, diff):
+                    return (len(options[a][0].slots) == len(options[b][0].slots) and not (_fs(a) & _fs(b))
+                            and (not diff or sessions[a].subject != sessions[b].subject))
+                prs = None
+                if n_ <= 7:
+                    import itertools
+                    shifts = [tuple((k + sh) % n_ for k in range(n_)) for sh in range(1, n_)] if n_ > 1 else []
+                    perms = shifts + [q for q in itertools.permutations(range(n_)) if q not in shifts]
+                    for diff in (True, False):
+                        for perm in perms:
+                            cand = [(ba[k], bb[perm[k]]) for k in range(n_)]
+                            if all(_ok(a, b, diff) for a, b in cand):
+                                prs = cand
+                                break
+                        if prs:
+                            break
+                if prs and (pair_labs is True or c in pair_labs):
+                    if True:
+                        pv = None
+                        if pair_labs is True:
+                            pv = model.NewBoolVar(f"pair_{c}")
+                            pair_vars[c] = pv
+
+                        def _en(ct, pv=pv):
+                            return ct.OnlyEnforceIf(pv) if pv is not None else ct
+                        for a, b in prs:
+                            ka = {(o.day, o.slots[0]): j for j, o in enumerate(options[a])}
+                            kb = {(o.day, o.slots[0]): j for j, o in enumerate(options[b])}
+                            for key in set(ka) | set(kb):
+                                la = X[a][ka[key]] if key in ka else 0
+                                lb = X[b][kb[key]] if key in kb else 0
+                                if key in ka and key in kb:
+                                    _en(model.Add(la == lb))
+                                elif key in ka:
+                                    _en(model.Add(la == 0))
+                                else:
+                                    _en(model.Add(lb == 0))
 
         # ---- same theory subject: at most ceil(n/days) per class-day ----
         grp: Dict[Tuple[str, str], List[int]] = defaultdict(list)
@@ -1082,6 +1149,26 @@ class TimetableEngine:
                                 lab_slot_b[(c, o.day, sl)][s.batch].append(X[i][j])
                                 same_subj[(c, o.day, sl, s.subject)].append(X[i][j])
             k = 0
+            # Two batches of a class do their labs TOGETHER: whenever one batch is in a lab the other batch is in
+            # a (different) lab at the same time, so no batch sits idle.  Hard when the layout is hard, and only for
+            # classes whose two batches have the same total lab load (otherwise one batch would have to idle).
+            load: Dict[Tuple[str, str], int] = defaultdict(int)
+            for i, (s, opts) in enumerate(zip(sessions, options)):
+                if s.type == "Lab" and s.batch not in ("-", "All", "") and opts:
+                    for c in s.classes:
+                        load[(c, s.batch)] += len(opts[0].slots)
+            cls_batches: Dict[str, set] = defaultdict(set)
+            for (c, b) in load:
+                cls_batches[c].add(b)
+            paired = {c: sorted(bs) for c, bs in cls_batches.items() if len(bs) == 2}
+            for (c, d, sl), bm in lab_slot_b.items():
+                if c in paired:
+                    a, b = paired[c]
+                    u = model.NewBoolVar(f"unpaired{k}")
+                    k += 1
+                    model.Add(sum(bm.get(a, [])) - sum(bm.get(b, [])) <= u)
+                    model.Add(sum(bm.get(b, [])) - sum(bm.get(a, [])) <= u)
+                    pen.append(u * W_UNPAIRED_LAB)
             for key, bm in lab_slot_b.items():
                 if len(bm) > 1:
                     names = sorted(bm)
@@ -1193,6 +1280,8 @@ class TimetableEngine:
 
         if optimize:
             model.Maximize(sum(rew) - sum(pen))
+        elif pair_vars:
+            model.Maximize(sum(pair_vars.values()))            # as many classes as possible get paired lab batches
         if hint:
             for i, row in enumerate(X):
                 key = hint.get(i)
@@ -1240,7 +1329,8 @@ class TimetableEngine:
         # status OPTIMAL only if proven and strict (no preference violated)
         if name == "OPTIMAL" and any(p.penalty_reasons for p in placements):
             name = "FEASIBLE"
-        return {"status": name, "placements": placements, "unplaced": unplaced, "by_index": by_index}
+        return {"status": name, "placements": placements, "unplaced": unplaced, "by_index": by_index,
+                "paired": {c for c, v in pair_vars.items() if solver.Value(v)}}
 
     def _expected_assignments(self) -> List[dict]:
         """What the timetable must contain, derived from the sessions the (regrouped) data

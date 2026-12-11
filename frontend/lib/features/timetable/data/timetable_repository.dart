@@ -425,6 +425,31 @@ class TimetableRepository {
     throw TimetableException('Failed to download room template');
   }
 
+  /// Blank structured workload template (Regular / Parallel Groups / Labs).
+  Future<List<int>> downloadWorkloadTemplate() async {
+    final response = await ApiClient.get('/timetable/workload/template');
+    if (response.statusCode == 200) {
+      return response.bodyBytes;
+    }
+    throw TimetableException('Failed to download workload template');
+  }
+
+  /// Reads a workbook in the structured template. `structured == false` means: not in that format.
+  Future<Map<String, dynamic>> parseWorkloadExcel(List<int> bytes, String filename) async {
+    final streamedResponse = await ApiClient.uploadFile(
+      '/timetable/workload/parse',
+      fileBytes: bytes,
+      fileName: filename,
+      fieldName: 'file',
+    );
+    final response = await http.Response.fromStream(streamedResponse);
+    if (response.statusCode == 200) {
+      return jsonDecode(response.body) as Map<String, dynamic>;
+    }
+    final body = jsonDecode(response.body);
+    throw TimetableException(body['detail'] ?? 'Workload import failed');
+  }
+
   Future<Map<String, dynamic>> importRoomsExcel(List<int> bytes, String filename) async {
     final streamedResponse = await ApiClient.uploadFile(
       '/timetable/rooms/import-excel',

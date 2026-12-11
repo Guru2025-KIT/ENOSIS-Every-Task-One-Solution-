@@ -851,6 +851,22 @@ def draw_page(c: canvas.Canvas, *, grid: Dict[str, List[str]], days: List[str], 
             c.rect(bx + 0.4, iy + 0.4, bw - 0.8, ih - 0.8, stroke=1, fill=1)
             short_it = {**it, "subject": subj_ab.get(it["subject"], it["subject"]), "faculty": short_fac(it["faculty"])}
             _draw_cell_text(c, short_it, bx, iy, bw, ih, txt, b["combined"] and k == 0 and n == 1)
+            if b["is_lab"]:
+                # a lab is recognisable at a glance: dark side bar + dashed inner frame + a small LAB tag
+                c.setFillColor(_hex(txt))
+                c.rect(bx + 0.4, iy + 0.4, 2.6, ih - 0.8, stroke=0, fill=1)
+                c.setStrokeColor(_hex(txt))
+                c.setLineWidth(0.6)
+                c.setDash(2, 1.6)
+                c.rect(bx + 4.2, iy + 2.0, bw - 6.6, ih - 4.0, stroke=1, fill=0)
+                c.setDash()
+                tag_h = min(7.0, ih * 0.38)
+                tag_w = 14.5 if tag_h >= 5 else 11
+                c.setFillColor(_hex(txt))
+                c.rect(bx + bw - tag_w - 0.6, iy + ih - tag_h - 0.6, tag_w, tag_h, stroke=0, fill=1)
+                c.setFillColor(colors.white)
+                c.setFont("Helvetica-Bold", max(4.2, tag_h * 0.78))
+                c.drawCentredString(bx + bw - tag_w / 2 - 0.6, iy + ih - tag_h + 0.9 - 0.6 + (tag_h * 0.12), "LAB")
         if b["combined"]:
             c.setStrokeColor(colors.HexColor("#0F172A"))
             c.setLineWidth(1.4)
@@ -865,7 +881,7 @@ def draw_page(c: canvas.Canvas, *, grid: Dict[str, List[str]], days: List[str], 
     if n_leg:
         c.setFillColor(colors.HexColor("#0F172A"))
         c.setFont("Helvetica-Bold", 8.5)
-        c.drawString(M, ly - 9, "Key  (row colour = subject colour in the timetable; thick border = combined lecture; stacked parts = parallel batches / electives)")
+        c.drawString(M, ly - 9, "Key  (row colour = subject colour in the timetable; thick border = combined lecture; dashed frame + LAB tag = lab (2 periods joined); stacked parts = parallel batches / electives)")
         ly -= 14
         gap_w = 10
         tbl_w = ((W - 2 * M) - (leg_cols - 1) * gap_w) / leg_cols

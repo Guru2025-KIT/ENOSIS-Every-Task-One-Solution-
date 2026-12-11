@@ -6,6 +6,7 @@ import 'package:excel/excel.dart' hide Border;
 import 'package:provider/provider.dart';
 import '../../../../core/theme/app_colors.dart';
 import '../../../../core/theme/app_typography.dart';
+import '../../data/timetable_repository.dart';
 import '../../models/teaching_assignment.dart';
 import '../../providers/timetable_provider.dart';
 
@@ -43,6 +44,24 @@ class _UploadAssignmentsScreenState extends State<UploadAssignmentsScreen> {
   }
 
   Future<void> _downloadTemplate() async {
+    // the structured template (Regular / Parallel Groups / Labs) comes from the backend
+    try {
+      final data = await TimetableRepository().downloadWorkloadTemplate();
+      final blob = html.Blob([Uint8List.fromList(data)], 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+      final url = html.Url.createObjectUrlFromBlob(blob);
+      final anchor = html.AnchorElement(href: url)..setAttribute('download', 'ENOSIS_Workload_Template.xlsx');
+      html.document.body?.append(anchor);
+      anchor.click();
+      anchor.remove();
+      html.Url.revokeObjectUrl(url);
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Workload template downloaded! Sheets: Regular, Parallel Groups, Labs.'), backgroundColor: AppColors.success),
+      );
+      return;
+    } catch (_) {
+      // offline / older backend: fall back to the legacy template below
+    }
     try {
       var excel = Excel.createExcel();
       Sheet sheet = excel['Sheet1']; 
@@ -171,7 +190,7 @@ class _UploadAssignmentsScreenState extends State<UploadAssignmentsScreen> {
     });
 
     try {
-      // ✅ FIX: Using FilePicker.pickFile as used in manage_rooms_screen.dart
+      // FIX: Using FilePicker.pickFile as used in manage_rooms_screen.dart
       final file = await FilePicker.pickFile(
         type: FileType.custom,
         allowedExtensions: ['xlsx'],
@@ -194,6 +213,51 @@ class _UploadAssignmentsScreenState extends State<UploadAssignmentsScreen> {
         return;
       }
 
+      // 1) structured template (Regular / Parallel Groups / Labs) - read by the backend, nothing is guessed
+      try {
+        final res = await TimetableRepository().parseWorkloadExcel(bytes, file.name);
+        if (res['structured'] == true) {
+          final list = (res['assignments'] as List)
+              .map((e) => TeachingAssignment(
+                    facultyName: e['facultyName'] as String,
+                    subjectName: e['subjectName'] as String,
+                    subjectCode: (e['subjectCode'] ?? '') as String,
+                    className: e['className'] as String,
+                    batch: (e['batch'] ?? '-') as String,
+                    weeklyHours: (e['weeklyHours'] as num).toInt(),
+                    type: e['type'] as String,
+                    jointGroupId: (e['jointGroupId'] ?? '') as String,
+                  ))
+              .toList();
+          if (!mounted) return;
+          if (list.isEmpty) {
+            setState(() {
+              _isLoading = false;
+              _errorMessage = 'The workload sheet has no valid rows.';
+            });
+            return;
+          }
+          context.read<TimetableProvider>().setAssignments(list);
+          final warnings = (res['warnings'] as List).map((w) => w.toString()).toList();
+          setState(() {
+            _selectedFileName = file.name;
+            _isLoading = false;
+            _errorMessage = warnings.isEmpty ? '' : 'Loaded with ${warnings.length} note(s): ${warnings.take(4).join(' | ')}';
+          });
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text('Loaded ${list.length} assignments (Regular ${res['counts']['Regular']}, Parallel ${res['counts']['Parallel Groups']}, Labs ${res['counts']['Labs']}).'),
+              backgroundColor: AppColors.success,
+              behavior: SnackBarBehavior.floating,
+            ),
+          );
+          return;
+        }
+      } catch (e) {
+        debugPrint('structured workload parse skipped: $e');
+      }
+
+      // 2) legacy printed HOD sheet
       final excel = Excel.decodeBytes(bytes);
       List<_RawRowData> rawRows = [];
 
