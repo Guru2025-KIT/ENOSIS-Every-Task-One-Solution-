@@ -1249,20 +1249,18 @@ class _TimetableDisplayScreenState extends State<TimetableDisplayScreen> with Si
     }
 
     return DragTarget<Map<String, dynamic>>(
-      onAcceptWithDetails: (details) {
+      onAcceptWithDetails: (details) async {
         final source = details.data;
         final sourceKey = source['cellKey'] as String;
         if (sourceKey != targetKey) {
-          final blockedMsg = provider.moveOrSwapSlot(activeClass, sourceKey, targetKey);
+          final smartRes = await provider.smartMove(activeClass, sourceKey, targetKey);
+          if (!mounted) return;
+          final blockedMsg = smartRes['error'] as String?;
           if (blockedMsg != null) {
             ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(blockedMsg), backgroundColor: const Color(0xFFB91C1C)));
             return;
           }
-          final res = provider.resolveLocalConflicts(
-            className: activeClass,
-            sourceKey: sourceKey,
-            targetKey: targetKey,
-          );
+          final res = smartRes;
           final int conflictsCount = res['conflicts'] as int? ?? 0;
           final lockNotes = ((res['notes'] as List?) ?? const []).map((e) => e.toString()).where((n) => n.startsWith('FACULTY CONFLICT')).toList();
           if (lockNotes.isNotEmpty) {
@@ -1542,21 +1540,19 @@ class _TimetableDisplayScreenState extends State<TimetableDisplayScreen> with Si
     }
 
     return DragTarget<Map<String, dynamic>>(
-      onAcceptWithDetails: (details) {
+      onAcceptWithDetails: (details) async {
         final source = details.data;
         final sourceKey = source['cellKey'] as String;
         final targetKey = currentKey;
         if (sourceKey != targetKey) {
-          final blockedMsg = provider.moveOrSwapSlot(activeKey, sourceKey, targetKey);
+          final smartRes = await provider.smartMove(activeKey, sourceKey, targetKey);
+          if (!mounted) return;
+          final blockedMsg = smartRes['error'] as String?;
           if (blockedMsg != null) {
             ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(blockedMsg), backgroundColor: const Color(0xFFB91C1C)));
             return;
           }
-          final res = provider.resolveLocalConflicts(
-            className: activeKey,
-            sourceKey: sourceKey,
-            targetKey: targetKey,
-          );
+          final res = smartRes;
           final int conflictsCount = res['conflicts'] as int? ?? 0;
           final lockNotes = ((res['notes'] as List?) ?? const []).map((e) => e.toString()).where((n) => n.startsWith('FACULTY CONFLICT')).toList();
           if (lockNotes.isNotEmpty) {

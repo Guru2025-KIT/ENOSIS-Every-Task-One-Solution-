@@ -2862,6 +2862,23 @@ def export_excel_timetable(payload: dict[str, Any], db: Session = Depends(get_db
     )
 
 
+@router.post("/move")
+def smart_move_endpoint(payload: dict[str, Any] = Body(...)):
+    """
+    Drag-and-drop on a finished timetable. Moves the whole block (a 2-period lab stays together), moves combined /
+    parallel lectures with their classes, swaps the displaced lecture into the freed period and relocates any other
+    lecture that would double-book a teacher or room. Locked slots are never moved. On failure nothing is changed.
+
+    payload: timetable{class:{Day_n:[subject,faculty,room,batch]}}, class_name, source_key, target_key,
+             working_days, time_slots, locks[{classNames,days,slotNumbers,subjectNames}], rooms[{name,type}]
+    """
+    from app.services.timetable_move import smart_move
+    return smart_move(
+        payload.get("timetable") or {}, str(payload.get("class_name") or ""), str(payload.get("source_key") or ""),
+        str(payload.get("target_key") or ""), list(payload.get("working_days") or []),
+        list(payload.get("time_slots") or []), list(payload.get("locks") or []), list(payload.get("rooms") or []))
+
+
 @router.post("/export/pdf")
 def export_pdf_timetable(payload: dict[str, Any], db: Session = Depends(get_db)):
     """

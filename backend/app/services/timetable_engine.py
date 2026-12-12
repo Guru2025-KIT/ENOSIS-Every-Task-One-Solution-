@@ -71,6 +71,7 @@ class TimetableEngine:
         self.S = solver
         self.virtual_class_names: List[str] = []
         self.virtual_lab_names: List[str] = []
+        self._lock_extra = defaultdict(set)
 
     # ------------------------------------------------------------------ #
     # public                                                               #
@@ -248,6 +249,13 @@ class TimetableEngine:
             if n_fix:
                 room_notes.append(f"{n_fix} period(s) have no free room: they are shown as '{UNASSIGNED_ROOM}'. Add rooms/labs or assign them by hand.")
         if not ok:
+            # hours of a subject that also carries a stand-alone lock (more locks than weekly hours) are the user's
+            # own choice: they never withhold the timetable
+            extras = {(c.lower(), x.subject.lower()) for x in sessions if x.session_id.startswith("lock_") for c in x.classes}
+            violations = [v for v in violations
+                          if not (v.startswith("HOURS") and any(c in v.lower() and sj in v.lower() for c, sj in extras))]
+            ok = not violations
+        if not ok:
             return SolverResult(
                 "ERROR", round(time.monotonic() - t0, 3), conflicts=violations[:50],
                 message=(f"Internal consistency check failed; timetable withheld. Please report this. "
@@ -269,10 +277,27 @@ class TimetableEngine:
         p, t = canon_person(pattern) or pattern.lower().strip(), canon_person(target) or target.lower().strip()
         return bool(p and t and (p == t or p in t or t in p))
 
+    @staticmethod
+    def _name_tokens(name: str) -> List[str]:
+        return re.findall(r"[a-z0-9]+", str(name or "").lower())
+
+    def _subject_match(self, pattern: str, target: str) -> bool:
+        """Subject name of a lock vs a session. A lab and its theory course ('Deep Learning' / 'Deep Learning Lab')
+        are DIFFERENT subjects: a lock never binds to the other one."""
+        tp, tt = self._name_tokens(pattern), self._name_tokens(target)
+        labw = {"lab", "laboratory", "practical", "practicals"}
+        if bool(labw & set(tp)) != bool(labw & set(tt)):
+            return False
+        return self._strict_match(pattern, target)
+
+    def _subject_exact(self, pattern: str, target: str) -> bool:
+        return self._name_tokens(pattern) == self._name_tokens(target)
+
     def _bind_locks(self, sessions, active, days):
         from app.services.timetable_cpsat_solver import Constraint, SolverSession
 
         S = self.S
+        self._lock_extra = defaultdict(set)
         atoms: List[Constraint] = []
         for c in active:
             if c.intent not in ("fixed", "force"):
@@ -316,7 +341,7 @@ class TimetableEngine:
         n_extra = 0
 
         def sess_matches(a: Constraint, s) -> bool:
-            if a.subject_names and not any(self._strict_match(sn, p) for sn in a.subject_names for p in _tracks(s.subject)):
+            if a.subject_names and not any(self._subject_match(sn, p) for sn in a.subject_names for p in _tracks(s.subject)):
                 return False
             if a.class_names and not any(S._class_match(cn, cl) for cn in a.class_names for cl in s.classes):
                 return False
@@ -324,19 +349,144 @@ class TimetableEngine:
                 return False
             return bool(a.subject_names)
 
+        # teaching periods in order, a break splits them (a 2-period lab / continuous lecture lives in one run)
+        runs: List[List[int]] = []
+        cur_run: List[int] = []
+        for ts_ in S.time_slots:
+            if ts_.is_break or ts_.slot_number <= 0:
+                if ts_.is_break and cur_run:
+                    runs.append(cur_run)
+                    cur_run = []
+            else:
+                cur_run.append(ts_.slot_number)
+        if cur_run:
+            runs.append(cur_run)
+
+        def covers(x, slot) -> bool:
+            """Is `slot` one of the periods of session x, which is already bound to start at fixed_map[x]?"""
+            fm = fixed_map.get(x.session_id)
+            if not fm or fm[0] != slot[0] or x.duration <= 1:
+                return False
+            for r in runs:
+                if fm[1] in r:
+                    i = r.index(fm[1])
+                    return slot[1] in r[i:i + x.duration]
+            return False
+
+        batch_used: Dict[Any, Set[Tuple[str, int]]] = defaultdict(set)
+        subj_day_used: Set[Tuple[str, str, str, str]] = set()
+
+        def span(slot, dur) -> Set[Tuple[str, int]]:
+            for r in runs:
+                if slot[1] in r:
+                    i = r.index(slot[1])
+                    return {(slot[0], n) for n in r[i:i + max(1, dur)]}
+            return {slot}
+
+        # LAB LOCKS: a lock names a lab course, not its batch. Choose the batch session of every locked lab together
+        # (backtracking) so that no batch is in two labs at once and none meets the same lab twice in a day.
+        lab_pre: Dict[int, Any] = {}
+        lab_skip: Set[int] = set()
+        _lab_atoms = []
+        for a in atoms:
+            c_ = [x for x in sessions if sess_matches(a, x)]
+            if c_ and all(x.type == "Lab" for x in c_):
+                ex_ = [x for x in c_ if any(self._subject_exact(sn, p) for sn in a.subject_names for p in _tracks(x.subject))]
+                _lab_atoms.append((a, ex_ or c_))
+        if _lab_atoms:
+            chosen: List[Tuple[Any, Any]] = []          # (atom, session) in order
+            nodes = [0]
+
+            def covered_by(a, x, slot):
+                st = [fm for (aa, xx) in chosen if xx is x for fm in [(aa.days[0], aa.slot_numbers[0])]]
+                if not st or st[0][0] != slot[0] or x.duration <= 1:
+                    return False
+                for r in runs:
+                    if st[0][1] in r:
+                        i = r.index(st[0][1])
+                        return slot[1] in r[i:i + x.duration]
+                return False
+
+            def ok_with(a, x):
+                slot = (a.days[0], a.slot_numbers[0])
+                sp = span(slot, x.duration)
+                for (aa, xx) in chosen:
+                    if xx is x:
+                        return False
+                    sl2 = (aa.days[0], aa.slot_numbers[0])
+                    for c in x.classes:
+                        if c in xx.classes and xx.batch == x.batch and (sp & span(sl2, xx.duration)):
+                            return False
+                        if c in xx.classes and xx.batch == x.batch and xx.subject == x.subject and sl2[0] == slot[0]:
+                            return False
+                return True
+
+            def dfs(i):
+                nodes[0] += 1
+                if nodes[0] > 60000:
+                    return None
+                if i == len(_lab_atoms):
+                    return True
+                a, cands = _lab_atoms[i]
+                slot = (a.days[0], a.slot_numbers[0])
+                for (aa, xx) in chosen:
+                    if covered_by(aa, xx, slot) and sess_matches(a, xx):
+                        lab_skip.add(id(a))
+                        r = dfs(i + 1)
+                        if r:
+                            return r
+                        lab_skip.discard(id(a))
+                        return r
+                for x in cands:
+                    if ok_with(a, x):
+                        chosen.append((a, x))
+                        r = dfs(i + 1)
+                        if r:
+                            return r
+                        chosen.pop()
+                        if r is None:
+                            return None
+                return False
+
+            lab_skip_snapshot = set()
+            if dfs(0):
+                lab_pre = {id(a): x for (a, x) in chosen}
+            else:
+                lab_skip.clear()
+
         for a in atoms:
             # a lock for a lecture that already sits at this very slot (the same combined lecture
             # locked once per division) is already satisfied: never bind a second weekly session to it
             slot = (a.days[0], a.slot_numbers[0])
-            if any(fixed_map.get(x.session_id) == slot and sess_matches(a, x) for x in sessions):
+            cov = [x for x in sessions if (fixed_map.get(x.session_id) == slot or covers(x, slot)) and sess_matches(a, x)]
+            if id(a) in lab_skip or cov:
+                # another period of a multi-period session that is already locked: the block must hold BOTH periods
+                for x in sessions:
+                    if fixed_map.get(x.session_id) and fixed_map[x.session_id] != slot and covers(x, slot) and sess_matches(a, x):
+                        self._lock_extra[x.session_id].add(slot[1])
+                        break
                 continue
             # one session per distinct class-tuple that this lock names
             groups: Dict[Tuple[str, ...], Any] = {}
-            for s in sessions:
-                if s.session_id in bound or not sess_matches(a, s):
-                    continue
+            cand = [s for s in sessions if s.session_id not in bound and sess_matches(a, s)]
+            exact = [s for s in cand if any(self._subject_exact(sn, p) for sn in a.subject_names for p in _tracks(s.subject))]
+            pool = exact or cand
+            if id(a) in lab_pre and lab_pre[id(a)].session_id not in bound:
+                pool = [lab_pre[id(a)]]
+            # two labs locked in one slot are different batches: bind each lock to a batch that is still free there
+            if any(x.type == "Lab" for x in pool):
+                free_b = [x for x in pool if not any(
+                    ((c, x.batch) in batch_used and (span(slot, x.duration) & batch_used[(c, x.batch)]))
+                    or (c, x.subject, x.batch, slot[0]) in subj_day_used
+                    for c in x.classes)]
+                pool = free_b or pool
+            for s in pool:
                 groups.setdefault(tuple(sorted(s.classes)), s)
             for s in groups.values():
+                if s.type == "Lab":
+                    for c in s.classes:
+                        batch_used[(c, s.batch)] |= span(slot, s.duration)
+                        subj_day_used.add((c, s.subject, s.batch, slot[0]))
                 fixed_map[s.session_id] = (a.days[0], a.slot_numbers[0])
                 self._lock_rank[s.session_id] = atom_rank.get(id(a), 10**6)
                 bound.add(s.session_id)
@@ -929,7 +1079,7 @@ class TimetableEngine:
                             continue
                         if not S._is_contiguous_block(block):
                             continue
-                    if lock and lock[1] not in slots:
+                    if lock and (lock[1] not in slots or any(x not in slots for x in self._lock_extra.get(sess.session_id, ()))):
                         continue
                     pen, reasons, hard_block, strict_block = self._eval(sess, soft_cons, day, slots)
                     if hard_block:

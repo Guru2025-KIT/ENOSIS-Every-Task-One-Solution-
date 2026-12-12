@@ -1633,11 +1633,13 @@ class _GenerateTimetableScreenState extends State<GenerateTimetableScreen> with 
   }) {
     final targetKey = '${day}_$slotNumber';
     return DragTarget<Map<String, dynamic>>(
-      onAcceptWithDetails: (details) {
+      onAcceptWithDetails: (details) async {
         final source = details.data;
         final sourceKey = source['cellKey'] as String;
         if (sourceKey != targetKey) {
-          final blockedMsg = provider.moveOrSwapSlot(className, sourceKey, targetKey);
+          final smartRes = await provider.smartMove(className, sourceKey, targetKey);
+          if (!mounted) return;
+          final blockedMsg = smartRes['error'] as String?;
           if (blockedMsg != null) {
             ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(blockedMsg), backgroundColor: const Color(0xFFB91C1C)));
             return;
@@ -1657,7 +1659,7 @@ class _GenerateTimetableScreenState extends State<GenerateTimetableScreen> with 
           });
           ScaffoldMessenger.of(context).showSnackBar(
             SnackBar(
-              content: Text('Moved "${source['rawSubj']}" to $day Period $slotNumber.'),
+              content: Text('Moved "${source['rawSubj']}" to $day Period $slotNumber.${((smartRes['notes'] as List?) ?? const []).length > 1 ? ' ' + ((smartRes['notes'] as List).skip(1).join(' ')) : ''}'),
               duration: const Duration(seconds: 3),
               backgroundColor: const Color(0xFF0F172A),
               action: SnackBarAction(
@@ -1987,12 +1989,14 @@ class _GenerateTimetableScreenState extends State<GenerateTimetableScreen> with 
     );
 
     return DragTarget<Map<String, dynamic>>(
-      onAcceptWithDetails: (details) {
+      onAcceptWithDetails: (details) async {
         final source = details.data;
         final sourceKey = source['cellKey'] as String;
         final targetKey = currentKey;
         if (sourceKey != targetKey) {
-          final blockedMsg = provider.moveOrSwapSlot(className, sourceKey, targetKey);
+          final smartRes = await provider.smartMove(className, sourceKey, targetKey);
+          if (!mounted) return;
+          final blockedMsg = smartRes['error'] as String?;
           if (blockedMsg != null) {
             ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(blockedMsg), backgroundColor: const Color(0xFFB91C1C)));
             return;
@@ -2012,7 +2016,7 @@ class _GenerateTimetableScreenState extends State<GenerateTimetableScreen> with 
           });
           ScaffoldMessenger.of(context).showSnackBar(
             SnackBar(
-              content: Text('Swapped "${source['rawSubj']}" with "$rawSubj" ($day Period $slotNumber).'),
+              content: Text('Swapped "${source['rawSubj']}" with "$rawSubj" ($day Period $slotNumber).${((smartRes['notes'] as List?) ?? const []).length > 1 ? ' ' + ((smartRes['notes'] as List).skip(1).join(' ')) : ''}'),
               duration: const Duration(seconds: 3),
               backgroundColor: const Color(0xFF0F172A),
               action: SnackBarAction(

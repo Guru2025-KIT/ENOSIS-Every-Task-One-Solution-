@@ -935,9 +935,18 @@ class TimetableProvider extends ChangeNotifier {
       final cell = _normClass(cellSubject);
       if (cell.isEmpty || cell == 'free' || cell == 'break') continue;
       if (c.subjectNames.isEmpty) return true;
+      // parallel cells hold several subjects ("A | B"): compare part by part. A lab and its theory course
+      // ("Deep Learning" / "Deep Learning Lab") are different subjects.
+      final parts = cellSubject.split('|').map((p) => p.trim()).where((p) => p.isNotEmpty).toList();
+      bool isLabName(String t) => RegExp(r'\b(lab|laboratory|practical|practicals)\b').hasMatch(t.toLowerCase());
       if (c.subjectNames.any((sn) {
         final n = _normClass(sn);
-        return n.isNotEmpty && (cell.contains(n) || n.contains(cell));
+        if (n.isEmpty) return false;
+        return parts.any((part) {
+          final pn = _normClass(part);
+          if (pn.isEmpty || isLabName(part) != isLabName(sn)) return false;
+          return pn.contains(n) || n.contains(pn);
+        });
       })) {
         return true;
       }
@@ -960,6 +969,68 @@ class TimetableProvider extends ChangeNotifier {
       return 'Locked: ${targetKey.replaceAll('_', ' Period ')} is locked for $className, so nothing can be dropped there or swapped with it.';
     }
     return null;
+  }
+
+  /// Drag-and-drop with strict rules (checked by the server, see /timetable/move):
+  /// the whole block moves (a 2-period lab or continuous lecture never splits), combined/parallel lectures move
+  /// with their classes, the displaced lecture is swapped into the freed period, any other lecture that would
+  /// double-book a teacher or room is relocated automatically, and locked slots are never touched.
+  /// Returns {error: String?, conflicts: int, notes: List<String>}. On an error nothing has changed.
+  Future<Map<String, dynamic>> smartMove(String className, String sourceKey, String targetKey) async {
+    final Map<String, Map<String, List<String>>> tm =
+        _generatedTimetable.containsKey(className) ? _generatedTimetable : _publishedTimetable;
+    if (!tm.containsKey(className)) return {'error': null, 'conflicts': 0, 'notes': <String>[]};
+    final local = lockedMoveError(className, sourceKey, targetKey);
+    if (local != null) return {'error': local, 'conflicts': 0, 'notes': <String>[]};
+    final slots = _timeSlots.isNotEmpty ? _timeSlots : (_scheduleConfig?.buildTimeSlots() ?? <TimeSlot>[]);
+    final days = (_scheduleConfig?.dayNames != null && _scheduleConfig!.dayNames.isNotEmpty)
+        ? sortWeekdays(_scheduleConfig!.dayNames)
+        : ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+    try {
+      final res = await _repository.smartMove({
+        'timetable': tm,
+        'class_name': className,
+        'source_key': sourceKey,
+        'target_key': targetKey,
+        'working_days': days,
+        'time_slots': slots.map((s) => {
+              'slot_number': s.lectureNumber,
+              'start_time': s.startTime,
+              'end_time': s.endTime,
+              'is_break': s.isBreak,
+              'label': s.label,
+            }).toList(),
+        'locks': _constraints.where((c) {
+          final cat = c.category.toLowerCase();
+          return cat.contains('lock') || cat.contains('fixed');
+        }).map((c) => {
+              'subjectNames': c.subjectNames,
+              'classNames': c.classNames,
+              'days': c.days,
+              'slotNumbers': c.slotNumbers,
+            }).toList(),
+        'rooms': _roomModels.where((r) => r.isActive).map((r) => {'name': r.name, 'type': r.type}).toList(),
+      });
+      if (res['ok'] != true) {
+        return {'error': (res['error'] ?? 'This move is not possible.').toString(), 'conflicts': 0, 'notes': <String>[]};
+      }
+      final changed = (res['changed'] as List?) ?? const [];
+      for (final ch in changed) {
+        final m = ch as Map<String, dynamic>;
+        final cls = m['class'].toString();
+        final key = m['key'].toString();
+        final cell = ((m['cell'] as List?) ?? const []).map((e) => e.toString()).toList();
+        for (final target in [_generatedTimetable, _publishedTimetable]) {
+          if (target.containsKey(cls)) target[cls]![key] = List<String>.from(cell);
+        }
+      }
+      final notes = ((res['notes'] as List?) ?? const []).map((e) => e.toString()).toList();
+      final others = notes.length > 1 ? notes.length - 1 : 0;
+      notifyListeners();
+      return {'error': null, 'conflicts': others, 'notes': notes};
+    } catch (e) {
+      return {'error': 'Could not verify the move (server not reachable). Nothing was changed.', 'conflicts': 0, 'notes': <String>[]};
+    }
   }
 
   // Pre-publish & Post-publish Drag & Drop Swap/Move Support

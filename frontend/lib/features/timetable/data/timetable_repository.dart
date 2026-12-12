@@ -599,6 +599,15 @@ class TimetableRepository {
     return {};
   }
 
+  /// Drag-and-drop check/repair on the server: moves the whole block, swaps clashing lectures, never touches locks.
+  Future<Map<String, dynamic>> smartMove(Map<String, dynamic> body) async {
+    final response = await ApiClient.postJson('/timetable/move', body);
+    if (response.statusCode == 200) {
+      return jsonDecode(response.body) as Map<String, dynamic>;
+    }
+    throw TimetableException('Could not check the move (server error ${response.statusCode}).');
+  }
+
   Future<List<int>> exportPdf({
     required String viewTitle,
     required String viewType,

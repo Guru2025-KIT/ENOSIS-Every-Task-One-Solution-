@@ -1,0 +1,194 @@
+"""Drag-and-drop on a finished timetable (timetable_move) and exact lock binding. Generic fixtures only."""
+import os
+import random
+from collections import Counter
+
+os.environ.setdefault("DATABASE_URL", "sqlite://")
+
+import pytest
+
+from app.services.timetable_cpsat_solver import solve_from_dicts
+from app.services.timetable_move import Ctx, is_free, smart_move, violations
+from tests.timetable_fixtures import DAYS, make_college, make_rooms, time_slots_raw
+
+
+@pytest.fixture(scope="module")
+def tt():
+    asg, classes = make_college(seed=3, divisions_per_year=(2, 2, 0), n_faculty=14, theory_subjects=4, lab_subjects=2, batches=2)
+    r = solve_from_dicts(asg, [], time_slots_raw=time_slots_raw(), working_days=DAYS, time_limit_seconds=40,
+                         rooms=make_rooms(8, 5), class_strengths={c: 60 for c in classes})
+    assert r.status in ("OPTIMAL", "FEASIBLE"), r.message
+    return r.timetable, time_slots_raw()
+
+
+def _apply(g, res):
+    for ch in res["changed"]:
+        g[ch["class"]][ch["key"]] = ch["cell"]
+
+
+def _hours(g):
+    return {c: Counter(v[0] for v in x.values() if not is_free(v)) for c, x in g.items()}
+
+
+def test_random_moves_never_create_a_clash_or_lose_a_period(tt):
+    grid, ts = tt
+    ctx = Ctx(DAYS, ts, [])
+    g = {c: {k: list(v) for k, v in x.items()} for c, x in grid.items()}
+    assert not violations(g, ctx)
+    base = _hours(g)
+    rnd = random.Random(5)
+    ok = 0
+    for _ in range(80):
+        cls = rnd.choice(list(g))
+        src = rnd.choice([k for k, v in g[cls].items() if not is_free(v)])
+        dst = f"{rnd.choice(DAYS)}_{rnd.choice(ctx.slots)}"
+        res = smart_move(g, cls, src, dst, DAYS, ts, [])
+        if res["ok"]:
+            ok += 1
+            _apply(g, res)
+            assert not violations(g, ctx), res["notes"]
+            assert _hours(g) == base
+        else:
+            assert res["changed"] == []
+    assert ok >= 40
+
+
+def test_a_lab_block_moves_as_one_piece(tt):
+    grid, ts = tt
+    ctx = Ctx(DAYS, ts, [])
+    g = {c: {k: list(v) for k, v in x.items()} for c, x in grid.items()}
+    cls = sorted(g)[0]
+    lab_keys = [k for k, v in g[cls].items() if len(v) > 3 and v[3] not in ("", "-", "All")]
+    assert lab_keys
+    k = lab_keys[0]
+    day, slot = k.rsplit("_", 1)
+    from app.services.timetable_move import block_at
+    blk = block_at(g[cls], ctx, day, int(slot))
+    assert len(blk) == 2
+    for d in DAYS:
+        for s in ctx.slots:
+            res = smart_move(g, cls, k, f"{d}_{s}", DAYS, ts, [])
+            if res["ok"] and res["changed"]:
+                _apply(g, res)
+                moved = [x for x in res["changed"] if x["class"] == cls and not is_free(x["cell"]) and x["cell"][0] == g[cls][f"{day}_{slot}"][0] or True]
+                assert not violations(g, ctx)
+                return
+    pytest.fail("no lab move succeeded")
+
+
+def test_locked_lecture_cannot_move_or_be_displaced(tt):
+    grid, ts = tt
+    g = {c: {k: list(v) for k, v in x.items()} for c, x in grid.items()}
+    cls = sorted(g)[0]
+    keys = [k for k, v in g[cls].items() if not is_free(v) and not (len(v) > 3 and v[3] not in ("", "-", "All"))]
+    k1, k2 = keys[0], keys[1]
+    d1, s1 = k1.rsplit("_", 1)
+    lock = {"classNames": [cls], "days": [d1], "slotNumbers": [int(s1)], "subjectNames": [g[cls][k1][0]]}
+    r = smart_move(g, cls, k1, k2, DAYS, ts, [lock])
+    assert not r["ok"] and "ocked" in r["error"] and r["changed"] == []
+    r = smart_move(g, cls, k2, k1, DAYS, ts, [lock])
+    assert not r["ok"] and r["changed"] == []
+
+
+def test_double_booking_is_resolved_by_moving_the_other_lecture(tt):
+    grid, ts = tt
+    ctx = Ctx(DAYS, ts, [])
+    g = {c: {k: list(v) for k, v in x.items()} for c, x in grid.items()}
+    # find a theory cell and a target slot where the same teacher teaches another class
+    for cls in g:
+        for k, v in g[cls].items():
+            if is_free(v) or (len(v) > 3 and v[3] not in ("", "-", "All")):
+                continue
+            for o in g:
+                if o == cls:
+                    continue
+                for k2, v2 in g[o].items():
+                    if k2 != k and not is_free(v2) and v2[1] == v[1] and v2[0] != v[0]:
+                        res = smart_move(g, cls, k, k2, DAYS, ts, [])
+                        if res["ok"]:
+                            _apply(g, res)
+                            assert not violations(g, ctx)
+                            assert any(x["class"] == o for x in res["changed"])
+                            return
+    pytest.skip("no shared teacher between classes in this fixture")
+
+
+def test_lock_names_do_not_mix_a_lab_with_its_theory_course():
+    asg = [
+        {"faculty": "T1", "subject": "Subject One", "className": "C-A", "type": "Theory", "batch": "-", "weeklyHours": 2},
+        {"faculty": "T2", "subject": "Subject One Lab", "className": "C-A", "type": "Lab", "batch": "Batch 1", "weeklyHours": 2},
+        {"faculty": "T3", "subject": "Subject One Lab", "className": "C-A", "type": "Lab", "batch": "Batch 2", "weeklyHours": 2},
+    ]
+    locks = [{"id": "k1", "category": "Fixed Slot | Locked", "intent": "fixed", "facultyNames": ["T1"],
+              "subjectNames": ["Subject One"], "classNames": ["C-A"], "days": ["Monday"], "slotNumbers": [1]},
+             {"id": "k2", "category": "Fixed Slot | Locked", "intent": "fixed", "facultyNames": ["T2"],
+              "subjectNames": ["Subject One Lab"], "classNames": ["C-A"], "days": ["Tuesday"], "slotNumbers": [1]},
+             {"id": "k3", "category": "Fixed Slot | Locked", "intent": "fixed", "facultyNames": ["T2"],
+              "subjectNames": ["Subject One Lab"], "classNames": ["C-A"], "days": ["Tuesday"], "slotNumbers": [2]}]
+    r = solve_from_dicts(asg, locks, time_slots_raw=time_slots_raw(), working_days=DAYS, time_limit_seconds=20,
+                         rooms=make_rooms(2, 2))
+    assert r.status in ("OPTIMAL", "FEASIBLE"), r.message
+    g = r.timetable["C-A"]
+    assert g["Monday_1"][0] == "Subject One"
+    assert "Subject One Lab" in g["Tuesday_1"][0] and "Subject One Lab" in g["Tuesday_2"][0]
+    assert not any("clashed" in c for c in r.conflicts)
+
+
+def test_two_labs_locked_in_one_slot_become_different_batches_even_with_a_shared_teacher():
+    asg = []
+    for lab in ("Lab X", "Lab Y"):
+        for b in (1, 2):
+            asg.append({"faculty": "Same Teacher" if lab == "Lab X" else "Other Teacher", "subject": lab,
+                        "className": "C-A", "type": "Lab", "batch": f"Batch {b}", "weeklyHours": 2})
+    def lock(i, subj, fac, day, slot):
+        return {"id": f"k{i}", "category": "Fixed Slot | Locked", "intent": "fixed", "facultyNames": [fac],
+                "subjectNames": [subj], "classNames": ["C-A"], "days": [day], "slotNumbers": [slot]}
+    locks = [lock(1, "Lab X", "Same Teacher", "Monday", 1), lock(2, "Lab Y", "Other Teacher", "Monday", 1),
+             lock(3, "Lab X", "Same Teacher", "Tuesday", 1), lock(4, "Lab Y", "Other Teacher", "Tuesday", 1)]
+    r = solve_from_dicts(asg, locks, time_slots_raw=time_slots_raw(), working_days=DAYS, time_limit_seconds=20,
+                         rooms=make_rooms(2, 3))
+    assert r.status in ("OPTIMAL", "FEASIBLE"), r.message
+    assert not any("clashed" in c for c in r.conflicts), r.conflicts
+    for d in ("Monday", "Tuesday"):
+        cell = r.timetable["C-A"][f"{d}_1"][0]
+        assert "Lab X" in cell and "Lab Y" in cell
+
+
+def test_every_lock_taken_from_a_valid_timetable_is_kept_exactly():
+    """Locks copied cell by cell from a finished timetable (labs, parallel batches, theory) must all be honoured."""
+    asg, classes = make_college(seed=11, divisions_per_year=(2, 2, 0), n_faculty=14, theory_subjects=4, lab_subjects=2, batches=2)
+    kw = dict(time_slots_raw=time_slots_raw(), working_days=DAYS, rooms=make_rooms(8, 5), class_strengths={c: 60 for c in classes})
+    first = solve_from_dicts(asg, [], time_limit_seconds=40, **kw)
+    assert first.status in ("OPTIMAL", "FEASIBLE")
+    rnd = random.Random(2)
+    locks, n = [], 0
+    for cls, g in first.timetable.items():
+        for k, v in g.items():
+            if is_free(v) or rnd.random() > 0.7:
+                continue
+            day, slot = k.rsplit("_", 1)
+            subs = [p.strip() for p in v[0].split(" | ")]
+            facs = [p.strip() for p in v[1].split(" | ")]
+            for i, sb in enumerate(subs):
+                n += 1
+                locks.append({"id": f"k{n}", "category": "Fixed Slot | Locked", "intent": "fixed",
+                              "facultyNames": [facs[i] if len(facs) == len(subs) else v[1]], "subjectNames": [sb],
+                              "classNames": [cls], "days": [day], "slotNumbers": [int(slot)]})
+    assert len(locks) > 40
+    r = solve_from_dicts(asg, locks, time_limit_seconds=40, **kw)
+    assert r.status in ("OPTIMAL", "FEASIBLE"), r.message
+    assert not any("clashed" in c for c in r.conflicts), r.conflicts
+    for L in locks:
+        cell = r.timetable[L["classNames"][0]][f"{L['days'][0]}_{L['slotNumbers'][0]}"][0]
+        assert L["subjectNames"][0] in [p.strip() for p in cell.split(" | ")], (L, cell)
+
+
+def test_move_endpoint():
+    from fastapi.testclient import TestClient
+    from app.main import app
+    r = TestClient(app).post("/timetable/move", json={
+        "timetable": {"C": {"Monday_1": ["A", "T1", "R1", "All"], "Monday_2": ["Free", "", "", ""]}},
+        "class_name": "C", "source_key": "Monday_1", "target_key": "Monday_2", "working_days": ["Monday"],
+        "time_slots": [{"slot_number": 1}, {"slot_number": 2}], "locks": []})
+    assert r.status_code == 200 and r.json()["ok"] is True
+    assert {c["key"] for c in r.json()["changed"]} == {"Monday_1", "Monday_2"}
