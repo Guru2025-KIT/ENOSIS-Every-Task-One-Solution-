@@ -39,6 +39,7 @@ class Assignment:
     weekly_hours: int = 3
     subject_code: str = ""
     joint_group_id: Optional[str] = None
+    block_size: int = 1          # theory only: this many consecutive periods form ONE lecture (e.g. 2 = a 2-hour block)
 
 
 @dataclass
@@ -603,6 +604,14 @@ class TimetableCpSatSolver:
                                        weekly_hours=max(a.weekly_hours for a in grp)))
         return out
 
+    @staticmethod
+    def _theory_units(hours: int, block: int) -> List[int]:
+        """Weekly theory hours -> lecture lengths: 'block' consecutive periods per lecture, any rest as single periods."""
+        hours, block = max(0, int(hours)), max(1, int(block or 1))
+        if block <= 1:
+            return [1] * hours
+        return [block] * (hours // block) + [1] * (hours % block)
+
     def _build_sessions(self) -> List[SolverSession]:
         sessions: List[SolverSession] = []
         joint_theory: Dict[str, List[Assignment]] = defaultdict(list)
@@ -730,12 +739,12 @@ class TimetableCpSatSolver:
             first = group[0]
             all_cls: Set[str] = {a.class_name for a in group if a.class_name}
             hours = max(a.weekly_hours for a in group)
-            for h in range(hours):
+            for h, dur in enumerate(self._theory_units(hours, max(a.block_size for a in group))):
                 sessions.append(SolverSession(
                     session_id=f"{key}_h{h}", faculty=first.faculty,
                     subject=first.subject, subject_code=first.subject_code,
                     type="Theory", batch="-", classes=sorted(all_cls),
-                    duration=1, session_index=h, joint_group_id=first.joint_group_id,
+                    duration=dur, session_index=h, joint_group_id=first.joint_group_id,
                 ))
 
         # 2. Parallel electives: merge into ONE slot (different faculty teach
@@ -759,16 +768,19 @@ class TimetableCpSatSolver:
                 cohort_siblings = [c for c in self._get_cohort_siblings(track_assignments[0].class_name if track_assignments else "") if self._get_cohort(c) == target_cohort]
                 classes = sorted(list(all_classes_set | set(cohort_siblings)))
 
-            for h in range(hours):
+            pblock = max(a.block_size for a in track_assignments)
+            units = self._theory_units(hours, pblock)
+            starts = [sum(units[:k]) for k in range(len(units))]
+            for h, dur in enumerate(units):
                 # a track only takes part in as many parallel sessions as it has hours
-                act = [a for a in track_assignments if a.weekly_hours > h]
+                act = [a for a in track_assignments if a.weekly_hours > starts[h]]
                 subj = " | ".join(a.subject for a in act)
                 fac = " | ".join(a.faculty for a in act)
                 code = " | ".join(a.subject_code or a.subject for a in act)
                 sessions.append(SolverSession(
                     session_id=f"{p_id}_h{h}", faculty=fac,
                     subject=subj, subject_code=code, type="Theory",
-                    batch="-", classes=classes, duration=1, session_index=h,
+                    batch="-", classes=classes, duration=dur, session_index=h,
                 ))
 
         # 3. Individual (division-specific theory + labs)
@@ -784,12 +796,12 @@ class TimetableCpSatSolver:
 
         # Emit theory sessions
         for idx, a in enumerate(theory_individual):
-            for h in range(a.weekly_hours):
+            for h, dur in enumerate(self._theory_units(a.weekly_hours, a.block_size)):
                 sessions.append(SolverSession(
                     session_id=f"th_{id(a)}_h{h}", faculty=a.faculty,
                     subject=a.subject, subject_code=a.subject_code,
                     type="Theory", batch="-", classes=[a.class_name],
-                    duration=1, session_index=h,
+                    duration=dur, session_index=h,
                 ))
 
         # Emit lab sessions — enforce: each lab block is >= 2 consecutive slots
@@ -1875,6 +1887,7 @@ def solve_from_dicts(
             weekly_hours=int(a.get("weeklyHours") or a.get("weekly_hours", 3)),
             subject_code=a.get("subjectCode") or a.get("subject_code", ""),
             joint_group_id=a.get("joint_group_id"),
+            block_size=max(1, int(a.get("blockSize") or a.get("block_size") or 1)),
         ) for a in assignments_raw
     ]
     constraints = [

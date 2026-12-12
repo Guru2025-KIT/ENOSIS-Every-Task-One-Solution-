@@ -571,6 +571,8 @@ class _InteractiveSlotLockingWorkbenchScreenState
     final facultyCtrl = TextEditingController();
     final hoursCtrl = TextEditingController(text: '3');
     String selectedType = 'Theory';
+    bool continuous = false; // theory lecture of several periods in a row
+    int blockLen = 2;
     String selectedCategory = 'class'; // 'institutional', 'departmental', 'class'
     final Set<String> selectedDivs = _selectedDivision != null ? {_selectedDivision!} : (divisions.isNotEmpty ? {divisions.first} : {});
 
@@ -676,6 +678,43 @@ class _InteractiveSlotLockingWorkbenchScreenState
                           border: OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
                         ),
                       ),
+                      if (selectedType == 'Theory') ...[
+                        const SizedBox(height: 8),
+                        SwitchListTile(
+                          contentPadding: EdgeInsets.zero,
+                          dense: true,
+                          activeColor: const Color(0xFFF97316),
+                          title: const Text('Continuous lecture (periods in a row)',
+                              style: TextStyle(color: Colors.white, fontSize: 12.5, fontWeight: FontWeight.bold)),
+                          subtitle: Text(
+                            continuous
+                                ? 'Every lecture is $blockLen periods back-to-back (e.g. 4 weekly hours = ${(int.tryParse(hoursCtrl.text) ?? 0) ~/ blockLen} blocks).'
+                                : 'Off: ordinary 1-hour lectures.',
+                            style: const TextStyle(color: Colors.white54, fontSize: 11),
+                          ),
+                          value: continuous,
+                          onChanged: (v) => setDialogState(() => continuous = v),
+                        ),
+                        if (continuous)
+                          Row(
+                            children: [
+                              const Text('Periods in a row:', style: TextStyle(color: Colors.white70, fontSize: 12)),
+                              const SizedBox(width: 10),
+                              for (final n in [2, 3, 4])
+                                Padding(
+                                  padding: const EdgeInsets.only(right: 6),
+                                  child: ChoiceChip(
+                                    label: Text('$n'),
+                                    selected: blockLen == n,
+                                    selectedColor: const Color(0xFFEA580C),
+                                    labelStyle: TextStyle(color: blockLen == n ? Colors.white : Colors.white70, fontWeight: FontWeight.bold),
+                                    backgroundColor: const Color(0xFF1E293B),
+                                    onSelected: (_) => setDialogState(() => blockLen = n),
+                                  ),
+                                ),
+                            ],
+                          ),
+                      ],
                       const SizedBox(height: 14),
                       const Text(
                         'Category:',
@@ -778,6 +817,7 @@ class _InteractiveSlotLockingWorkbenchScreenState
                           weeklyHours: hrs,
                           type: selectedType,
                           batch: selectedType == 'Lab' ? 'Batch 1' : 'All',
+                          blockSize: (selectedType == 'Theory' && continuous) ? blockLen : 1,
                         ),
                       );
                     }
@@ -786,7 +826,7 @@ class _InteractiveSlotLockingWorkbenchScreenState
                     setState(() {});
                     ScaffoldMessenger.of(context).showSnackBar(
                       SnackBar(
-                        content: Text('Added "$sName" ($selectedType, $hrs hrs/wk) to ${divs.join(", ")}'),
+                        content: Text('Added "$sName" ($selectedType, $hrs hrs/wk${(selectedType == 'Theory' && continuous) ? ", $blockLen periods in a row" : ""}) to ${divs.join(", ")}'),
                         backgroundColor: const Color(0xFF0F172A),
                       ),
                     );

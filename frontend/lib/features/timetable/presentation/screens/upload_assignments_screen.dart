@@ -227,6 +227,7 @@ class _UploadAssignmentsScreenState extends State<UploadAssignmentsScreen> {
                     weeklyHours: (e['weeklyHours'] as num).toInt(),
                     type: e['type'] as String,
                     jointGroupId: (e['jointGroupId'] ?? '') as String,
+                    blockSize: ((e['blockSize'] ?? 1) as num).toInt(),
                   ))
               .toList();
           if (!mounted) return;

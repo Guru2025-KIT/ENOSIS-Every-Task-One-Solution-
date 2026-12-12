@@ -246,6 +246,7 @@ class TimetableProvider extends ChangeNotifier {
         type: a.type,
         jointGroupId: a.jointGroupId,
         isManual: true,
+        blockSize: a.blockSize,
       );
 
   /// Drops everything that was added by hand (called on refresh / new workload).
@@ -700,6 +701,7 @@ class TimetableProvider extends ChangeNotifier {
         'batch': a.batch,
         'weeklyHours': a.weeklyHours,
         'joint_group_id': a.jointGroupId,
+        'block_size': a.blockSize,
       }).toList();
 
       final timeSlotsPayload = _timeSlots.map((s) => {
@@ -914,7 +916,7 @@ class TimetableProvider extends ChangeNotifier {
   String _normClass(String c) => c.toLowerCase().replaceAll(RegExp(r'[^a-z0-9]'), '');
 
   /// True when [key] ("Day_slot") of [className] is a locked slot. Locked slots can never be moved or swapped.
-  bool isSlotLocked(String className, String key) {
+  bool isSlotLocked(String className, String key, {String? cellSubject}) {
     final i = key.lastIndexOf('_');
     if (i <= 0) return false;
     final day = key.substring(0, i);
@@ -926,17 +928,35 @@ class TimetableProvider extends ChangeNotifier {
       if (!(cat.contains('lock') || cat.contains('fixed'))) continue;
       if (!c.days.any((d) => d.toLowerCase() == day.toLowerCase())) continue;
       if (!c.slotNumbers.contains(slot)) continue;
-      if (c.classNames.any((x) => _normClass(x) == cn)) return true;
+      if (!c.classNames.any((x) => _normClass(x) == cn)) continue;
+      // a lock only protects the slot while that subject is really in it (a stale lock over another course
+      // or an empty slot must never block swapping)
+      if (cellSubject == null) return true;
+      final cell = _normClass(cellSubject);
+      if (cell.isEmpty || cell == 'free' || cell == 'break') continue;
+      if (c.subjectNames.isEmpty) return true;
+      if (c.subjectNames.any((sn) {
+        final n = _normClass(sn);
+        return n.isNotEmpty && (cell.contains(n) || n.contains(cell));
+      })) {
+        return true;
+      }
     }
     return false;
   }
 
+  String _cellSubject(String className, String key) {
+    final m = _generatedTimetable.containsKey(className) ? _generatedTimetable : _publishedTimetable;
+    final cell = m[className]?[key];
+    return (cell == null || cell.isEmpty) ? '' : cell[0];
+  }
+
   /// Why a move/swap is not allowed (a locked slot is involved), or null when it is allowed.
   String? lockedMoveError(String className, String sourceKey, String targetKey) {
-    if (isSlotLocked(className, sourceKey)) {
+    if (isSlotLocked(className, sourceKey, cellSubject: _cellSubject(className, sourceKey))) {
       return 'Locked: the subject at ${sourceKey.replaceAll('_', ' Period ')} is locked for $className and cannot be moved. Unlock it in the lock screen first.';
     }
-    if (isSlotLocked(className, targetKey)) {
+    if (isSlotLocked(className, targetKey, cellSubject: _cellSubject(className, targetKey))) {
       return 'Locked: ${targetKey.replaceAll('_', ' Period ')} is locked for $className, so nothing can be dropped there or swapped with it.';
     }
     return null;
@@ -996,7 +1016,7 @@ class TimetableProvider extends ChangeNotifier {
         if (otherCell != null && otherCell.isNotEmpty && otherCell[0] != 'Free' && otherCell[0] != 'Break') {
           final otherFac = otherCell.length > 1 ? otherCell[1].trim() : '';
           if (otherFac.isNotEmpty && otherFac.toLowerCase() == faculty.toLowerCase()) {
-            if (isSlotLocked(otherClass, targetKey) || isSlotLocked(otherClass, sourceKey)) {
+            if (isSlotLocked(otherClass, targetKey, cellSubject: _cellSubject(otherClass, targetKey)) || isSlotLocked(otherClass, sourceKey, cellSubject: _cellSubject(otherClass, sourceKey))) {
               resolutionNotes.add('FACULTY CONFLICT: $otherFac is also teaching "${otherCell[0]}" in $otherClass at $targetKey, which is a locked slot and was not moved. Change the faculty or the lock, then regenerate.');
               continue;
             }
@@ -1118,6 +1138,7 @@ class TimetableProvider extends ChangeNotifier {
           'batch': a.batch,
           'weeklyHours': a.weeklyHours,
           'joint_group_id': a.jointGroupId,
+        'block_size': a.blockSize,
         }).toList(),
       };
       final response = await ApiClient.postJson('/timetable/publish', payload, timeoutSeconds: 15);

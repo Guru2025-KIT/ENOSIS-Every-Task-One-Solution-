@@ -120,6 +120,15 @@ class TimetableEngine:
             # paired lab batches first (Batch 1 / Batch 2 in labs at the same time); plain feasibility if that fails
             res = self._solve(sessions, options, days, require_all=True, strict_soft=False,
                               time_limit=max(8.0, total * 0.3), optimize=False, pair_labs=True)
+            # the optimiser may stop with some classes unpaired: insist (hard) on every class that CAN be paired
+            if res["status"] in ("OPTIMAL", "FEASIBLE") and res.get("pairable") and set(res.get("paired") or ()) != set(res["pairable"]):
+                hint0 = {i: (p.day, p.slots[0]) for i, p in res["by_index"].items()}
+                full = self._solve(sessions, options, days, require_all=True, strict_soft=False,
+                                   time_limit=max(8.0, total * 0.25), optimize=False, pair_labs=set(res["pairable"]), hint=hint0)
+                if full["status"] in ("OPTIMAL", "FEASIBLE"):
+                    full["paired"] = set(res["pairable"])
+                    full["pairable"] = set(res["pairable"])
+                    res = full
             p1_pair = res["status"] in ("OPTIMAL", "FEASIBLE") and bool(res.get("paired"))
             pair_set = set(res.get("paired") or ()) if p1_pair else set()
             if not p1_pair:
@@ -250,7 +259,7 @@ class TimetableEngine:
                f"(faculty, rooms, classes, breaks). [engine {ENGINE_VERSION}; {len(self.real_class)} classrooms, {len(self.real_lab)} labs]")
         return SolverResult(
             status=res["status"], solve_time_seconds=round(time.monotonic() - t0, 3),
-            timetable=tt, detailed_timetable=dt, conflicts=list(rel_notes) + room_notes + self._standalone_lock_note(sessions) + self._released_note(released_locks), message=msg,
+            timetable=tt, detailed_timetable=dt, conflicts=list(rel_notes) + room_notes + self._standalone_lock_note(sessions) + self._released_note(released_locks) + self._balance_notes(), message=msg,
         )
 
     # ------------------------------------------------------------------ #
@@ -283,6 +292,20 @@ class TimetableEngine:
             key = (tuple(sorted(x.lower().strip() for x in a.subject_names)), tuple(sorted(x.lower().strip() for x in a.faculty_names)),
                    tuple(sorted(x.lower().strip() for x in a.class_names)), a.days[0], a.slot_numbers[0])
             uniq.setdefault(key, a)
+        # FIRST COME, FIRST SERVED: institute / department level locks (combined lectures) rank before the rest,
+        # then the order in which the locks were added. A lower rank is kept when locks cannot all be kept.
+        def _prio(a, pos):
+            cat = (a.category or "").lower()
+            return (0 if any(w in cat for w in ("institution", "department", "parallel")) else 1, pos)
+        order = {}
+        for pos, a in enumerate(atoms):
+            key = (tuple(sorted(x.lower().strip() for x in a.subject_names)), tuple(sorted(x.lower().strip() for x in a.faculty_names)),
+                   tuple(sorted(x.lower().strip() for x in a.class_names)), a.days[0], a.slot_numbers[0])
+            order.setdefault(key, _prio(a, pos))
+        ranked = sorted(order.values())
+        rank_of = {v: r for r, v in enumerate(ranked)}
+        atom_rank = {id(a): rank_of[order[k]] for k, a in uniq.items()}
+        self._lock_rank = {}
         atoms = list(uniq.values())
         atoms.sort(key=lambda a: (a.days[0], a.slot_numbers[0]))
 
@@ -315,6 +338,7 @@ class TimetableEngine:
                 groups.setdefault(tuple(sorted(s.classes)), s)
             for s in groups.values():
                 fixed_map[s.session_id] = (a.days[0], a.slot_numbers[0])
+                self._lock_rank[s.session_id] = atom_rank.get(id(a), 10**6)
                 bound.add(s.session_id)
             if groups:
                 continue
@@ -328,6 +352,7 @@ class TimetableEngine:
                 ex = SolverSession(session_id=sid, faculty=fac, subject=subj, subject_code="", type="Theory",
                                    batch="-", classes=[cls], duration=1, session_index=0)
                 extra.append(ex)
+                self._lock_rank[sid] = atom_rank.get(id(a), 10**6)
                 fixed_map[sid] = (a.days[0], a.slot_numbers[0])
         # identical sessions (same subject, teacher and classes) cannot meet twice in one slot: they are
         # the weekly repeats of one lecture, so a repeated lock on the same slot binds only the first
@@ -448,6 +473,17 @@ class TimetableEngine:
         return ["Locked activities that are NOT in the workload were added to the timetable: " + ", ".join(names)
                 + ". If they are old locks, delete them from the lock screen."]
 
+    def _balance_notes(self) -> List[str]:
+        """Divisions of one year that do not teach the same subjects (a missing workload row) - the usual reason one
+        division has more free periods than another."""
+        try:
+            from app.services.workload_template import division_balance_notes
+            rows = [{"className": a.class_name, "subjectName": a.subject, "type": a.type, "joint_group_id": a.joint_group_id or ""}
+                    for a in self.S.assignments]
+            return division_balance_notes(rows, limit=3)
+        except Exception:                                   # noqa: BLE001 - a note must never break generation
+            return []
+
     def _released_note(self, released) -> List[str]:
         if not released:
             return []
@@ -477,15 +513,20 @@ class TimetableEngine:
             return None
         idx = {x.session_id: i for i, x in enumerate(sessions)}
         soft = {idx[sid]: v for sid, v in fixed_map.items() if sid in idx}
+        # earlier locks weigh (much) more than later ones: first come, first served
+        ranks = getattr(self, "_lock_rank", {})
+        n_locks = len(soft)
+        weights = {idx[sid]: int(100 * min(1.3 ** max(0, n_locks - ranks.get(sid, n_locks)), 5_000_000)) + 1
+                   for sid in fixed_map if sid in idx}
         budget = max(15.0, min(45.0, total * 0.4))
         res = self._solve(sessions, free_options, days, require_all=True, strict_soft=False, time_limit=budget,
-                          optimize=False, soft_locks=soft)
+                          optimize=False, soft_locks=soft, lock_weights=weights)
         if res["status"] not in ("OPTIMAL", "FEASIBLE"):
             return None
         kept = res.get("kept", 0)
         hint = {i: (p.day, p.slots[0]) for i, p in res["by_index"].items()}
         better = self._solve(sessions, free_options, days, require_all=True, strict_soft=False, time_limit=max(10.0, budget * 0.5),
-                             optimize=True, hint=hint, soft_locks=soft, min_keep=kept)
+                             optimize=True, hint=hint, soft_locks=soft, min_keep=kept, lock_weights=weights)
         if better["status"] in ("OPTIMAL", "FEASIBLE"):
             res = better
         released: List[str] = []
@@ -1034,7 +1075,7 @@ class TimetableEngine:
     # CP-SAT                                                               #
     # ------------------------------------------------------------------ #
     def _solve(self, sessions, options_all, days, *, require_all, strict_soft, time_limit, optimize=True, hint=None, hard_gaps=False, pair_labs=False,
-               soft_locks=None, min_keep=0):
+               soft_locks=None, min_keep=0, lock_weights=None):
         S = self.S
         P = len(S.time_slots)
         day_idx = {d: i for i, d in enumerate(days)}
@@ -1400,14 +1441,15 @@ class TimetableEngine:
         # soft locks (only used when the strict locks are impossible): keep as many locked slots as possible
         keep_terms = []
         for i, (lday, lslot) in (soft_locks or {}).items():
-            keep_terms.append(sum(X[i][j] for j, o in enumerate(options[i]) if o.day == lday and lslot in o.slots))
+            w = int((lock_weights or {}).get(i, 1))
+            keep_terms.append(w * sum(X[i][j] for j, o in enumerate(options[i]) if o.day == lday and lslot in o.slots))
         keep_sum = sum(keep_terms) if keep_terms else 0
         if keep_terms and min_keep:
             model.Add(keep_sum >= min_keep)
         if optimize:
             model.Maximize(sum(rew) - sum(pen) + (100000 * keep_sum if keep_terms and not min_keep else 0))
         elif keep_terms:
-            model.Maximize(1000 * keep_sum + (sum(pair_vars.values()) if pair_vars else 0))
+            model.Maximize(keep_sum + (sum(pair_vars.values()) if pair_vars else 0))
         elif pair_vars:
             model.Maximize(sum(pair_vars.values()))            # as many classes as possible get paired lab batches
         if hint:
@@ -1460,7 +1502,7 @@ class TimetableEngine:
         if name == "OPTIMAL" and any(p.penalty_reasons for p in placements):
             name = "FEASIBLE"
         return {"status": name, "placements": placements, "unplaced": unplaced, "unplaced_idx": unplaced_idx, "by_index": by_index,
-                "paired": {c for c, v in pair_vars.items() if solver.Value(v)},
+                "paired": {c for c, v in pair_vars.items() if solver.Value(v)}, "pairable": set(pair_vars),
                 "kept": sum(solver.Value(t) for t in keep_terms) if keep_terms else 0}
 
     def _expected_assignments(self) -> List[dict]:

@@ -31,8 +31,8 @@ LABS = "Labs"
 README = "Read Me"
 
 HEAD = {
-    REGULAR: ["Class", "Course Name", "Course Code", "Faculty", "Theory Hours / week"],
-    PARALLEL: ["Group", "Class", "Course Name", "Course Code", "Faculty", "Theory Hours / week"],
+    REGULAR: ["Class", "Course Name", "Course Code", "Faculty", "Theory Hours / week", "Continuous Periods (optional)"],
+    PARALLEL: ["Group", "Class", "Course Name", "Course Code", "Faculty", "Theory Hours / week", "Continuous Periods (optional)"],
     LABS: ["Class", "Lab Name", "Course Code", "Batch", "Faculty", "Hours per batch / week"],
 }
 
@@ -97,6 +97,9 @@ def build_workbook(rows: Dict[str, List[List[Any]]] | None = None, review: List[
         "PARALLEL GROUPS - courses students choose between (MDM, Program Elective, Open Elective).",
         "   All rows with the same Group name run in the SAME time slot, every course in a different room.",
         "   Class = every class whose students choose from this group.  Hours = lectures per week of that course.",
+        "CONTINUOUS PERIODS (optional, Regular and Parallel Groups): 2 = every lecture of this subject is 2 periods in a row (e.g. a 2-hour session);",
+        "   leave empty for ordinary 1-hour lectures. Hours / week = total periods, e.g. 4 hours with 2 continuous = two 2-hour lectures.",
+        "",
         "LABS - Batch 1 and Batch 2 of a class run two different labs at the same time.",
         "   One row per batch: Class + Lab + Batch + Faculty.  Hours = length of one lab session (2 = two consecutive periods).",
         "   Give the SAME lab to Batch 1 and Batch 2 with different faculty if you want two teachers, or the same faculty",
@@ -133,7 +136,7 @@ def build_workbook(rows: Dict[str, List[List[Any]]] | None = None, review: List[
                 cell.alignment = Alignment(vertical="center", wrap_text=True)
                 if tint:
                     cell.fill = PatternFill("solid", fgColor=_LIGHT[sheet])
-        widths = {REGULAR: [26, 46, 14, 28, 12], PARALLEL: [18, 30, 46, 14, 28, 12], LABS: [14, 46, 14, 12, 28, 12]}[sheet]
+        widths = {REGULAR: [26, 46, 14, 28, 12, 16], PARALLEL: [18, 30, 46, 14, 28, 12, 16], LABS: [14, 46, 14, 12, 28, 12]}[sheet]
         for i, w in enumerate(widths, 1):
             ws.column_dimensions[get_column_letter(i)].width = w
         ws.freeze_panes = "A2"
@@ -171,6 +174,8 @@ def _header(ws) -> Tuple[int, Dict[str, int]]:
                 cols.setdefault("code", c)
             elif t.startswith("group"):
                 cols.setdefault("group", c)
+            elif "continuous" in t or t.startswith("block"):
+                cols.setdefault("block", c)
             elif "hour" in t:
                 cols.setdefault("hours", c)
             elif "batch" in t:
@@ -225,6 +230,8 @@ def parse_workbook(data: bytes) -> Dict[str, Any]:
                 continue
             fac = faculty(fac_raw, where)
             code = g("code")
+            block = _hours(g("block")) if g("block") else 1
+            block = block if 1 < block <= hours else 1
             if kind == LABS:
                 batch = g("batch") or "Batch 1"
                 for cl in classes:
@@ -256,6 +263,53 @@ def parse_workbook(data: bytes) -> Dict[str, Any]:
                         if owner != person_key(fac):
                             warnings.append(f"{where}: {cl} / {course} already has another faculty - two teachers for one lecture would be scheduled twice.")
                     out.append(dict(facultyName=fac, subjectName=course, subjectCode=code, className=cl, batch="-",
-                                    weeklyHours=hours, type="Theory", jointGroupId=joint))
+                                    weeklyHours=hours, type="Theory", jointGroupId=joint, **({"blockSize": block} if block > 1 else {})))
                     counts[kind] += 1
+    if found:
+        warnings.extend(division_balance_notes(out))
     return {"structured": found, "assignments": out, "warnings": warnings, "counts": counts}
+
+
+def division_balance_notes(assignments, limit: int = 6) -> list:
+    """Divisions of one year should teach the same subjects. Reports a subject that some divisions have and
+    others lack (a missing row in the sheet is the usual reason one division has more free periods).
+
+    `assignments`: dicts with className / subjectName / type (the keys used by the app and the solver)."""
+    import re as _re
+    from collections import defaultdict as _dd
+
+    def g(a, *keys):
+        for k in keys:
+            if a.get(k):
+                return str(a[k])
+        return ""
+
+    def norm(x):
+        return _re.sub(r"[^a-z0-9]", "", x.lower())
+
+    cohorts = _dd(lambda: _dd(set))                # cohort -> class -> {(type, subject-key)}
+    names = {}
+    for a in assignments:
+        cls = g(a, "className", "class_name", "facultyClass").strip()
+        sub = g(a, "subjectName", "subject")
+        if not cls or not sub or " | " in sub:
+            continue
+        if str(g(a, "joint_group_id", "jointGroupId")).startswith(("PG:", "JG:")):
+            continue
+        typ = "Lab" if g(a, "type").lower() == "lab" else "Theory"
+        coh = _re.sub(r"[\s\-_]+[A-Za-z0-9]$", "", cls)
+        cohorts[coh][cls].add((typ, norm(sub)))
+        names[(typ, norm(sub))] = sub
+    out = []
+    for coh, by_cls in cohorts.items():
+        if len(by_cls) < 2:
+            continue
+        allsubs = set().union(*by_cls.values())
+        for key in sorted(allsubs, key=lambda k: names[k]):
+            have = [c for c, s in by_cls.items() if key in s]
+            lack = [c for c, s in by_cls.items() if key not in s]
+            if lack and len(have) >= len(by_cls) / 2:
+                out.append(f"{', '.join(sorted(lack))} {'has' if len(lack) == 1 else 'have'} no {key[0].lower()} '{names[key]}' "
+                           f"although {', '.join(sorted(have))} {'has' if len(have) == 1 else 'have'} it - check the workload sheet "
+                           f"(this is why some divisions have more free periods).")
+    return out[:limit]

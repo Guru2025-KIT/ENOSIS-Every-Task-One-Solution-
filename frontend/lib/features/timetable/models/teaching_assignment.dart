@@ -10,6 +10,8 @@ class TeachingAssignment {
   /// Added by hand with the "Add" button: used for generation in this session only,
   /// never saved to the database, and gone after a refresh or a new workload upload.
   final bool isManual;
+  /// Theory only: this many consecutive periods form ONE lecture (1 = ordinary 1-hour lectures).
+  final int blockSize;
 
   TeachingAssignment({
     required this.facultyName,
@@ -21,5 +23,6 @@ class TeachingAssignment {
     required this.type,
     this.jointGroupId = '', // Defaults to empty (no joint group)
     this.isManual = false,
+    this.blockSize = 1,
   });
 }

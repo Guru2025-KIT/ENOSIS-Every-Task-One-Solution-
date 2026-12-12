@@ -473,6 +473,8 @@ def replace_locks(
     n = 0
     seen = set()
     for it in body.get("locks") or []:
+        if not isinstance(it, dict):
+            continue
         cls = str(it.get("class_name") or "").strip()
         sub = str(it.get("subject_name") or "").strip()
         day = str(it.get("day_name") or "").strip()
@@ -489,7 +491,7 @@ def replace_locks(
             id=str(uuid.uuid4()), constraint_type="fixed_slot", priority="hard", weight=10,
             description=f"Locked {sub} on {day} Slot {slot} for {cls}", is_active=True,
             payload={"class_name": cls, "subject_name": sub, "faculty_name": fac, "day": day, "day_name": day,
-                     "slot": slot, "slot_number": slot},
+                     "slot": slot, "slot_number": slot, "order": n},
         ))
         n += 1
     db.commit()
@@ -499,7 +501,10 @@ def replace_locks(
 @router.get("/constraints", response_model=list[ConstraintOut])
 def list_constraints(db: Session = Depends(get_db), _: User = Depends(get_current_user)):
     """Lists all active and inactive constraints saved in the database."""
-    return db.query(TimetableConstraint).order_by(TimetableConstraint.created_at.desc()).all()
+    rows = db.query(TimetableConstraint).order_by(TimetableConstraint.created_at.desc()).all()
+    # saved locks come back in the order they were added (first come, first served priority)
+    rows.sort(key=lambda r: (r.payload or {}).get("order", 10**9) if isinstance(r.payload, dict) else 10**9)
+    return rows
 
 
 @router.delete("/constraints/{constraint_id}")
