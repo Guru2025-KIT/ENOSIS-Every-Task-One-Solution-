@@ -187,7 +187,12 @@ class _InteractiveSlotLockingWorkbenchScreenState
     // Multi-class cohort sync for Institutional & Departmental subjects
     List<String> targetDivs = [div];
     if (subjectCategory == 'institutional' || subjectCategory == 'departmental') {
-      targetDivs = provider.getCohortSiblingClasses(div);
+      // every sibling division of the cohort that really has this subject (never a class that does not teach it)
+      final sub = subjectName.toString().trim().toLowerCase();
+      String norm(String c) => c.toLowerCase().replaceAll(RegExp(r'[^a-z0-9]'), '');
+      targetDivs = provider.getCohortSiblingClasses(div).where((d) =>
+          d == div ||
+          provider.assignments.any((a) => a.subjectName.trim().toLowerCase() == sub && norm(a.className) == norm(d))).toList();
       if (targetDivs.isEmpty) targetDivs = [div];
     }
 
@@ -1031,6 +1036,9 @@ class _InteractiveSlotLockingWorkbenchScreenState
     final Map<String, Map<String, dynamic>> mdmMap = {};
     final Map<String, Map<String, dynamic>> classMap = {};
     final Map<String, Map<String, dynamic>> fallbackClassMap = {};
+    // subjects (lower-case name) that really belong to the selected class: only these are shown in the tray
+    final Set<String> oeForClass = {};
+    final Set<String> mdmForClass = {};
 
     for (final a in assignments) {
       final s = a.subjectName.trim();
@@ -1041,6 +1049,7 @@ class _InteractiveSlotLockingWorkbenchScreenState
 
       if (cat == 'institutional') {
         final key = s.toLowerCase();
+        if (a.className.isNotEmpty && isExactClassMatch) oeForClass.add(key);
         if (oeMap.containsKey(key)) {
           final curDivs = oeMap[key]!['divisions'] as List<String>;
           if (a.className.isNotEmpty && !curDivs.contains(a.className)) {
@@ -1058,6 +1067,7 @@ class _InteractiveSlotLockingWorkbenchScreenState
         }
       } else if (cat == 'departmental') {
         final key = s.toLowerCase();
+        if (a.className.isNotEmpty && isExactClassMatch) mdmForClass.add(key);
         if (mdmMap.containsKey(key)) {
           final curDivs = mdmMap[key]!['divisions'] as List<String>;
           if (a.className.isNotEmpty && !curDivs.contains(a.className)) {
@@ -1095,10 +1105,11 @@ class _InteractiveSlotLockingWorkbenchScreenState
       }
     }
 
-    final openElectivesList = oeMap.values.toList();
-    final mdmElectivesList = mdmMap.values.toList();
-    // If selected class has no direct matches, show fallback all core subjects so the tray is never empty
-    final classAssignmentsList = classMap.isNotEmpty ? classMap.values.toList() : fallbackClassMap.values.toList();
+    // class-wise filtering: a subject is listed only for a class it is actually assigned to
+    // (its 'divisions' still lists every class it spans, so locking keeps syncing across the cohort)
+    final openElectivesList = oeMap.entries.where((e) => oeForClass.contains(e.key)).map((e) => e.value).toList();
+    final mdmElectivesList = mdmMap.entries.where((e) => mdmForClass.contains(e.key)).map((e) => e.value).toList();
+    final classAssignmentsList = classMap.values.toList();
 
     return Scaffold(
       backgroundColor: const Color(0xFFF8FAFC),

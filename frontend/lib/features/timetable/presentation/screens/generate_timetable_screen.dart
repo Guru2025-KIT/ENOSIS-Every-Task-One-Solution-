@@ -1637,7 +1637,11 @@ class _GenerateTimetableScreenState extends State<GenerateTimetableScreen> with 
         final source = details.data;
         final sourceKey = source['cellKey'] as String;
         if (sourceKey != targetKey) {
-          provider.moveOrSwapSlot(className, sourceKey, targetKey);
+          final blockedMsg = provider.moveOrSwapSlot(className, sourceKey, targetKey);
+          if (blockedMsg != null) {
+            ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(blockedMsg), backgroundColor: const Color(0xFFB91C1C)));
+            return;
+          }
           setState(() {
             _lastShiftedSlot = {
               'subject': source['rawSubj'],
@@ -1988,7 +1992,11 @@ class _GenerateTimetableScreenState extends State<GenerateTimetableScreen> with 
         final sourceKey = source['cellKey'] as String;
         final targetKey = currentKey;
         if (sourceKey != targetKey) {
-          provider.moveOrSwapSlot(className, sourceKey, targetKey);
+          final blockedMsg = provider.moveOrSwapSlot(className, sourceKey, targetKey);
+          if (blockedMsg != null) {
+            ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(blockedMsg), backgroundColor: const Color(0xFFB91C1C)));
+            return;
+          }
           setState(() {
             _lastShiftedSlot = {
               'subject': source['rawSubj'],

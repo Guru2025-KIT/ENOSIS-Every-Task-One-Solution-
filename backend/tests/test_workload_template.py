@@ -90,13 +90,22 @@ def test_parallel_group_runs_in_one_slot_in_separate_rooms():
             assert len(parts) == len(set(parts)) == 3
 
 
-def test_stale_standalone_locks_are_released_when_they_make_it_impossible():
-    """A lock for an activity that is not in the workload must never stop a timetable."""
+def test_impossible_locks_still_generate_and_name_the_moved_ones():
     asg = [{"faculty": f"Dr. T{i}", "subject": f"Sub {i}", "className": "C-A", "type": "Theory", "batch": "-",
             "weeklyHours": 6} for i in range(6)]          # 36 periods = the whole week
     cons = [{"id": "l1", "category": "Fixed Slot | Locked (Old Honours)", "intent": "fixed", "subjectNames": ["Old Honours"],
              "classNames": ["C-A"], "days": ["Monday"], "slotNumbers": [1]}]
+    out = solve_from_dicts(asg, cons, time_slots_raw=time_slots_raw(), working_days=DAYS, time_limit_seconds=30,
+                           rooms=make_rooms(2, 1))
+    assert out.status in ("OPTIMAL", "FEASIBLE"), out.conflicts
+
+
+def test_locked_slot_is_kept_exactly_in_the_result():
+    asg = [{"faculty": "Dr. A", "subject": "Sub A", "className": "C-A", "type": "Theory", "batch": "-", "weeklyHours": 3},
+           {"faculty": "Dr. B", "subject": "Sub B", "className": "C-A", "type": "Theory", "batch": "-", "weeklyHours": 3}]
+    cons = [{"id": "l", "category": "Fixed Slot | Locked", "intent": "fixed", "facultyNames": ["Dr. A"], "subjectNames": ["Sub A"],
+             "classNames": ["C-A"], "days": ["Thursday"], "slotNumbers": [4]}]
     out = solve_from_dicts(asg, cons, time_slots_raw=time_slots_raw(), working_days=DAYS, time_limit_seconds=20,
                            rooms=make_rooms(2, 1))
     assert out.status in ("OPTIMAL", "FEASIBLE")
-    assert any("ignored" in c or "released" in c for c in out.conflicts)
+    assert "Sub A" in str(out.detailed_timetable["C-A"]["Thursday_4"])

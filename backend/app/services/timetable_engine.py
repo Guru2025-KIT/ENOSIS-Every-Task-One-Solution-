@@ -76,29 +76,9 @@ class TimetableEngine:
     # public                                                               #
     # ------------------------------------------------------------------ #
     def run(self):
-        """Locks are honoured first. If that is provably impossible, the stand-alone locks (activities that are
-        not in the workload) are released, then all locks - a timetable is better than an error. The result
-        says exactly what was released."""
-        notes = {1: "Locks for activities that are not in the workload were ignored so a timetable could be built.",
-                 2: "The locked slots could not all be kept (they make the timetable impossible), so ALL locks were released. "
-                    "Remove or move clashing locks and generate again to keep them."}
-        r = None
-        first_conflicts: List[str] = []
-        for mode in (0, 1, 2):
-            self._lock_mode = mode
-            self._had_locks = False
-            r = self._run()
-            if r.status in ("OPTIMAL", "FEASIBLE"):
-                if mode:
-                    lock_msgs = [c for c in first_conflicts if c.startswith("Locked-slot conflict")]
-                    r.conflicts = [notes[mode]] + lock_msgs + list(r.conflicts or [])
-                    r.message = "Timetable generated with relaxed locks. " + (r.message or "")
-                return r
-            if r.status != "INFEASIBLE" or not self._had_locks:
-                return r
-            if not first_conflicts:
-                first_conflicts = list(r.conflicts or [])
-        return r
+        """Locks are ALWAYS honoured exactly. If they make the timetable impossible, nothing is generated and the
+        result names the blocking locks (subject, teacher, division, slot) with ways to fix them."""
+        return self._run()
 
     def _run(self):
         from app.services.timetable_cpsat_solver import SolverResult, SolverSession
@@ -117,13 +97,6 @@ class TimetableEngine:
 
         # ---- locks: bind atomic (day, slot) locks to sessions, leftovers become fixed sessions ----
         fixed_map, extra, lock_problems = self._bind_locks(sessions, active, days)
-        self._had_locks = bool(fixed_map or extra)
-        mode = getattr(self, "_lock_mode", 0)
-        if mode >= 1:
-            fixed_map = {k: v for k, v in fixed_map.items() if not k.startswith("lock_")}
-            extra = []
-        if mode >= 2:
-            fixed_map, lock_problems = {}, []
         sessions = sessions + extra
         sessions, fixed_map = self._merge_locked_combined(sessions, fixed_map)
         self._all_sessions = [x for x in sessions if not x.session_id.startswith("lock_")]   # audit hours baseline
@@ -190,6 +163,15 @@ class TimetableEngine:
                         if better["status"] in ("OPTIMAL", "FEASIBLE"):
                             res = better
 
+        # ---- locks are always tried strictly first. Only if they make the timetable impossible, keep as many
+        # as can be kept (never fewer than needed) and generate anyway, naming the few that had to give way ----
+        released_locks: List[str] = []
+        if (res is None or res["status"] not in ("OPTIMAL", "FEASIBLE")) and fixed_map:
+            res_soft = self._solve_with_soft_locks(sessions, soft_cons, fixed_map, days, total, t0)
+            if res_soft is not None:
+                res, options, released_locks = res_soft
+                zero_opt, lock_problems = [], []
+
         if res is None or res["status"] not in ("OPTIMAL", "FEASIBLE"):
             proven = res is not None and res["status"] == "INFEASIBLE"
             unplaced: List[str] = []
@@ -198,6 +180,8 @@ class TimetableEngine:
                 rel = self._solve(sessions, options, days, require_all=False, strict_soft=False, time_limit=left)
                 if rel["status"] in ("OPTIMAL", "FEASIBLE"):
                     unplaced = rel["unplaced"]
+                    if fixed_map:
+                        causes = causes + self._explain_lock_blockers(sessions, fixed_map, rel.get("unplaced_idx") or [])
             grouped: Dict[str, int] = defaultdict(int)
             for u in unplaced:
                 grouped[u.split(" (faculty")[0].split("h of ", 1)[-1]] += int(u.split("h of")[0] or 1)
@@ -266,7 +250,7 @@ class TimetableEngine:
                f"(faculty, rooms, classes, breaks). [engine {ENGINE_VERSION}; {len(self.real_class)} classrooms, {len(self.real_lab)} labs]")
         return SolverResult(
             status=res["status"], solve_time_seconds=round(time.monotonic() - t0, 3),
-            timetable=tt, detailed_timetable=dt, conflicts=list(rel_notes) + room_notes, message=msg,
+            timetable=tt, detailed_timetable=dt, conflicts=list(rel_notes) + room_notes + self._standalone_lock_note(sessions) + self._released_note(released_locks), message=msg,
         )
 
     # ------------------------------------------------------------------ #
@@ -464,6 +448,99 @@ class TimetableEngine:
         return ["Locked activities that are NOT in the workload were added to the timetable: " + ", ".join(names)
                 + ". If they are old locks, delete them from the lock screen."]
 
+    def _released_note(self, released) -> List[str]:
+        if not released:
+            return []
+        shown = "; ".join(released[:6]) + (f"; and {len(released) - 6} more" if len(released) > 6 else "")
+        return [f"{len(released)} locked slot(s) clashed with others (same teacher or division at one time) and were moved: {shown}. "
+                f"All other locks are exactly as set."]
+
+    def _solve_with_soft_locks(self, sessions, soft_cons, fixed_map, days, total, t0):
+        """Strict locks are impossible: maximise the number of locks kept, then polish. Returns
+        (result, options, released-lock descriptions) or None when even this has no solution."""
+        res_t = self._soft_lock_attempt(sessions, soft_cons, fixed_map, days, total)
+        if res_t is None and any(x.session_id.startswith("lock_") for x in sessions):
+            # activities that are not in the workload (stand-alone locks) give way before anything else
+            kept_sessions = [x for x in sessions if not x.session_id.startswith("lock_")]
+            dropped = sorted({x.subject for x in sessions if x.session_id.startswith("lock_")})
+            fm = {k: v for k, v in fixed_map.items() if not k.startswith("lock_")}
+            res_t = self._soft_lock_attempt(kept_sessions, soft_cons, fm, days, total)
+            if res_t is not None:
+                res, opts, rel = res_t
+                rel.append("not in the workload, left out: " + ", ".join(dropped))
+                return res, opts, rel
+        return res_t
+
+    def _soft_lock_attempt(self, sessions, soft_cons, fixed_map, days, total):
+        free_options, zero = self._build_options(sessions, soft_cons, {}, days)
+        if zero:
+            return None
+        idx = {x.session_id: i for i, x in enumerate(sessions)}
+        soft = {idx[sid]: v for sid, v in fixed_map.items() if sid in idx}
+        budget = max(15.0, min(45.0, total * 0.4))
+        res = self._solve(sessions, free_options, days, require_all=True, strict_soft=False, time_limit=budget,
+                          optimize=False, soft_locks=soft)
+        if res["status"] not in ("OPTIMAL", "FEASIBLE"):
+            return None
+        kept = res.get("kept", 0)
+        hint = {i: (p.day, p.slots[0]) for i, p in res["by_index"].items()}
+        better = self._solve(sessions, free_options, days, require_all=True, strict_soft=False, time_limit=max(10.0, budget * 0.5),
+                             optimize=True, hint=hint, soft_locks=soft, min_keep=kept)
+        if better["status"] in ("OPTIMAL", "FEASIBLE"):
+            res = better
+        released: List[str] = []
+        for sid, (lday, lslot) in fixed_map.items():
+            i = idx.get(sid)
+            p = res["by_index"].get(i) if i is not None else None
+            if p is not None and not (p.day == lday and lslot in p.slots):
+                x = sessions[i]
+                subj = x.subject if len(x.subject) < 40 else x.subject[:37] + "..."
+                released.append(f"{subj} ({', '.join(x.classes)}) {lday[:3]} P{lslot}")
+        return res, free_options, released
+
+    def _explain_lock_blockers(self, sessions, fixed_map, unplaced_idx) -> List[str]:
+        """Turn 'these sessions did not fit' into messages a person can act on: which locks are involved
+        (subject, teacher, division, slot) and what to change."""
+        by_id = {x.session_id: x for x in sessions}
+
+        def where(sid):
+            d, sl = fixed_map[sid]
+            return f"{d} period {sl}"
+
+        def label(x):
+            return f"'{x.subject}' ({', '.join(x.classes)}; {x.faculty or 'no faculty'})"
+
+        out: List[str] = []
+        seen: Set[str] = set()
+        for i in unplaced_idx:
+            u = sessions[i]
+            related = []
+            for sid in fixed_map:
+                x = by_id.get(sid)
+                if x is None or x is u:
+                    continue
+                shares_fac = bool({canon_person(p) for p in x.faculty.split("|") if p.strip()} &
+                                  {canon_person(p) for p in u.faculty.split("|") if p.strip()})
+                shares_cls = bool(set(x.classes) & set(u.classes))
+                if shares_fac or shares_cls:
+                    related.append((x, sid, "same faculty" if shares_fac else "same division"))
+            if u.session_id in fixed_map:
+                msg = (f"LOCK CANNOT BE KEPT: {label(u)} is locked at {where(u.session_id)} but the rest of the timetable "
+                       f"cannot be completed with it.")
+            else:
+                msg = f"CANNOT PLACE {label(u)} ({u.duration}h) because locked slots take every remaining option."
+            if related:
+                shown = "; ".join(f"{label(x)} locked at {where(sid)} [{why}]" for x, sid, why in related[:6])
+                msg += f" Locked slots involved: {shown}."
+            if msg not in seen:
+                seen.add(msg)
+                out.append(msg)
+        if out:
+            out = out[:12] + ["SUGGESTIONS: (1) unlock or move one of the locked slots listed above; (2) if a teacher is shown in two "
+                              "places, give one subject another teacher in the workload sheet; (3) reduce the weekly hours of the "
+                              "listed subjects or add periods/days; then generate again. Locks are never dropped silently."]
+        return out
+
     def _lock_collisions(self, sessions, fixed_map) -> List[str]:
         by_id = {s.session_id: s for s in sessions}
         fac_at: Dict[Tuple[str, str, int], List[Any]] = defaultdict(list)
@@ -481,11 +558,13 @@ class TimetableEngine:
         for (f, day, sl), ss in fac_at.items():
             if len(ss) > 1:
                 what = "; ".join(f"'{x.subject}' ({', '.join(x.classes)})" for x in ss)
-                out.append(f"Locked-slot conflict: teacher '{ss[0].faculty}' is locked into {len(ss)} sessions at {day} slot {sl}: {what}. Move one lock.")
+                out.append(f"Locked-slot conflict: teacher '{ss[0].faculty}' is locked into {len(ss)} sessions at {day} slot {sl}: {what}. "
+                           f"Suggestion: move one of these locks to another slot, or assign a different teacher to one of the subjects, then generate again.")
         for (c, day, sl), ss in cls_at.items():
             if len(ss) > 1:
                 what = "; ".join(f"'{x.subject}'" for x in ss)
-                out.append(f"Locked-slot conflict: class {c} is locked into {len(ss)} subjects at {day} slot {sl}: {what}. Move one lock.")
+                out.append(f"Locked-slot conflict: class {c} is locked into {len(ss)} subjects at {day} slot {sl}: {what}. "
+                           f"Suggestion: move one of these locks to another slot (or lock them as one parallel group).")
         return out
 
     def all_classes_pre(self, sessions):
@@ -954,7 +1033,8 @@ class TimetableEngine:
     # ------------------------------------------------------------------ #
     # CP-SAT                                                               #
     # ------------------------------------------------------------------ #
-    def _solve(self, sessions, options_all, days, *, require_all, strict_soft, time_limit, optimize=True, hint=None, hard_gaps=False, pair_labs=False):
+    def _solve(self, sessions, options_all, days, *, require_all, strict_soft, time_limit, optimize=True, hint=None, hard_gaps=False, pair_labs=False,
+               soft_locks=None, min_keep=0):
         S = self.S
         P = len(S.time_slots)
         day_idx = {d: i for i, d in enumerate(days)}
@@ -1317,8 +1397,17 @@ class TimetableEngine:
                 fac_users[f][(d, sl)] = vl
             gaps(fac_users, W_GAP_FAC, "fa")
 
+        # soft locks (only used when the strict locks are impossible): keep as many locked slots as possible
+        keep_terms = []
+        for i, (lday, lslot) in (soft_locks or {}).items():
+            keep_terms.append(sum(X[i][j] for j, o in enumerate(options[i]) if o.day == lday and lslot in o.slots))
+        keep_sum = sum(keep_terms) if keep_terms else 0
+        if keep_terms and min_keep:
+            model.Add(keep_sum >= min_keep)
         if optimize:
-            model.Maximize(sum(rew) - sum(pen))
+            model.Maximize(sum(rew) - sum(pen) + (100000 * keep_sum if keep_terms and not min_keep else 0))
+        elif keep_terms:
+            model.Maximize(1000 * keep_sum + (sum(pair_vars.values()) if pair_vars else 0))
         elif pair_vars:
             model.Maximize(sum(pair_vars.values()))            # as many classes as possible get paired lab batches
         if hint:
@@ -1343,6 +1432,7 @@ class TimetableEngine:
         placements: List[_Placement] = []
         by_index: Dict[int, _Placement] = {}
         unplaced: List[str] = []
+        unplaced_idx: List[int] = []
         for i, (s, opts) in enumerate(zip(sessions, options)):
             chosen = None
             for j, o in enumerate(opts):
@@ -1351,6 +1441,7 @@ class TimetableEngine:
                     break
             if chosen is None:
                 unplaced.append(f"{s.duration}h of '{s.subject}' for {s.classes} (faculty {s.faculty})")
+                unplaced_idx.append(i)
                 continue
             units, kind, elig = self._eligible_rooms(s)
             rooms: List[Optional[str]] = []
@@ -1368,8 +1459,9 @@ class TimetableEngine:
         # status OPTIMAL only if proven and strict (no preference violated)
         if name == "OPTIMAL" and any(p.penalty_reasons for p in placements):
             name = "FEASIBLE"
-        return {"status": name, "placements": placements, "unplaced": unplaced, "by_index": by_index,
-                "paired": {c for c, v in pair_vars.items() if solver.Value(v)}}
+        return {"status": name, "placements": placements, "unplaced": unplaced, "unplaced_idx": unplaced_idx, "by_index": by_index,
+                "paired": {c for c, v in pair_vars.items() if solver.Value(v)},
+                "kept": sum(solver.Value(t) for t in keep_terms) if keep_terms else 0}
 
     def _expected_assignments(self) -> List[dict]:
         """What the timetable must contain, derived from the sessions the (regrouped) data

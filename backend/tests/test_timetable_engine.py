@@ -125,9 +125,9 @@ def test_clashing_locks_are_reported_not_dropped():
              "subjectNames": [a["subject"]], "classNames": [a["className"]], "days": ["Tuesday"], "slotNumbers": [1]}
             for i, a in enumerate(pair)]
     res = _gen(asg, make_rooms(), cons, limit=10)
-    # clashing locks no longer block the timetable: they are released and the clash is named
-    assert res.status in ("OPTIMAL", "FEASIBLE")
-    assert any("Locked-slot conflict" in c for c in res.conflicts), res.conflicts
+    # a clash between two locks does not stop the timetable: every other lock is kept, the clashing one is moved
+    assert res.status in ("OPTIMAL", "FEASIBLE"), res.conflicts
+    assert any("locked slot(s) clashed" in c for c in res.conflicts), res.conflicts
 
 
 def test_valid_lock_is_honoured_exactly():

@@ -1253,13 +1253,25 @@ class _TimetableDisplayScreenState extends State<TimetableDisplayScreen> with Si
         final source = details.data;
         final sourceKey = source['cellKey'] as String;
         if (sourceKey != targetKey) {
-          provider.moveOrSwapSlot(activeClass, sourceKey, targetKey);
+          final blockedMsg = provider.moveOrSwapSlot(activeClass, sourceKey, targetKey);
+          if (blockedMsg != null) {
+            ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(blockedMsg), backgroundColor: const Color(0xFFB91C1C)));
+            return;
+          }
           final res = provider.resolveLocalConflicts(
             className: activeClass,
             sourceKey: sourceKey,
             targetKey: targetKey,
           );
           final int conflictsCount = res['conflicts'] as int? ?? 0;
+          final lockNotes = ((res['notes'] as List?) ?? const []).map((e) => e.toString()).where((n) => n.startsWith('FACULTY CONFLICT')).toList();
+          if (lockNotes.isNotEmpty) {
+            ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+              content: Text(lockNotes.join('\n')),
+              backgroundColor: const Color(0xFFB91C1C),
+              duration: const Duration(seconds: 6),
+            ));
+          }
           setState(() {
             _hasUnsavedChanges = true;
           });
@@ -1535,13 +1547,25 @@ class _TimetableDisplayScreenState extends State<TimetableDisplayScreen> with Si
         final sourceKey = source['cellKey'] as String;
         final targetKey = currentKey;
         if (sourceKey != targetKey) {
-          provider.moveOrSwapSlot(activeKey, sourceKey, targetKey);
+          final blockedMsg = provider.moveOrSwapSlot(activeKey, sourceKey, targetKey);
+          if (blockedMsg != null) {
+            ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(blockedMsg), backgroundColor: const Color(0xFFB91C1C)));
+            return;
+          }
           final res = provider.resolveLocalConflicts(
             className: activeKey,
             sourceKey: sourceKey,
             targetKey: targetKey,
           );
           final int conflictsCount = res['conflicts'] as int? ?? 0;
+          final lockNotes = ((res['notes'] as List?) ?? const []).map((e) => e.toString()).where((n) => n.startsWith('FACULTY CONFLICT')).toList();
+          if (lockNotes.isNotEmpty) {
+            ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+              content: Text(lockNotes.join('\n')),
+              backgroundColor: const Color(0xFFB91C1C),
+              duration: const Duration(seconds: 6),
+            ));
+          }
           setState(() {
             _hasUnsavedChanges = true;
           });

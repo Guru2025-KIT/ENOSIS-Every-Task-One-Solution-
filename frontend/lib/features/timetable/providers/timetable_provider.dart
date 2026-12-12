@@ -911,11 +911,45 @@ class TimetableProvider extends ChangeNotifier {
     return siblings.isNotEmpty ? siblings : [className];
   }
 
+  String _normClass(String c) => c.toLowerCase().replaceAll(RegExp(r'[^a-z0-9]'), '');
+
+  /// True when [key] ("Day_slot") of [className] is a locked slot. Locked slots can never be moved or swapped.
+  bool isSlotLocked(String className, String key) {
+    final i = key.lastIndexOf('_');
+    if (i <= 0) return false;
+    final day = key.substring(0, i);
+    final slot = int.tryParse(key.substring(i + 1));
+    if (slot == null) return false;
+    final cn = _normClass(className);
+    for (final c in _constraints) {
+      final cat = c.category.toLowerCase();
+      if (!(cat.contains('lock') || cat.contains('fixed'))) continue;
+      if (!c.days.any((d) => d.toLowerCase() == day.toLowerCase())) continue;
+      if (!c.slotNumbers.contains(slot)) continue;
+      if (c.classNames.any((x) => _normClass(x) == cn)) return true;
+    }
+    return false;
+  }
+
+  /// Why a move/swap is not allowed (a locked slot is involved), or null when it is allowed.
+  String? lockedMoveError(String className, String sourceKey, String targetKey) {
+    if (isSlotLocked(className, sourceKey)) {
+      return 'Locked: the subject at ${sourceKey.replaceAll('_', ' Period ')} is locked for $className and cannot be moved. Unlock it in the lock screen first.';
+    }
+    if (isSlotLocked(className, targetKey)) {
+      return 'Locked: ${targetKey.replaceAll('_', ' Period ')} is locked for $className, so nothing can be dropped there or swapped with it.';
+    }
+    return null;
+  }
+
   // Pre-publish & Post-publish Drag & Drop Swap/Move Support
-  void moveOrSwapSlot(String className, String sourceKey, String targetKey) {
+  // Returns an error text (and changes nothing) when a locked slot is involved, otherwise null.
+  String? moveOrSwapSlot(String className, String sourceKey, String targetKey) {
+    final blocked = lockedMoveError(className, sourceKey, targetKey);
+    if (blocked != null) return blocked;
     final Map<String, Map<String, List<String>>> targetMap =
         _generatedTimetable.containsKey(className) ? _generatedTimetable : _publishedTimetable;
-    if (!targetMap.containsKey(className)) return;
+    if (!targetMap.containsKey(className)) return null;
 
     final grid = targetMap[className]!;
     final sourceCell = grid[sourceKey] ?? ['Free', '', '', ''];
@@ -930,6 +964,7 @@ class TimetableProvider extends ChangeNotifier {
     _generatedTimetable[className] = grid;
     _publishedTimetable[className] = grid;
     notifyListeners();
+    return null;
   }
 
   // Intelligent Local Conflict Resolver: Only resolves the affected conflicting class/room, leaves everything else frozen!
@@ -961,6 +996,10 @@ class TimetableProvider extends ChangeNotifier {
         if (otherCell != null && otherCell.isNotEmpty && otherCell[0] != 'Free' && otherCell[0] != 'Break') {
           final otherFac = otherCell.length > 1 ? otherCell[1].trim() : '';
           if (otherFac.isNotEmpty && otherFac.toLowerCase() == faculty.toLowerCase()) {
+            if (isSlotLocked(otherClass, targetKey) || isSlotLocked(otherClass, sourceKey)) {
+              resolutionNotes.add('FACULTY CONFLICT: $otherFac is also teaching "${otherCell[0]}" in $otherClass at $targetKey, which is a locked slot and was not moved. Change the faculty or the lock, then regenerate.');
+              continue;
+            }
             // Faculty clash at targetKey! Check if otherClass can take sourceKey (reciprocal swap)
             final otherSourceCell = otherGrid[sourceKey];
             if (otherSourceCell == null || otherSourceCell.isEmpty || otherSourceCell[0] == 'Free') {
