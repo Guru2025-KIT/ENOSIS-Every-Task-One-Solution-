@@ -9,6 +9,7 @@ import '../../../dashboard/presentation/providers/dashboard_provider.dart';
 import '../../../faculty_insights/presentation/providers/sli_end_provider.dart';
 import '../../../faculty_insights/presentation/providers/sli_mid_provider.dart';
 import '../../../faculty_insights/presentation/providers/sli_pre_provider.dart';
+import '../../models/teaching_assignment.dart';
 import '../../models/timetable_constraint.dart';
 import '../../providers/timetable_provider.dart';
 import '../widgets/timetable_export_dialog.dart';
@@ -682,6 +683,17 @@ class _GenerateTimetableScreenState extends State<GenerateTimetableScreen> with 
                                 },
                               ),
                               ElevatedButton.icon(
+                                icon: const Icon(Icons.auto_fix_high, size: 16),
+                                label: const Text('Fill All Empty Slots', style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold)),
+                                style: ElevatedButton.styleFrom(
+                                  backgroundColor: const Color(0xFF0F766E),
+                                  foregroundColor: Colors.white,
+                                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+                                ),
+                                onPressed: selectedClass == null ? null : () => _showFillEmptyDialog(selectedClass),
+                              ),
+                              ElevatedButton.icon(
                                 icon: _isExporting
                                     ? const SizedBox(width: 14, height: 14, child: CircularProgressIndicator(color: Colors.white, strokeWidth: 2))
                                     : const Icon(Icons.picture_as_pdf, size: 16),
@@ -790,6 +802,210 @@ class _GenerateTimetableScreenState extends State<GenerateTimetableScreen> with 
   }
 
   // ─── PERFECT CUSTOM RESPONSIVE GRID (FITS HORIZONTALLY, SCROLLS VERTICALLY, ZERO OVERFLOW) ───
+
+  // ── Fill All Empty Slots (after generation) ─────────────────────────────────────────────────
+  // The server places the chosen lectures into the class's empty periods only: alternating subjects,
+  // no teacher/room double booking, locked and existing lectures untouched.
+  void _showFillEmptyDialog(String className) {
+    final provider = context.read<TimetableProvider>();
+    final all = provider.assignments
+        .where((a) => a.className == className && a.type.toLowerCase() != 'lab' && a.subjectName.trim().isNotEmpty)
+        .toList();
+    final seen = <String>{};
+    final existing = all.where((a) => seen.add('${a.subjectName}|${a.facultyName}')).toList()
+      ..sort((x, y) => x.subjectName.compareTo(y.subjectName));
+    final picked = <String, int>{}; // key -> lectures
+    final newOnes = <Map<String, dynamic>>[];
+    final nameCtrl = TextEditingController();
+    final facCtrl = TextEditingController();
+    final cntCtrl = TextEditingController(text: '2');
+    final classes = provider.divisions.isNotEmpty ? provider.divisions : [className];
+    String newClass = className;
+    bool busy = false;
+    bool adding = false;
+    String key(TeachingAssignment a) => '${a.subjectName}|${a.facultyName}';
+
+    showDialog(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setD) {
+          Future<void> run() async {
+            final subjects = <Map<String, dynamic>>[];
+            for (final a in existing) {
+              final n = picked[key(a)];
+              if (n != null && n > 0) subjects.add({'subject': a.subjectName, 'faculty': a.facultyName, 'lectures': n});
+            }
+            final mine = newOnes.where((m) => m['class'] == className).toList();
+            for (final m in mine) {
+              subjects.add({'subject': m['subject'], 'faculty': m['faculty'], 'lectures': m['lectures']});
+            }
+            if (subjects.isEmpty) {
+              ScaffoldMessenger.of(ctx).showSnackBar(const SnackBar(content: Text('Choose at least one subject and lecture count.')));
+              return;
+            }
+            setD(() => busy = true);
+            final res = await provider.fillEmptySlots(className, subjects);
+            if (!ctx.mounted) return;
+            final err = res['error'] as String?;
+            if (err != null) {
+              setD(() => busy = false);
+              ScaffoldMessenger.of(ctx).showSnackBar(SnackBar(content: Text(err), backgroundColor: const Color(0xFFB91C1C)));
+              return;
+            }
+            // New subjects are saved to the database (and so appear in the Workbench) once they were placed.
+            final saveErrors = <String>[];
+            for (final m in mine) {
+              final e = await provider.saveNewAssignment(TeachingAssignment(
+                facultyName: m['faculty'].toString(),
+                subjectName: m['subject'].toString(),
+                subjectCode: m['subject'].toString().toUpperCase(),
+                className: className,
+                weeklyHours: m['lectures'] as int,
+                type: 'Theory',
+                batch: 'All',
+              ));
+              if (e != null) saveErrors.add('${m['subject']}: $e');
+            }
+            if (!ctx.mounted) return;
+            Navigator.pop(ctx);
+            if (mounted) {
+              setState(() {});
+              final notes = (res['notes'] as List).cast<String>();
+              ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+                content: Text('Filled ${res['filled']} empty period(s) in $className.'
+                    '${notes.isNotEmpty ? "\n${notes.take(4).join("\n")}" : ""}'
+                    '${saveErrors.isNotEmpty ? "\nNot saved to database: ${saveErrors.join("; ")}" : ""}'),
+                duration: const Duration(seconds: 8),
+              ));
+            }
+          }
+
+          InputDecoration dec(String l) => InputDecoration(labelText: l, isDense: true, border: const OutlineInputBorder());
+          final mineNew = newOnes.where((m) => m['class'] == className).toList();
+          return AlertDialog(
+            title: Text('Fill All Empty Slots · $className'),
+            content: SizedBox(
+              width: 520,
+              height: 460,
+              child: SingleChildScrollView(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Text(
+                      'Tick the subjects to place in the empty periods and set how many lectures of each. '
+                      'They are spread alternately (never the same subject in two periods in a row), '
+                      'without clashing with any teacher, room or locked slot.',
+                      style: TextStyle(fontSize: 12, color: Colors.black54),
+                    ),
+                    const SizedBox(height: 10),
+                    if (existing.isEmpty) const Text('No existing subjects found for this class.'),
+                    for (final a in existing)
+                      Row(
+                        children: [
+                          Checkbox(
+                            value: picked.containsKey(key(a)),
+                            onChanged: (v) => setD(() {
+                              if (v == true) {
+                                picked[key(a)] = 1;
+                              } else {
+                                picked.remove(key(a));
+                              }
+                            }),
+                          ),
+                          Expanded(
+                            child: Text('${a.subjectName}${a.facultyName.isEmpty ? "" : "  ·  ${a.facultyName}"}',
+                                style: const TextStyle(fontSize: 13)),
+                          ),
+                          if (picked.containsKey(key(a))) ...[
+                            IconButton(
+                              icon: const Icon(Icons.remove_circle_outline, size: 20),
+                              onPressed: () => setD(() => picked[key(a)] = (picked[key(a)]! > 1 ? picked[key(a)]! - 1 : 1)),
+                            ),
+                            Text('${picked[key(a)]}', style: const TextStyle(fontWeight: FontWeight.bold)),
+                            IconButton(
+                              icon: const Icon(Icons.add_circle_outline, size: 20),
+                              onPressed: () => setD(() => picked[key(a)] = picked[key(a)]! + 1),
+                            ),
+                          ],
+                        ],
+                      ),
+                    const Divider(),
+                    for (final m in mineNew)
+                      ListTile(
+                        dense: true,
+                        contentPadding: EdgeInsets.zero,
+                        leading: const Icon(Icons.fiber_new_outlined),
+                        title: Text('${m['subject']}  ×${m['lectures']}'),
+                        subtitle: Text('${m['faculty']} · new subject, saved when you fill'),
+                        trailing: IconButton(
+                          icon: const Icon(Icons.close),
+                          onPressed: () => setD(() => newOnes.remove(m)),
+                        ),
+                      ),
+                    if (!adding)
+                      TextButton.icon(
+                        icon: const Icon(Icons.add),
+                        label: const Text('Add New Subject'),
+                        onPressed: () => setD(() => adding = true),
+                      )
+                    else ...[
+                      TextField(controller: nameCtrl, decoration: dec('Subject name')),
+                      const SizedBox(height: 8),
+                      Row(
+                        children: [
+                          Expanded(child: TextField(controller: facCtrl, decoration: dec('Faculty name'))),
+                          const SizedBox(width: 8),
+                          SizedBox(width: 110, child: TextField(controller: cntCtrl, keyboardType: TextInputType.number, decoration: dec('Lectures'))),
+                        ],
+                      ),
+                      const SizedBox(height: 8),
+                      DropdownButtonFormField<String>(
+                        value: classes.contains(newClass) ? newClass : classes.first,
+                        decoration: dec('Class / division'),
+                        items: classes.map((c) => DropdownMenuItem(value: c, child: Text(c))).toList(),
+                        onChanged: (v) => setD(() => newClass = v ?? newClass),
+                      ),
+                      Align(
+                        alignment: Alignment.centerRight,
+                        child: TextButton(
+                          onPressed: () {
+                            final n = nameCtrl.text.trim();
+                            final f = facCtrl.text.trim();
+                            final c = int.tryParse(cntCtrl.text.trim()) ?? 0;
+                            if (n.isEmpty || f.isEmpty || c <= 0) {
+                              ScaffoldMessenger.of(ctx).showSnackBar(
+                                  const SnackBar(content: Text('Enter subject name, faculty name and number of lectures.')));
+                              return;
+                            }
+                            if (newClass != className) {
+                              ScaffoldMessenger.of(ctx).showSnackBar(SnackBar(
+                                  content: Text('This dialog fills $className. Open $newClass in the class selector to fill that class.')));
+                              return;
+                            }
+                            setD(() {
+                              newOnes.add({'subject': n, 'faculty': f, 'lectures': c, 'class': newClass});
+                              nameCtrl.clear();
+                              facCtrl.clear();
+                              adding = false;
+                            });
+                          },
+                          child: const Text('Add to list'),
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+            ),
+            actions: [
+              TextButton(onPressed: busy ? null : () => Navigator.pop(ctx), child: const Text('Cancel')),
+              ElevatedButton(onPressed: busy ? null : run, child: Text(busy ? 'Filling...' : 'Fill Empty Slots')),
+            ],
+          );
+        },
+      ),
+    );
+  }
 
   Widget _buildCustomTimetableGrid(
     Map<String, Map<String, List<String>>> generated,

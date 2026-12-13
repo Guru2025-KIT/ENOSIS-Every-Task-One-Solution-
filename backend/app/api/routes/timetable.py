@@ -11,6 +11,7 @@ from typing import Any
 logger = logging.getLogger("timetable")
 
 from fastapi import APIRouter, Depends, HTTPException, status, UploadFile, File, Response, Body
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user, require_timetable_manager, get_optional_current_user
@@ -2877,6 +2878,140 @@ def smart_move_endpoint(payload: dict[str, Any] = Body(...)):
         payload.get("timetable") or {}, str(payload.get("class_name") or ""), str(payload.get("source_key") or ""),
         str(payload.get("target_key") or ""), list(payload.get("working_days") or []),
         list(payload.get("time_slots") or []), list(payload.get("locks") or []), list(payload.get("rooms") or []))
+
+
+@router.post("/fill-empty")
+def fill_empty_endpoint(payload: dict[str, Any] = Body(...)):
+    """
+    Post-generation: fill the empty periods of one class with the chosen subjects, alternately, without clashes.
+    payload: timetable, class_name, subjects[{subject, faculty, lectures, room?}], working_days, time_slots, locks, rooms
+    """
+    from app.services.timetable_fill import fill_empty_slots
+    return fill_empty_slots(
+        payload.get("timetable") or {}, str(payload.get("class_name") or ""), list(payload.get("subjects") or []),
+        list(payload.get("working_days") or []), list(payload.get("time_slots") or []),
+        list(payload.get("locks") or []), list(payload.get("rooms") or []))
+
+
+def _division_by_name(db: Session, name: str) -> Division:
+    name = (name or "").strip()
+    div = db.query(Division).filter(func.lower(Division.name) == name.lower()).first()
+    if div:
+        return div
+    c_low = name.lower()
+    year = 1
+    if "sy" in c_low or "second" in c_low or "2" in c_low: year = 2
+    elif "ty" in c_low or "third" in c_low or "3" in c_low: year = 3
+    elif "btech" in c_low or "final" in c_low or "be" in c_low or "4" in c_low: year = 4
+    code = "A"
+    if "-" in name:
+        cand = name.split("-")[-1].strip().upper()
+        if cand in ("A", "B", "C", "D", "E"):
+            code = cand
+    div = Division(id=str(uuid.uuid4()), name=name, division_code=code, year=year)
+    db.add(div)
+    db.flush()
+    return div
+
+
+def _subject_by_name(db: Session, name: str, code: str, hours: int, is_lab: bool) -> Subject:
+    sub = db.query(Subject).filter(func.lower(Subject.name) == name.strip().lower()).first()
+    if sub:
+        if code and sub.code != code and not db.query(Subject).filter(Subject.code == code, Subject.id != sub.id).first():
+            sub.code = code
+        return sub
+    dept = db.query(Department).first()
+    if not dept:
+        dept = Department(department_id=1, department_name="Computer Science & Engineering", department_code="CSE")
+        db.add(dept)
+        db.flush()
+    code = code or name[:10].upper()
+    if db.query(Subject).filter(Subject.code == code).first():
+        code = f"{code[:8]}{uuid.uuid4().hex[:2]}".upper()
+    sub = Subject(id=str(uuid.uuid4()), name=name.strip(), code=code, weekly_lectures=hours, is_lab=is_lab,
+                  sli_department_id=dept.department_id)
+    db.add(sub)
+    db.flush()
+    return sub
+
+
+def _find_assignments(db: Session, o: dict) -> list:
+    """Stored workload rows that match a row of the workbench exactly (faculty, subject, division, type, batch)."""
+    q = (db.query(TeachingAssignment).join(Subject, TeachingAssignment.subject_id == Subject.id)
+         .join(User, TeachingAssignment.faculty_id == User.id).join(Division, TeachingAssignment.division_id == Division.id))
+    q = q.filter(func.lower(Subject.name) == str(o.get("subjectName") or "").strip().lower(),
+                 func.lower(Division.name) == str(o.get("className") or "").strip().lower())
+    out = []
+    want_fac = str(o.get("facultyName") or "").strip().lower()
+    want_type = str(o.get("type") or "Theory").strip().lower()
+    want_batch = str(o.get("batch") or "").strip().lower()
+    for ta in q.all():
+        if want_fac and (ta.faculty.full_name or "").strip().lower() != want_fac:
+            continue
+        if (ta.session_type or "theory").lower() != want_type:
+            continue
+        if want_batch and want_batch not in ("-", "all") and (ta.batch_name or "").strip().lower() != want_batch:
+            continue
+        out.append(ta)
+    return out
+
+
+@router.post("/workload/save")
+def save_workload_row(payload: dict = Body(...), db: Session = Depends(get_db),
+                      _: User = Depends(require_timetable_manager)):
+    """
+    Create a workload row, or edit exactly one existing row (`original`), by NAMES (faculty, subject, class).
+    Only that row changes: other rows that share the subject / teacher / class are untouched.
+    payload: assignment{facultyName, subjectName, subjectCode, className, type, batch, weeklyHours, jointGroupId, blockSize,
+             parallelBatches}, original{...same keys...}?
+    """
+    a = payload.get("assignment") or {}
+    name = str(a.get("subjectName") or "").strip()
+    cls = str(a.get("className") or "").strip()
+    if not name or not cls:
+        raise HTTPException(status_code=400, detail="Subject name and class are required.")
+    typ = "lab" if str(a.get("type") or "Theory").lower() == "lab" else "theory"
+    hours = max(1, int(a.get("weeklyHours") or 1))
+    batch = str(a.get("batch") or ("Batch 1" if typ == "lab" else "-")).strip() or "-"
+    block = int(a.get("blockSize") or 1)
+    if typ == "theory" and block > 1 and batch in ("-", "All", ""):
+        batch = f"Block {block}"
+    joint = str(a.get("jointGroupId") or a.get("joint_group_id") or "").strip()
+    if typ == "lab" and a.get("parallelBatches"):
+        joint = "PARALLEL_BATCHES"
+    all_users = db.query(User).all()
+    user_cache = {u.full_name.lower().strip(): u for u in all_users if u.full_name}
+    fac = _match_or_create_faculty_user(str(a.get("facultyName") or ""), user_cache, all_users, db)
+    sub = _subject_by_name(db, name, str(a.get("subjectCode") or ""), hours, typ == "lab")
+    div = _division_by_name(db, cls)
+    original = payload.get("original")
+    ta = None
+    if isinstance(original, dict) and original:
+        found = _find_assignments(db, original)
+        ta = found[0] if found else None
+    if ta is None:
+        dup = _find_assignments(db, {**a, "type": typ, "batch": batch})
+        ta = dup[0] if dup else None
+    created = ta is None
+    if created:
+        ta = TeachingAssignment(id=str(uuid.uuid4()))
+        db.add(ta)
+    ta.faculty_id, ta.subject_id, ta.division_id = fac.id, sub.id, div.id
+    ta.session_type, ta.weekly_count, ta.duration_slots, ta.batch_name = typ, hours, 1, batch
+    ta.joint_group_id = joint or None
+    db.commit()
+    return {"status": "created" if created else "updated", "id": ta.id}
+
+
+@router.post("/workload/delete")
+def delete_workload_row(payload: dict = Body(...), db: Session = Depends(get_db),
+                        _: User = Depends(require_timetable_manager)):
+    """Delete exactly the stored rows that match one workbench row. Subjects, teachers and classes stay."""
+    rows = _find_assignments(db, payload)
+    for ta in rows:
+        db.delete(ta)
+    db.commit()
+    return {"status": "deleted", "count": len(rows)}
 
 
 @router.post("/export/pdf")

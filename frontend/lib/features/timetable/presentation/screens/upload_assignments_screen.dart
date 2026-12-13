@@ -228,6 +228,7 @@ class _UploadAssignmentsScreenState extends State<UploadAssignmentsScreen> {
                     type: e['type'] as String,
                     jointGroupId: (e['jointGroupId'] ?? '') as String,
                     blockSize: ((e['blockSize'] ?? 1) as num).toInt(),
+                    parallelBatches: e['parallelBatches'] == true,
                   ))
               .toList();
           if (!mounted) return;

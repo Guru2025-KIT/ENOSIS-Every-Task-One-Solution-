@@ -192,3 +192,78 @@ def test_move_endpoint():
         "time_slots": [{"slot_number": 1}, {"slot_number": 2}], "locks": []})
     assert r.status_code == 200 and r.json()["ok"] is True
     assert {c["key"] for c in r.json()["changed"]} == {"Monday_1", "Monday_2"}
+
+
+def _par_asg(flag=True, same_teacher=False):
+    base = {"className": "C-A", "type": "Lab", "weeklyHours": 2, "parallelBatches": flag}
+    asg = [
+        {**base, "faculty": "Lab Teacher 1", "subject": "Project Lab", "batch": "Batch 1"},
+        {**base, "faculty": "Lab Teacher 1" if same_teacher else "Lab Teacher 2", "subject": "Project Lab", "batch": "Batch 2"},
+        {**{k: v for k, v in base.items() if k != "parallelBatches"}, "faculty": "Lab Teacher 3", "subject": "Other Lab", "batch": "Batch 1"},
+        {**{k: v for k, v in base.items() if k != "parallelBatches"}, "faculty": "Lab Teacher 4", "subject": "Other Lab", "batch": "Batch 2"},
+        {"faculty": "Th 1", "subject": "Theory One", "className": "C-A", "type": "Theory", "batch": "-", "weeklyHours": 4},
+    ]
+    return asg
+
+
+def test_parallel_batch_lab_runs_both_batches_at_the_same_time_in_different_labs():
+    r = solve_from_dicts(_par_asg(), [], time_slots_raw=time_slots_raw(), working_days=DAYS, time_limit_seconds=30,
+                         rooms=make_rooms(2, 3))
+    assert r.status in ("OPTIMAL", "FEASIBLE"), r.message
+    hits = [(k, v) for k, v in r.timetable["C-A"].items() if "Project Lab" in v[0]]
+    assert hits
+    for k, v in hits:
+        parts = [p.strip() for p in v[0].split(" | ")]
+        assert parts.count("Project Lab") == 2, (k, v)          # both batches present in the same period
+        rooms = [p.strip() for p in v[2].split(" | ")]
+        assert len(set(rooms)) == 2, (k, v)                      # in two different labs
+
+
+def test_parallel_flag_with_one_teacher_for_both_batches_is_explained_not_forced():
+    r = solve_from_dicts(_par_asg(same_teacher=True), [], time_slots_raw=time_slots_raw(), working_days=DAYS,
+                         time_limit_seconds=30, rooms=make_rooms(2, 3))
+    assert r.status in ("OPTIMAL", "FEASIBLE"), r.message
+    assert any("same teacher" in c.lower() for c in r.conflicts), r.conflicts
+
+
+def test_fill_empty_slots_alternates_subjects_and_never_clashes(tt):
+    from app.services.timetable_fill import fill_empty_slots
+    grid, ts = tt
+    ctx = Ctx(DAYS, ts, [])
+    g = {c: {k: list(v) for k, v in x.items()} for c, x in grid.items()}
+    cls = sorted(g)[0]
+    # make 5 periods empty at the end of different days so there is something to fill
+    ends = []
+    for d in DAYS[:5]:
+        for s in reversed(ctx.slots):
+            c = g[cls][f"{d}_{s}"]
+            if not is_free(c) and not (len(c) > 3 and c[3] not in ("", "All", "-")):
+                g[cls][f"{d}_{s}"] = ["Free", "", "", ""]
+                ends.append((d, s))
+                break
+    res = fill_empty_slots(g, cls, [{"subject": "Reading Hour", "lectures": 3}, {"subject": "Mentoring", "lectures": 2}],
+                           DAYS, ts, [])
+    assert res["ok"] and res["filled"] >= 5 - 0, res
+    for ch in res["changed"]:
+        g[cls][ch["key"]] = ch["cell"]
+    assert not violations(g, ctx)
+    seq = [g[cls][f"{d}_{s}"][0] for d in DAYS for s in ctx.slots if g[cls][f"{d}_{s}"][0] in ("Reading Hour", "Mentoring")]
+    assert sorted(seq) == ["Mentoring"] * 2 + ["Reading Hour"] * 3
+    for d in DAYS:
+        row = [g[cls][f"{d}_{s}"][0] for s in ctx.slots]
+        for a, b in zip(row, row[1:]):
+            assert not (a == b and a in ("Reading Hour", "Mentoring"))
+
+
+def test_fill_empty_respects_teacher_availability(tt):
+    from app.services.timetable_fill import fill_empty_slots
+    grid, ts = tt
+    g = {c: {k: list(v) for k, v in x.items()} for c, x in grid.items()}
+    cls = sorted(g)[0]
+    other = sorted(g)[1]
+    busy_key = next(k for k, v in g[other].items() if not is_free(v) and v[1] and " | " not in v[1] and not k.split("_")[1].startswith("-"))
+    teacher = g[other][busy_key][1]
+    g[cls][busy_key] = ["Free", "", "", ""]
+    res = fill_empty_slots(g, cls, [{"subject": "New Course", "faculty": teacher, "lectures": 1}], DAYS, ts, [])
+    assert res["ok"]
+    assert all(c["key"] != busy_key for c in res["changed"])

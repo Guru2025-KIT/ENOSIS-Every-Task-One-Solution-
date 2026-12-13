@@ -116,7 +116,10 @@ class TimetableProvider extends ChangeNotifier {
         final batch = (m['batch'] ?? '-').toString().trim();
         final type = (m['type'] ?? 'Theory').toString().trim();
         final hours = int.tryParse((m['weekly_hours'] ?? m['weeklyHours'] ?? 3).toString()) ?? 3;
-        final jointId = (m['joint_group_id'] ?? '').toString().trim();
+        var jointId = (m['joint_group_id'] ?? '').toString().trim();
+        final parallelLab = jointId == 'PARALLEL_BATCHES';
+        if (parallelLab) jointId = '';
+        final blockMatch = RegExp(r'^\s*block\s*(\d+)\s*$', caseSensitive: false).firstMatch(batch);
         final rawCat = (m['category'] ?? '').toString().trim().toLowerCase();
 
         if (subject.isEmpty) continue;
@@ -130,6 +133,8 @@ class TimetableProvider extends ChangeNotifier {
           weeklyHours: hours,
           type: type,
           jointGroupId: jointId,
+          blockSize: blockMatch != null ? (int.tryParse(blockMatch.group(1)!) ?? 1) : 1,
+          parallelBatches: parallelLab,
         ));
 
         // Auto-classify based on category payload or subject name keywords
@@ -247,6 +252,7 @@ class TimetableProvider extends ChangeNotifier {
         jointGroupId: a.jointGroupId,
         isManual: true,
         blockSize: a.blockSize,
+        parallelBatches: a.parallelBatches,
       );
 
   /// Drops everything that was added by hand (called on refresh / new workload).
@@ -702,6 +708,7 @@ class TimetableProvider extends ChangeNotifier {
         'weeklyHours': a.weeklyHours,
         'joint_group_id': a.jointGroupId,
         'block_size': a.blockSize,
+        'parallelBatches': a.parallelBatches,
       }).toList();
 
       final timeSlotsPayload = _timeSlots.map((s) => {
@@ -971,6 +978,126 @@ class TimetableProvider extends ChangeNotifier {
     return null;
   }
 
+  // ---------------------------------------------------------------------------------------------
+  // Edit / delete / save one workload row (Workbench "Edit Subject", "Fill All Empty Slots")
+  // The row changes on screen AND in the database (hand-added temporary rows only on screen).
+  // ---------------------------------------------------------------------------------------------
+  int _indexOfAssignment(TeachingAssignment a) => _assignments.indexWhere((x) =>
+      x.facultyName == a.facultyName &&
+      x.subjectName == a.subjectName &&
+      x.className == a.className &&
+      x.type == a.type &&
+      x.batch == a.batch &&
+      x.weeklyHours == a.weeklyHours);
+
+  /// Replaces exactly one row. Returns an error text, or null when saved.
+  Future<String?> updateAssignment(TeachingAssignment original, TeachingAssignment updated) async {
+    final i = _indexOfAssignment(original);
+    if (i < 0) return 'That subject is no longer in the workload.';
+    if (!original.isManual) {
+      try {
+        final res = await ApiClient.postJson('/timetable/workload/save',
+            {'assignment': updated.toWorkloadJson(), 'original': original.toWorkloadJson()});
+        if (res.statusCode >= 300) return 'Could not save to the database (HTTP ${res.statusCode}).';
+      } catch (_) {
+        return 'Could not reach the server, nothing was changed.';
+      }
+    }
+    _assignments[i] = updated.copyWith(isManual: original.isManual);
+    notifyListeners();
+    return null;
+  }
+
+  /// Removes exactly one row (screen + database). Returns an error text, or null when removed.
+  Future<String?> deleteAssignmentRow(TeachingAssignment a) async {
+    final i = _indexOfAssignment(a);
+    if (i < 0) return 'That subject is no longer in the workload.';
+    if (!a.isManual) {
+      try {
+        final res = await ApiClient.postJson('/timetable/workload/delete', a.toWorkloadJson());
+        if (res.statusCode >= 300) return 'Could not delete from the database (HTTP ${res.statusCode}).';
+      } catch (_) {
+        return 'Could not reach the server, nothing was changed.';
+      }
+    }
+    _assignments.removeAt(i);
+    notifyListeners();
+    return null;
+  }
+
+  /// Adds a NEW permanent subject row (screen + database). Returns an error text, or null when saved.
+  Future<String?> saveNewAssignment(TeachingAssignment a) async {
+    try {
+      final res = await ApiClient.postJson('/timetable/workload/save', {'assignment': a.toWorkloadJson()});
+      if (res.statusCode >= 300) return 'Could not save to the database (HTTP ${res.statusCode}).';
+    } catch (_) {
+      return 'Could not reach the server, the subject was not saved.';
+    }
+    if (_indexOfAssignment(a) < 0) _assignments.add(a.copyWith(isManual: false));
+    notifyListeners();
+    return null;
+  }
+
+  /// Fill the empty periods of one class with the chosen subjects (checked and laid out by the server:
+  /// alternate subjects, no teacher / room double booking, locked periods untouched).
+  /// subjects: [{subject, faculty, lectures}]. Returns {error, notes, filled}.
+  Future<Map<String, dynamic>> fillEmptySlots(String className, List<Map<String, dynamic>> subjects) async {
+    final Map<String, Map<String, List<String>>> tm =
+        _generatedTimetable.containsKey(className) ? _generatedTimetable : _publishedTimetable;
+    if (!tm.containsKey(className)) return {'error': 'No timetable for $className.', 'notes': <String>[], 'filled': 0};
+    final slots = _timeSlots.isNotEmpty ? _timeSlots : (_scheduleConfig?.buildTimeSlots() ?? <TimeSlot>[]);
+    final dayList = (_scheduleConfig?.dayNames != null && _scheduleConfig!.dayNames.isNotEmpty)
+        ? sortWeekdays(_scheduleConfig!.dayNames)
+        : ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+    try {
+      final res = await ApiClient.postJson('/timetable/fill-empty', {
+        'timetable': tm,
+        'class_name': className,
+        'subjects': subjects,
+        'working_days': dayList,
+        'time_slots': slots.map((s) => {
+              'slot_number': s.lectureNumber,
+              'start_time': s.startTime,
+              'end_time': s.endTime,
+              'is_break': s.isBreak,
+              'label': s.label,
+            }).toList(),
+        'locks': _constraints.where((c) {
+          final cat = c.category.toLowerCase();
+          return cat.contains('lock') || cat.contains('fixed');
+        }).map((c) => {
+              'subjectNames': c.subjectNames,
+              'classNames': c.classNames,
+              'days': c.days,
+              'slotNumbers': c.slotNumbers,
+            }).toList(),
+        'rooms': _roomModels.where((r) => r.isActive).map((r) => {'name': r.name, 'type': r.type}).toList(),
+      });
+      if (res.statusCode != 200) return {'error': 'Server error ${res.statusCode}.', 'notes': <String>[], 'filled': 0};
+      final body = jsonDecode(res.body) as Map<String, dynamic>;
+      if (body['ok'] != true) {
+        return {'error': (body['error'] ?? 'Could not fill the empty periods.').toString(), 'notes': <String>[], 'filled': 0};
+      }
+      for (final ch in (body['changed'] as List? ?? const [])) {
+        final m = ch as Map<String, dynamic>;
+        final cls = m['class'].toString();
+        final key = m['key'].toString();
+        final cell = ((m['cell'] as List?) ?? const []).map((e) => e.toString()).toList();
+        for (final target in [_generatedTimetable, _publishedTimetable]) {
+          if (target.containsKey(cls)) target[cls]![key] = List<String>.from(cell);
+        }
+      }
+      notifyListeners();
+      return {
+        'error': null,
+        'notes': ((body['notes'] as List?) ?? const []).map((e) => e.toString()).toList(),
+        'filled': body['filled'] ?? 0,
+      };
+    } catch (e) {
+      return {'error': 'Could not reach the server. Nothing was changed.', 'notes': <String>[], 'filled': 0};
+    }
+  }
+
   /// Drag-and-drop with strict rules (checked by the server, see /timetable/move):
   /// the whole block moves (a 2-period lab or continuous lecture never splits), combined/parallel lectures move
   /// with their classes, the displaced lecture is swapped into the freed period, any other lecture that would
@@ -1206,10 +1333,11 @@ class TimetableProvider extends ChangeNotifier {
           'subjectCode': a.subjectCode,
           'className': a.className,
           'type': a.type,
-          'batch': a.batch,
+          'batch': (a.type.toLowerCase() != 'lab' && a.blockSize > 1) ? 'Block ${a.blockSize}' : a.batch,
           'weeklyHours': a.weeklyHours,
-          'joint_group_id': a.jointGroupId,
+          'joint_group_id': (a.type.toLowerCase() == 'lab' && a.parallelBatches) ? 'PARALLEL_BATCHES' : a.jointGroupId,
         'block_size': a.blockSize,
+        'parallelBatches': a.parallelBatches,
         }).toList(),
       };
       final response = await ApiClient.postJson('/timetable/publish', payload, timeoutSeconds: 15);

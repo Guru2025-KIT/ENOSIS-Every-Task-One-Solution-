@@ -90,14 +90,16 @@ def test_parallel_group_runs_in_one_slot_in_separate_rooms():
             assert len(parts) == len(set(parts)) == 3
 
 
-def test_impossible_locks_still_generate_and_name_the_moved_ones():
+def test_impossible_locks_are_reported_by_name_and_nothing_is_moved():
     asg = [{"faculty": f"Dr. T{i}", "subject": f"Sub {i}", "className": "C-A", "type": "Theory", "batch": "-",
             "weeklyHours": 6} for i in range(6)]          # 36 periods = the whole week
     cons = [{"id": "l1", "category": "Fixed Slot | Locked (Old Honours)", "intent": "fixed", "subjectNames": ["Old Honours"],
              "classNames": ["C-A"], "days": ["Monday"], "slotNumbers": [1]}]
     out = solve_from_dicts(asg, cons, time_slots_raw=time_slots_raw(), working_days=DAYS, time_limit_seconds=30,
                            rooms=make_rooms(2, 1))
-    assert out.status in ("OPTIMAL", "FEASIBLE"), out.conflicts
+    # strict locking: the week is already full, so the extra lock is reported instead of being moved or dropped
+    assert out.status == "INFEASIBLE", out.conflicts
+    assert out.conflicts and not out.timetable
 
 
 def test_locked_slot_is_kept_exactly_in_the_result():
@@ -109,3 +111,100 @@ def test_locked_slot_is_kept_exactly_in_the_result():
                            rooms=make_rooms(2, 1))
     assert out.status in ("OPTIMAL", "FEASIBLE")
     assert "Sub A" in str(out.detailed_timetable["C-A"]["Thursday_4"])
+
+
+def test_continuous_theory_block_is_one_consecutive_lecture():
+    """block_size = N consecutive periods form one lecture; works for any subject (nothing is subject-specific)."""
+    asg = [{"faculty": "Dr. A", "subject": "Sub A", "className": "C-A", "type": "Theory", "batch": "-", "weeklyHours": 4, "blockSize": 2},
+           {"faculty": "Dr. B", "subject": "Sub B", "className": "C-A", "type": "Theory", "batch": "-", "weeklyHours": 3},
+           {"faculty": "Dr. C", "subject": "Sub C", "className": "C-A", "type": "Theory", "batch": "-", "weeklyHours": 3, "blockSize": 3}]
+    out = solve_from_dicts(asg, [], time_slots_raw=time_slots_raw(), working_days=DAYS, time_limit_seconds=20,
+                           rooms=make_rooms(2, 1))
+    assert out.status in ("OPTIMAL", "FEASIBLE"), out.conflicts
+    grid = out.detailed_timetable["C-A"]
+    for sub, size in (("Sub A", 2), ("Sub C", 3)):
+        per_day = {}
+        for k, cell in grid.items():
+            if sub in str(cell):
+                d, n = k.rsplit("_", 1)
+                per_day.setdefault(d, []).append(int(n))
+        runs = sorted(len(v) for v in per_day.values())
+        assert all(r >= size for r in runs), (sub, per_day)
+
+
+def test_two_clashing_locks_are_reported_naming_both_and_nothing_is_moved():
+    asg = [{"faculty": "Dr. X", "subject": "Sub One", "className": "C-A", "type": "Theory", "batch": "-", "weeklyHours": 3},
+           {"faculty": "Dr. X", "subject": "Sub Two", "className": "C-B", "type": "Theory", "batch": "-", "weeklyHours": 3}]
+    def lock(i, sub, cls):
+        return {"id": f"k{i}", "category": "Fixed Slot | Locked", "intent": "fixed", "facultyNames": ["Dr. X"],
+                "subjectNames": [sub], "classNames": [cls], "days": ["Tuesday"], "slotNumbers": [2]}
+    out = solve_from_dicts(asg, [lock(1, "Sub One", "C-A"), lock(2, "Sub Two", "C-B")], time_slots_raw=time_slots_raw(),
+                           working_days=DAYS, time_limit_seconds=20, rooms=make_rooms(2, 1))
+    assert out.status == "INFEASIBLE"
+    msg = " ".join(out.conflicts)
+    assert "Sub One" in msg and "Sub Two" in msg and "Tuesday" in msg and "Dr. X" in msg
+
+
+def test_division_balance_note_names_the_missing_subject():
+    from app.services.workload_template import division_balance_notes
+    rows = [{"className": c, "subjectName": s, "type": "Theory"} for c in ("SY-X-A", "SY-X-B", "SY-X-C") for s in ("Maths", "Physics")]
+    rows = [r for r in rows if not (r["className"] == "SY-X-C" and r["subjectName"] == "Physics")]
+    notes = division_balance_notes(rows)
+    assert len(notes) == 1 and "SY-X-C" in notes[0] and "Physics" in notes[0]
+
+
+def test_block_in_sheet_survives_as_batch_text_and_is_scheduled_as_a_block():
+    res = _wb(regular=[("C-A", "Sub", "S1", "Dr. A", 4, 2)])
+    a = res["assignments"][0]
+    assert a["batch"] == "Block 2" and a["blockSize"] == 2
+    row = {k: a[k] for k in ("facultyName", "subjectName", "className", "type", "batch", "weeklyHours")}
+    asg = [{"faculty": row["facultyName"], "subject": row["subjectName"], "className": row["className"], "type": "Theory",
+            "batch": row["batch"], "weeklyHours": row["weeklyHours"]}]     # blockSize deliberately missing: only batch text
+    out = solve_from_dicts(asg, [], time_slots_raw=time_slots_raw(), working_days=DAYS, time_limit_seconds=15, rooms=make_rooms(2, 1))
+    grid = out.detailed_timetable["C-A"]
+    days = {}
+    for k, c in grid.items():
+        if "Sub" in str(c):
+            d, n = k.rsplit("_", 1); days.setdefault(d, []).append(int(n))
+    assert all(len(v) == 2 and v[1] - v[0] == 1 for v in days.values()), days
+
+
+def test_parallel_batches_column_is_read_and_does_not_confuse_the_batch_column():
+    wb = build_workbook({LABS: [["C-A", "Project Lab", "P1", "Batch 1", "Dr. A", 2, "Yes"],
+                                ["C-A", "Project Lab", "P1", "Batch 2", "Dr. B", 2, "Yes"],
+                                ["C-A", "Other Lab", "O1", "Batch 1", "Dr. C", 2, ""]]})
+    res = parse_workbook(wb)
+    labs = {(a["subjectName"], a["batch"]): a for a in res["assignments"]}
+    assert labs[("Project Lab", "Batch 1")]["parallelBatches"] is True
+    assert labs[("Project Lab", "Batch 2")]["parallelBatches"] is True
+    assert "parallelBatches" not in labs[("Other Lab", "Batch 1")]
+    assert labs[("Project Lab", "Batch 2")]["batch"] == "Batch 2"
+
+
+def test_lock_on_a_subject_without_faculty_binds_to_it_whatever_the_placeholder():
+    """'-', '.', 'TBA' or blank on either side means 'no teacher': the lock must attach to the subject, not become an extra session."""
+    for placeholder_sheet, placeholder_lock in (("", "-"), ("TBA", "."), (".", "-"), ("-", "-")):
+        asg = [{"faculty": f"Dr. T{i}", "subject": f"Core {i}", "className": "C-A", "type": "Theory", "batch": "-", "weeklyHours": 5}
+               for i in range(5)]
+        asg.append({"faculty": placeholder_sheet, "subject": "Open Elective", "className": "C-A", "type": "Theory", "batch": "-", "weeklyHours": 2})
+        cons = [{"id": "l", "category": "Fixed Slot | Locked", "intent": "fixed", "facultyNames": [placeholder_lock],
+                 "subjectNames": ["Open Elective"], "classNames": ["C-A"], "days": ["Friday"], "slotNumbers": [4]}]
+        out = solve_from_dicts(asg, cons, time_slots_raw=time_slots_raw(), working_days=DAYS, time_limit_seconds=30,
+                               rooms=make_rooms(2, 1))
+        assert out.status in ("OPTIMAL", "FEASIBLE"), (placeholder_sheet, placeholder_lock, out.conflicts)
+        assert "Open Elective" in str(out.detailed_timetable["C-A"]["Friday_4"])
+        assert not any("NOT in the workload" in c for c in out.conflicts), out.conflicts
+
+
+def test_institutional_elective_without_teacher_is_one_lecture_for_all_divisions():
+    """OE with 'no teacher' written differently per division ('-', 'TBA', '.', blank) is still ONE lecture for the cohort."""
+    asg = []
+    for c, ph in (("TY-A", "-"), ("TY-B", "TBA"), ("TY-C", "")):
+        asg += [{"faculty": f"Dr. {c}{i}", "subject": f"Core {i}", "className": c, "type": "Theory", "batch": "-", "weeklyHours": 5}
+                for i in range(5)]
+        asg.append({"faculty": ph, "subject": "OE - II", "className": c, "type": "Theory", "batch": "-", "weeklyHours": 3})
+    out = solve_from_dicts(asg, [], time_slots_raw=time_slots_raw(), working_days=DAYS, time_limit_seconds=40,
+                           rooms=make_rooms(5, 2))
+    assert out.status in ("OPTIMAL", "FEASIBLE"), out.conflicts
+    when = {c: {k for k, v in g.items() if "OE - II" in str(v)} for c, g in out.detailed_timetable.items()}
+    assert len(when["TY-A"]) == 3 and when["TY-A"] == when["TY-B"] == when["TY-C"], when

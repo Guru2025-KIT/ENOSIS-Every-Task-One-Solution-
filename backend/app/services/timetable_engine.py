@@ -30,7 +30,8 @@ Model (all HARD unless noted)
 """
 from __future__ import annotations
 
-ENGINE_VERSION = "r13"
+STRICT_LOCKS = True      # a locked session is NEVER moved: if the locks cannot all hold, the clash is reported instead
+ENGINE_VERSION = "r14"
 from app.services.timetable_audit import UNASSIGNED_ROOM
 
 import math
@@ -176,7 +177,7 @@ class TimetableEngine:
         # ---- locks are always tried strictly first. Only if they make the timetable impossible, keep as many
         # as can be kept (never fewer than needed) and generate anyway, naming the few that had to give way ----
         released_locks: List[str] = []
-        if (res is None or res["status"] not in ("OPTIMAL", "FEASIBLE")) and fixed_map:
+        if STRICT_LOCKS is False and (res is None or res["status"] not in ("OPTIMAL", "FEASIBLE")) and fixed_map:
             res_soft = self._solve_with_soft_locks(sessions, soft_cons, fixed_map, days, total, t0)
             if res_soft is not None:
                 res, options, released_locks = res_soft
@@ -195,7 +196,7 @@ class TimetableEngine:
             grouped: Dict[str, int] = defaultdict(int)
             for u in unplaced:
                 grouped[u.split(" (faculty")[0].split("h of ", 1)[-1]] += int(u.split("h of")[0] or 1)
-            notes = list(causes)
+            notes = list(causes) + self._standalone_lock_note(sessions)
             if not causes and unplaced:
                 notes.append("Most constrained sessions the solver could not fit (a hint, not an exhaustive list):")
                 notes += [f"  {k}: {v}h unplaced" for k, v in sorted(grouped.items(), key=lambda kv: -kv[1])[:12]]
@@ -267,7 +268,7 @@ class TimetableEngine:
                f"(faculty, rooms, classes, breaks). [engine {ENGINE_VERSION}; {len(self.real_class)} classrooms, {len(self.real_lab)} labs]")
         return SolverResult(
             status=res["status"], solve_time_seconds=round(time.monotonic() - t0, 3),
-            timetable=tt, detailed_timetable=dt, conflicts=list(rel_notes) + room_notes + self._standalone_lock_note(sessions) + self._released_note(released_locks) + self._balance_notes(), message=msg,
+            timetable=tt, detailed_timetable=dt, conflicts=list(rel_notes) + room_notes + list(getattr(S, 'parallel_notes', [])) + self._standalone_lock_note(sessions) + self._released_note(released_locks) + self._balance_notes(), message=msg,
         )
 
     # ------------------------------------------------------------------ #
@@ -276,6 +277,13 @@ class TimetableEngine:
     def _strict_match(self, pattern: str, target: str) -> bool:
         p, t = canon_person(pattern) or pattern.lower().strip(), canon_person(target) or target.lower().strip()
         return bool(p and t and (p == t or p in t or t in p))
+
+    def _fac_match(self, pattern: str, target: str) -> bool:
+        """Teacher of a lock vs teacher of a session. 'No teacher' placeholders ('-', '.', 'TBA', blank ...) on
+        either side match anything, so a lock on a subject that has no faculty always binds to that subject."""
+        if is_unassigned(pattern) or is_unassigned(target):
+            return True
+        return self._strict_match(pattern, target)
 
     @staticmethod
     def _name_tokens(name: str) -> List[str]:
@@ -345,7 +353,7 @@ class TimetableEngine:
                 return False
             if a.class_names and not any(S._class_match(cn, cl) for cn in a.class_names for cl in s.classes):
                 return False
-            if a.faculty_names and not any(self._strict_match(fn, fp) for fn in a.faculty_names for fp in s.faculty.split("|")):
+            if a.faculty_names and not any(self._fac_match(fn, fp) for fn in a.faculty_names for fp in (s.faculty.split("|") or [""])):
                 return False
             return bool(a.subject_names)
 
@@ -710,8 +718,8 @@ class TimetableEngine:
                 x = by_id.get(sid)
                 if x is None or x is u:
                     continue
-                shares_fac = bool({canon_person(p) for p in x.faculty.split("|") if p.strip()} &
-                                  {canon_person(p) for p in u.faculty.split("|") if p.strip()})
+                shares_fac = bool({canon_person(p) for p in x.faculty.split("|") if p.strip() and not is_unassigned(p)} &
+                                  {canon_person(p) for p in u.faculty.split("|") if p.strip() and not is_unassigned(p)})
                 shares_cls = bool(set(x.classes) & set(u.classes))
                 if shares_fac or shares_cls:
                     related.append((x, sid, "same faculty" if shares_fac else "same division"))
@@ -727,7 +735,7 @@ class TimetableEngine:
                 seen.add(msg)
                 out.append(msg)
         if out:
-            out = out[:12] + ["SUGGESTIONS: (1) unlock or move one of the locked slots listed above; (2) if a teacher is shown in two "
+            out = out[:6] + ["SUGGESTIONS: (1) unlock or move one of the locked slots listed above; (2) if a teacher is shown in two "
                               "places, give one subject another teacher in the workload sheet; (3) reduce the weekly hours of the "
                               "listed subjects or add periods/days; then generate again. Locks are never dropped silently."]
         return out
@@ -1136,7 +1144,7 @@ class TimetableEngine:
         has = False
         if con.faculty_names:
             has = True
-            if not any(self._strict_match(fn, fp) for fn in con.faculty_names for fp in sess.faculty.split("|")):
+            if not any(self._fac_match(fn, fp) for fn in con.faculty_names for fp in (sess.faculty.split("|") or [""])):
                 return False
         if con.subject_names:
             has = True
@@ -1315,7 +1323,8 @@ class TimetableEngine:
         if pair_labs:
             by_cls: Dict[str, Dict[str, List[int]]] = defaultdict(lambda: defaultdict(list))
             for i, s_ in enumerate(sessions):
-                if s_.type == "Lab" and s_.batch not in ("-", "All", "") and len(s_.classes) == 1 and options[i]:
+                if s_.type == "Lab" and s_.batch not in ("-", "All", "") and len(s_.classes) == 1 and options[i] \
+                        and not getattr(s_, "par_key", ""):
                     by_cls[s_.classes[0]][s_.batch].append(i)
             for c, bm in by_cls.items():
                 if len(bm) != 2:
@@ -1364,6 +1373,25 @@ class TimetableEngine:
                                     _en(model.Add(la == 0))
                                 else:
                                     _en(model.Add(lb == 0))
+
+        # ---- labs flagged "both batches in parallel": the two batch sessions of a course start TOGETHER (hard, always) ----
+        par_groups: Dict[str, List[int]] = defaultdict(list)
+        for i, s_ in enumerate(sessions):
+            if getattr(s_, "par_key", "") and options[i]:
+                par_groups[s_.par_key].append(i)
+        for key, idxs in par_groups.items():
+            if len(idxs) != 2:
+                continue
+            a, b = idxs
+            ka = {(o.day, o.slots[0]): j for j, o in enumerate(options[a])}
+            kb = {(o.day, o.slots[0]): j for j, o in enumerate(options[b])}
+            for k_ in set(ka) | set(kb):
+                if k_ in ka and k_ in kb:
+                    model.Add(X[a][ka[k_]] == X[b][kb[k_]])
+                elif k_ in ka:
+                    model.Add(X[a][ka[k_]] == 0)
+                else:
+                    model.Add(X[b][kb[k_]] == 0)
 
         # ---- same theory subject: at most ceil(n/days) per class-day ----
         grp: Dict[Tuple[str, str], List[int]] = defaultdict(list)

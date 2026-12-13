@@ -39,6 +39,8 @@ class Assignment:
     weekly_hours: int = 3
     subject_code: str = ""
     joint_group_id: Optional[str] = None
+    parallel_batches: bool = False   # lab only: Batch 1 and Batch 2 of this course run at the SAME time (different labs)
+    par_key: str = ""                # set by the batch layout: pairs the two sessions that must start together
     block_size: int = 1          # theory only: this many consecutive periods form ONE lecture (e.g. 2 = a 2-hour block)
 
 
@@ -75,6 +77,7 @@ class SolverSession:
     duration: int      # consecutive teaching slots required
     session_index: int
     joint_group_id: Optional[str] = None
+    par_key: str = ""   # labs: sessions sharing a key (the two batches of a parallel lab) start together
 
 
 @dataclass
@@ -119,6 +122,7 @@ class TimetableCpSatSolver:
     ):
         self.class_strengths = class_strengths or {}
         # optional explicit class -> home classroom map (otherwise derived from capacity)
+        self.parallel_notes: List[str] = []
         self.lab_groups_hint = {str(k): int(v) for k, v in (lab_groups or {}).items() if k and v}
         self.home_rooms_hint = {str(k): str(v) for k, v in (home_rooms or {}).items() if k and v}
         self.assignments = assignments
@@ -209,6 +213,11 @@ class TimetableCpSatSolver:
 
     def _normalize(self, text: str) -> str:
         return text.strip().lower()
+
+    def _fac_key(self, faculty: str) -> str:
+        """Teacher identity for grouping; every 'no teacher' placeholder ('-', '.', 'TBA', blank ...) is the same key."""
+        from app.services.timetable_audit import is_unassigned
+        return "" if is_unassigned(faculty or "") else self._normalize(faculty)
 
     def _parse_time_to_minutes(self, time_str: str) -> Optional[int]:
         if not time_str or not time_str.strip():
@@ -577,6 +586,11 @@ class TimetableCpSatSolver:
                 and all((a.batch or "").strip().lower() not in blank for a in v)
                 for v in courses.values()) and len(labels) >= 2
             for blocks in courses.values():
+                if any(a.parallel_batches for a in blocks):
+                    pl = self._parallel_course(cls, blocks, names, nat)
+                    if pl is not None:
+                        out.extend(pl)
+                        continue
                 if len(blocks) == 1 and (blocks[0].batch or "").strip().lower() in blank:
                     out.append(blocks[0])            # whole-class lab, nothing to spread
                     continue
@@ -602,6 +616,70 @@ class TimetableCpSatSolver:
                             facs.append(a.faculty.strip())
                     out.append(replace(grp[0], batch=label, faculty=" | ".join(facs),
                                        weekly_hours=max(a.weekly_hours for a in grp)))
+        return out
+
+    def _parallel_course(self, cls: str, blocks: List[Assignment], names: List[str], nat) -> Optional[List[Assignment]]:
+        """A lab course flagged 'both batches in parallel': one session per weekly block for EACH of the two batches,
+        each pair tied together (same day + start, different lab rooms, different teachers). Returns None (and leaves a
+        note) when the data cannot support it, so the course is laid out the normal way instead."""
+        from dataclasses import replace
+        blank = ("", "-", "all")
+        two = list(names[:2])
+        while len(two) < 2:
+            two.append(f"Batch {len(two) + 1}")
+        two.sort(key=nat)
+        subj = blocks[0].subject
+        labelled = all((a.batch or "").strip().lower() not in blank for a in blocks)
+        per: Dict[str, List[Assignment]] = {two[0]: [], two[1]: []}
+        if labelled and len({a.batch.strip() for a in blocks}) >= 2:
+            labs = sorted({a.batch.strip() for a in blocks}, key=nat)
+            for a in blocks:
+                per[two[labs.index(a.batch.strip()) % 2]].append(a)
+        else:
+            order: List[str] = []
+            for a in blocks:
+                k = self._normalize(a.faculty)
+                if k not in order:
+                    order.append(k)
+            half = (len(order) + 1) // 2
+            for a in blocks:
+                per[two[0 if order.index(self._normalize(a.faculty)) < half else 1]].append(a)
+        if not per[two[0]] or not per[two[1]]:
+            self.parallel_notes.append(f"'{subj}' ({cls}) needs two different teachers (one per batch) to run both batches at the same time; "
+                                       f"only one is given, so the batches follow each other.")
+            return None
+        fac0 = {self._normalize(a.faculty) for a in per[two[0]]}
+        fac1 = {self._normalize(a.faculty) for a in per[two[1]]}
+        if fac0 & fac1:
+            self.parallel_notes.append(f"'{subj}' ({cls}): the same teacher is given to both batches, so they cannot run at the same time. "
+                                       f"Give each batch its own teacher.")
+            return None
+        lay: Dict[str, List[Assignment]] = {}
+        for lab in two:
+            by_fac: Dict[str, List[Assignment]] = {}
+            for a in per[lab]:
+                by_fac.setdefault(self._normalize(a.faculty), []).append(a)
+            slots: Dict[int, List[Assignment]] = defaultdict(list)
+            for fb in by_fac.values():
+                for gi, a in enumerate(fb):
+                    slots[gi].append(a)
+            res = []
+            for gi in sorted(slots):
+                grp = slots[gi]
+                facs, seen = [], set()
+                for a in grp:
+                    k = self._normalize(a.faculty)
+                    if k not in seen:
+                        seen.add(k)
+                        facs.append(a.faculty.strip())
+                res.append(replace(grp[0], batch=lab, faculty=" | ".join(facs), weekly_hours=max(a.weekly_hours for a in grp)))
+            lay[lab] = res
+        n = min(len(lay[two[0]]), len(lay[two[1]]))
+        out: List[Assignment] = []
+        for lab in two:
+            for gi, a in enumerate(lay[lab]):
+                out.append(replace(a, par_key=(f"{cls}|{self._normalize(subj)}|{gi}" if gi < n and
+                                               lay[two[0]][gi].weekly_hours == lay[two[1]][gi].weekly_hours else "")))
         return out
 
     @staticmethod
@@ -705,12 +783,13 @@ class TimetableCpSatSolver:
 
                     # 3. Same elective, same teacher, several divisions of one cohort => ONE combined lecture
                     #    (a teacher cannot be in two rooms; an elective is attended by the cohort together)
+                    # ("no teacher" placeholders - '-', '.', 'TBA', blank - all count as the same: no teacher)
                     twins = [x for x in cohort_family_baskets.get((cohort, family), [])
                              if self._normalize(x.subject) == self._normalize(a.subject)
-                             and self._normalize(x.faculty) == self._normalize(a.faculty)
+                             and self._fac_key(x.faculty) == self._fac_key(a.faculty)
                              and x.class_name != a.class_name]
                     if twins and not a.joint_group_id:
-                        joint_theory[f"elec_{cohort.lower()}_{family.lower()}_{self._normalize(a.subject)}_{self._normalize(a.faculty)}"].append(a)
+                        joint_theory[f"elec_{cohort.lower()}_{family.lower()}_{self._normalize(a.subject)}_{self._fac_key(a.faculty)}"].append(a)
                         continue
 
                 # Merge into joint theory if explicitly tagged or part of combined_groups with matching subject+faculty
@@ -831,6 +910,7 @@ class TimetableCpSatSolver:
                     classes=[a.class_name],
                     duration=size,
                     session_index=b,
+                    par_key=(f"{a.par_key}|{b}" if a.par_key else ""),
                 ))
 
         return sessions
@@ -1887,7 +1967,9 @@ def solve_from_dicts(
             weekly_hours=int(a.get("weeklyHours") or a.get("weekly_hours", 3)),
             subject_code=a.get("subjectCode") or a.get("subject_code", ""),
             joint_group_id=a.get("joint_group_id"),
-            block_size=max(1, int(a.get("blockSize") or a.get("block_size") or 1)),
+            parallel_batches=str(a.get("parallelBatches", a.get("parallel_batches", False))).strip().lower() in ("true", "1", "yes"),
+            block_size=max(1, int(a.get("blockSize") or a.get("block_size")
+                                  or (re.match(r"^\s*block\s*(\d+)\s*$", str(a.get("batch") or ""), re.I) or [0, 1])[1] or 1)),
         ) for a in assignments_raw
     ]
     constraints = [

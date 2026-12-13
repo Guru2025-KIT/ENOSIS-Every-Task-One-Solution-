@@ -586,7 +586,7 @@ def build_page_model(grid: Dict[str, List[str]], days: List[str], time_slots: Li
             span = 1
             sig = _sig(items)
             is_lab = any(i["batch"] for i in items)
-            while is_lab and c + span < len(cols) and not cols[c + span]["is_break"] \
+            while c + span < len(cols) and not cols[c + span]["is_break"] \
                     and _sig(parse_cell(grid.get(f"{day}_{cols[c + span]['slot']}"))) == sig:
                 span += 1
             combined = any((day, col["slot"], i["subject"], i["faculty"]) in combined_keys for i in items)

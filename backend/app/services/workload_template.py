@@ -33,7 +33,7 @@ README = "Read Me"
 HEAD = {
     REGULAR: ["Class", "Course Name", "Course Code", "Faculty", "Theory Hours / week", "Continuous Periods (optional)"],
     PARALLEL: ["Group", "Class", "Course Name", "Course Code", "Faculty", "Theory Hours / week", "Continuous Periods (optional)"],
-    LABS: ["Class", "Lab Name", "Course Code", "Batch", "Faculty", "Hours per batch / week"],
+    LABS: ["Class", "Lab Name", "Course Code", "Batch", "Faculty", "Hours per batch / week", "Parallel Batches (Yes/No, optional)"],
 }
 
 _TITLES = re.compile(r"\b(dr|mr|mrs|ms|miss|prof|professor|shri|smt)\b\.?", re.I)
@@ -104,6 +104,8 @@ def build_workbook(rows: Dict[str, List[List[Any]]] | None = None, review: List[
         "   One row per batch: Class + Lab + Batch + Faculty.  Hours = length of one lab session (2 = two consecutive periods).",
         "   Give the SAME lab to Batch 1 and Batch 2 with different faculty if you want two teachers, or the same faculty",
         "   if one teacher takes both batches (they then run on different days).",
+        "   PARALLEL BATCHES (optional): write Yes on the rows of a lab (e.g. a mini project) whose Batch 1 and Batch 2 must run at the SAME",
+        "   time in different labs. This needs one teacher per batch; both batches must have the same hours.",
         "",
         "Rules: no duplicate rows; write a faculty name the same way every time; project phase / internships are not scheduled.",
     ]
@@ -166,7 +168,9 @@ def _header(ws) -> Tuple[int, Dict[str, int]]:
         for c, t in cells.items():
             if not t:
                 continue
-            if "faculty" in t or t == "teacher":
+            if "parallel" in t and "batch" in t:
+                cols.setdefault("par", c)
+            elif "faculty" in t or t == "teacher":
                 cols.setdefault("faculty", c)
             elif t.startswith("class") or "division" in t:
                 cols.setdefault("class", c)
@@ -241,7 +245,8 @@ def parse_workbook(data: bytes) -> Dict[str, Any]:
                         continue
                     seen.add(key)
                     out.append(dict(facultyName=fac, subjectName=course, subjectCode=code, className=cl, batch=batch,
-                                    weeklyHours=hours, type="Lab", jointGroupId=""))
+                                    weeklyHours=hours, type="Lab", jointGroupId="",
+                                    **({"parallelBatches": True} if str(g("par")).strip().lower() in ("yes", "y", "true", "1") else {})))
                     counts[LABS] += 1
             else:
                 if kind == PARALLEL:
@@ -262,7 +267,9 @@ def parse_workbook(data: bytes) -> Dict[str, Any]:
                         owner = theory_owner.setdefault((cl, course.lower()), person_key(fac))
                         if owner != person_key(fac):
                             warnings.append(f"{where}: {cl} / {course} already has another faculty - two teachers for one lecture would be scheduled twice.")
-                    out.append(dict(facultyName=fac, subjectName=course, subjectCode=code, className=cl, batch="-",
+                    # the block length travels in the (otherwise unused) theory batch field, so it survives saving to the database
+                    out.append(dict(facultyName=fac, subjectName=course, subjectCode=code, className=cl,
+                                    batch=(f"Block {block}" if block > 1 else "-"),
                                     weeklyHours=hours, type="Theory", jointGroupId=joint, **({"blockSize": block} if block > 1 else {})))
                     counts[kind] += 1
     if found:
