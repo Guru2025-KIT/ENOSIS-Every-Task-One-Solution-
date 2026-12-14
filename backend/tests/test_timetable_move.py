@@ -303,3 +303,47 @@ def test_parallel_flag_with_three_batches_puts_all_three_at_the_same_time():
         parts = [p.strip() for p in v[0].split(" | ")]
         assert parts.count("Mini Project") == 3, (k, v)
         assert len({x.strip() for x in v[2].split(" | ")}) == 3, (k, v)
+
+
+def _uneven_batches_asg():
+    """Four classes, none of them the 'easy' shape: C0/C1 have a different number of labs per batch, C2 shares one
+    teacher between both batches' labs, C3 is the plain case."""
+    asg = []
+    for ci in range(4):
+        c = f"U{ci}"
+        for i in range(3):
+            asg.append({"faculty": f"Dr. T{ci}{i}", "subject": f"Theory {ci}{i}", "className": c, "type": "Theory", "batch": "-", "weeklyHours": 4})
+        labs = {1: ["Alpha", "Beta", "Gamma"], 2: ["Alpha", "Beta"]} if ci < 2 else {1: ["Alpha", "Beta"], 2: ["Alpha", "Beta"]}
+        for b, names in labs.items():
+            for n in names:
+                fac = f"Dr. Shared{ci}" if ci == 2 and n == "Alpha" else f"Dr. L{ci}{b}{n}"
+                asg.append({"faculty": fac, "subject": f"{n} Lab", "className": c, "type": "Lab", "batch": f"Batch {b}", "weeklyHours": 2})
+    return asg
+
+
+def test_every_class_with_batches_runs_them_in_parallel_even_when_loads_are_uneven():
+    r = solve_from_dicts(_uneven_batches_asg(), [], time_slots_raw=time_slots_raw(), working_days=DAYS, time_limit_seconds=80,
+                         rooms=make_rooms(5, 8))
+    assert r.status in ("OPTIMAL", "FEASIBLE"), (r.message, r.conflicts)
+    for ci in range(4):
+        c = f"U{ci}"
+        solo = 0
+        for k, v in r.timetable[c].items():
+            parts = [p.strip() for p in v[0].split(" | ")]
+            labs_ = [p for p in parts if p.endswith(" Lab")]
+            if labs_ and len(labs_) < 2:
+                solo += 1
+        # the only periods allowed to run a single batch are the surplus lab periods of the heavier batch
+        allowed = 2 if ci < 2 else 0
+        assert solo <= allowed, (c, solo)
+
+
+def test_three_batches_with_any_batch_naming_run_three_labs_at_once():
+    asg = _three_batch_asg()
+    for a in asg:
+        if a["type"] == "Lab":
+            a["batch"] = {"Batch 1": "A1", "Batch 2": "A2", "Batch 3": "A3"}[a["batch"]]
+    r = solve_from_dicts(asg, [], time_slots_raw=time_slots_raw(), working_days=DAYS, time_limit_seconds=60, rooms=make_rooms(2, 5))
+    assert r.status in ("OPTIMAL", "FEASIBLE"), (r.message, r.conflicts)
+    most = max(len([p for p in v[0].split(" | ") if p.strip().startswith(("Lab ", "Mini"))]) for v in r.timetable["C-A"].values())
+    assert most == 3, most

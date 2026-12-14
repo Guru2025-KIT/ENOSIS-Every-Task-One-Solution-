@@ -570,8 +570,9 @@ class TimetableCpSatSolver:
             mode = sorted(per_fac.items(), key=lambda kv: (-kv[1], -kv[0]))[0][0] if per_fac else 1
             # a class has AT MOST two batch groups unless lab_groups says otherwise (Batch 1 / Batch 2
             # run two labs in parallel and swap them on other days)
-            generic = [l_ for l_ in labels if re.match(r"^\s*batch\s*\d+\s*$", l_, re.I)]
-            if len(generic) >= 3 and len(generic) == len(labels):
+            # 3+ batch labels of ANY naming (Batch 1..N, A1..A3, B1..B3, G1..) mean the class really has that many groups
+            generic = list(labels)
+            if len(generic) >= 3:
                 # the data itself names 3+ batches ("Batch 1".."Batch N"): the class really has that many batch groups
                 groups = int(hint.get(cls, 0) or 0) or min(len(labels), 6)
             else:

@@ -1235,6 +1235,33 @@ class TimetableEngine:
     # ------------------------------------------------------------------ #
     # CP-SAT                                                               #
     # ------------------------------------------------------------------ #
+    @staticmethod
+    def _best_effort_pairs(lists, ok):
+        """Maximum matching between the first batch's sessions and every other batch's sessions.
+        Pass 1 only pairs different lab courses (so the batches do different labs at the same time); pass 2 allows the
+        same course (different teachers). Returns [(a, b), ...] of session indexes that must start together."""
+        base = lists[0]
+        out = []
+        for other in lists[1:]:
+            match: Dict[int, int] = {}                     # other-session -> base-session
+
+            def aug(a, seen, diff):
+                for b in other:
+                    if b in seen or not ok(a, b, diff):
+                        continue
+                    seen.add(b)
+                    if b not in match or aug(match[b], seen, diff):
+                        match[b] = a
+                        return True
+                return False
+            for diff in (True, False):
+                for a in base:
+                    if a in match.values():
+                        continue
+                    aug(a, set(), diff)
+            out += [(a, b) for b, a in match.items()]
+        return out
+
     def _solve(self, sessions, options_all, days, *, require_all, strict_soft, time_limit, optimize=True, hint=None, hard_gaps=False, pair_labs=False,
                soft_locks=None, min_keep=0, lock_weights=None):
         S = self.S
@@ -1305,7 +1332,7 @@ class TimetableEngine:
         # ... unless the class really has more batches ("Batch 1..Batch N"): then N labs may run at the same time
         n_batches: Dict[str, Set[str]] = defaultdict(set)
         for s_ in sessions:
-            if s_.type == "Lab" and _GENERIC_BATCH.match(s_.batch or ""):
+            if s_.type == "Lab" and (s_.batch or "").strip().lower() not in ("", "-", "all"):
                 for c_ in s_.classes:
                     n_batches[c_].add(s_.batch.strip().lower())
         per_slot: Dict[Tuple[str, str, int], List] = defaultdict(list)
@@ -1341,7 +1368,8 @@ class TimetableEngine:
                     continue
                 lists = [sorted(v, key=lambda i: (sessions[i].subject, len(options[i][0].slots))) for _, v in sorted(bm.items())]
                 n_ = len(lists[0])
-                if n_ < 1 or any(len(l_) != n_ for l_ in lists):
+                equal_ = n_ >= 1 and all(len(l_) == n_ for l_ in lists)
+                if n_ < 1 and not any(lists):
                     continue
                 def _fs(i):
                     return {f.strip().lower() for f in sessions[i].faculty.replace("&", "|").split("|") if f.strip()}
@@ -1351,7 +1379,9 @@ class TimetableEngine:
                             and (not diff or sessions[a].subject != sessions[b].subject))
                 prs = None
                 import itertools
-                if len(lists) == 2:
+                if not equal_:
+                    pass                                     # unequal batch loads: matched pair by pair below
+                elif len(lists) == 2:
                     ba, bb = lists
                     if n_ <= 7:
                         shifts = [tuple((k + sh) % n_ for k in range(n_)) for sh in range(1, n_)] if n_ > 1 else []
@@ -1376,6 +1406,11 @@ class TimetableEngine:
                                 break
                         if prs:
                             break
+                if not prs:
+                    # No perfect rotation exists (different lab counts per batch, a teacher shared by both batches,
+                    # more than 7 labs ...): still pair as many batch sessions as can legally run together, so EVERY
+                    # class with batches gets parallel labs wherever it is possible, not only the "easy" classes.
+                    prs = self._best_effort_pairs(lists, _ok)
                 if prs and (pair_labs is True or c in pair_labs):
                     if True:
                         pv = None
@@ -1523,15 +1558,16 @@ class TimetableEngine:
             cls_batches: Dict[str, set] = defaultdict(set)
             for (c, b) in load:
                 cls_batches[c].add(b)
-            paired = {c: sorted(bs) for c, bs in cls_batches.items() if len(bs) == 2}
+            paired = {c: sorted(bs) for c, bs in cls_batches.items() if len(bs) >= 2}
             for (c, d, sl), bm in lab_slot_b.items():
                 if c in paired:
-                    a, b = paired[c]
-                    u = model.NewBoolVar(f"unpaired{k}")
-                    k += 1
-                    model.Add(sum(bm.get(a, [])) - sum(bm.get(b, [])) <= u)
-                    model.Add(sum(bm.get(b, [])) - sum(bm.get(a, [])) <= u)
-                    pen.append(u * W_UNPAIRED_LAB)
+                    a = paired[c][0]
+                    for b in paired[c][1:]:
+                        u = model.NewBoolVar(f"unpaired{k}")
+                        k += 1
+                        model.Add(sum(bm.get(a, [])) - sum(bm.get(b, [])) <= u)
+                        model.Add(sum(bm.get(b, [])) - sum(bm.get(a, [])) <= u)
+                        pen.append(u * W_UNPAIRED_LAB)
             for key, bm in lab_slot_b.items():
                 if len(bm) > 1:
                     names = sorted(bm)
