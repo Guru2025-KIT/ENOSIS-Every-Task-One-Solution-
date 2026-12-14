@@ -10,7 +10,7 @@ from typing import Any
 
 logger = logging.getLogger("timetable")
 
-from fastapi import APIRouter, Depends, HTTPException, status, UploadFile, File, Response, Body
+from fastapi import APIRouter, Depends, HTTPException, status, UploadFile, File, Form, Response, Body
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
@@ -753,10 +753,12 @@ def clear_all_rooms(
     db: Session = Depends(get_db),
     _: User = Depends(require_timetable_manager)
 ):
-    """Deletes all configured rooms/labs so faculty start with a 100% clean state."""
-    db.query(Room).delete()
-    db.commit()
-    return {"status": "cleared", "message": "All rooms and laboratories cleared."}
+    """Clears every room/lab so the next generation starts clean.
+    Rooms that a published timetable still points to cannot be removed (foreign key): they are switched off
+    instead, so they disappear from the lists and are never used by a new generation."""
+    removed, hidden = _clear_rooms(db)
+    return {"status": "cleared", "removed": removed, "deactivated": hidden,
+            "message": "All rooms and laboratories cleared."}
 
 
 @router.delete("/rooms/{room_id}")
@@ -772,6 +774,51 @@ def delete_room(
     db.delete(room)
     db.commit()
     return {"status": "deleted"}
+
+
+
+def _clear_rooms(db: Session) -> tuple[int, int]:
+    used = {rid for (rid,) in db.query(TimetableEntry.room_id).distinct().all() if rid}
+    removed = hidden = 0
+    for r in db.query(Room).all():
+        if r.id in used:
+            r.is_active = False
+            hidden += 1
+        else:
+            db.delete(r)
+            removed += 1
+    db.commit()
+    return removed, hidden
+
+
+@router.post("/reset-workspace")
+def reset_workspace(
+    payload: dict = Body(default={}),
+    db: Session = Depends(get_db),
+    _: User = Depends(require_timetable_manager),
+):
+    """Start a NEW department: forget everything that belongs to the previous one (published timetable, workload,
+    locks, constraints, generation history, divisions, subjects and - unless keep_rooms - rooms and labs) so nothing
+    from it can leak into the next generation. The schedule configuration (days, periods, breaks) is kept."""
+    keep_rooms = bool((payload or {}).get("keep_rooms", False))
+    counts: dict[str, int] = {}
+    for label, model in (("timetable_entries", TimetableEntry), ("unavailability", FacultyUnavailability),
+                         ("constraints", TimetableConstraint), ("generation_runs", GenerationRun),
+                         ("workload_rows", TeachingAssignment)):
+        counts[label] = db.query(model).delete()
+    db.commit()
+    for label, model in (("divisions", Division), ("subjects", Subject)):
+        try:
+            counts[label] = db.query(model).delete()
+            db.commit()
+        except Exception:                      # still referenced by another module (students, assessments ...)
+            db.rollback()
+            counts[label] = 0
+    rooms_removed = rooms_hidden = 0
+    if not keep_rooms:
+        rooms_removed, rooms_hidden = _clear_rooms(db)
+    return {"status": "reset", "deleted": counts, "rooms_removed": rooms_removed, "rooms_deactivated": rooms_hidden,
+            "message": "Previous department data cleared."}
 
 
 @router.get("/workload/template")
@@ -2878,6 +2925,39 @@ def smart_move_endpoint(payload: dict[str, Any] = Body(...)):
         payload.get("timetable") or {}, str(payload.get("class_name") or ""), str(payload.get("source_key") or ""),
         str(payload.get("target_key") or ""), list(payload.get("working_days") or []),
         list(payload.get("time_slots") or []), list(payload.get("locks") or []), list(payload.get("rooms") or []))
+
+
+@router.post("/import/pdf")
+async def import_timetable_pdf(file: UploadFile = File(...), context: str = Form("{}"),
+                               _: User = Depends(require_timetable_manager)):
+    """
+    Upload a finished timetable as a PDF (ENOSIS PDF or the department table layout) so that it can be shown on the
+    generated-timetable screen and edited like a generated one. Nothing is saved here.
+
+    form fields: file (PDF), context = JSON {working_days, time_slots, assignments[{subjectName, facultyName, className,
+    type, jointGroupId}], rooms[{name}], classes[]}.
+    Returns {ok, format, timetable, class_teachers, warnings, unmatched{subjects,faculty,rooms,classes}, clashes[],
+    classes[], missing_classes[]}.
+    """
+    import json as _json
+    from app.services.timetable_pdf_import import import_pdf
+    data = await file.read()
+    if not data[:5] == b"%PDF-":
+        return {"ok": False, "error": "Please upload a PDF file.", "timetable": {}}
+    if len(data) > 25 * 1024 * 1024:
+        return {"ok": False, "error": "The PDF is larger than 25 MB.", "timetable": {}}
+    try:
+        ctx = _json.loads(context or "{}")
+    except ValueError:
+        ctx = {}
+    try:
+        return import_pdf(
+            data, days=list(ctx.get("working_days") or []), time_slots=list(ctx.get("time_slots") or []),
+            assignments=list(ctx.get("assignments") or []), rooms=list(ctx.get("rooms") or []),
+            classes=list(ctx.get("classes") or []))
+    except Exception as e:                                   # a damaged / unusual PDF must never crash the server
+        logging.getLogger(__name__).exception("timetable pdf import failed")
+        return {"ok": False, "error": f"The PDF could not be read ({type(e).__name__}).", "timetable": {}}
 
 
 @router.post("/fill-empty")

@@ -60,6 +60,9 @@ def _tracks(subject: str) -> List[str]:
     return [p.strip() for p in subject.split("|") if p.strip()] or [subject]
 
 
+_GENERIC_BATCH = re.compile(r"^\s*batch\s*\d+\s*$", re.I)
+
+
 class _Placement:
     __slots__ = ("sess", "day", "slots", "rooms", "penalty_reasons")
 
@@ -1299,12 +1302,19 @@ class TimetableEngine:
                 model.AddAtMostOne(comb)
         # a class never runs more than two labs at the same time (two batches, two labs in parallel)
         lab_cap = int(getattr(S, "max_parallel_labs", 2) or 2)
+        # ... unless the class really has more batches ("Batch 1..Batch N"): then N labs may run at the same time
+        n_batches: Dict[str, Set[str]] = defaultdict(set)
+        for s_ in sessions:
+            if s_.type == "Lab" and _GENERIC_BATCH.match(s_.batch or ""):
+                for c_ in s_.classes:
+                    n_batches[c_].add(s_.batch.strip().lower())
         per_slot: Dict[Tuple[str, str, int], List] = defaultdict(list)
         for (c, d, sl, b), bl in batch_at.items():
             per_slot[(c, d, sl)].extend(bl)
-        for vl in per_slot.values():
-            if len(vl) > lab_cap:
-                model.Add(sum(vl) <= lab_cap)
+        for (c, d, sl), vl in per_slot.items():
+            cap_c = max(lab_cap, len(n_batches.get(c, ())))
+            if len(vl) > cap_c:
+                model.Add(sum(vl) <= cap_c)
 
         # ---- the same lab course for the same batch meets on different days (never twice in one day) ----
         lab_day: Dict[Tuple[str, str, str, str], List] = defaultdict(list)
@@ -1327,11 +1337,11 @@ class TimetableEngine:
                         and not getattr(s_, "par_key", ""):
                     by_cls[s_.classes[0]][s_.batch].append(i)
             for c, bm in by_cls.items():
-                if len(bm) != 2:
+                if len(bm) < 2:
                     continue
-                ba, bb = (sorted(v, key=lambda i: (sessions[i].subject, len(options[i][0].slots))) for _, v in sorted(bm.items()))
-                n_ = len(ba)
-                if n_ != len(bb) or n_ < 1:
+                lists = [sorted(v, key=lambda i: (sessions[i].subject, len(options[i][0].slots))) for _, v in sorted(bm.items())]
+                n_ = len(lists[0])
+                if n_ < 1 or any(len(l_) != n_ for l_ in lists):
                     continue
                 def _fs(i):
                     return {f.strip().lower() for f in sessions[i].faculty.replace("&", "|").split("|") if f.strip()}
@@ -1340,15 +1350,29 @@ class TimetableEngine:
                     return (len(options[a][0].slots) == len(options[b][0].slots) and not (_fs(a) & _fs(b))
                             and (not diff or sessions[a].subject != sessions[b].subject))
                 prs = None
-                if n_ <= 7:
-                    import itertools
-                    shifts = [tuple((k + sh) % n_ for k in range(n_)) for sh in range(1, n_)] if n_ > 1 else []
-                    perms = shifts + [q for q in itertools.permutations(range(n_)) if q not in shifts]
+                import itertools
+                if len(lists) == 2:
+                    ba, bb = lists
+                    if n_ <= 7:
+                        shifts = [tuple((k + sh) % n_ for k in range(n_)) for sh in range(1, n_)] if n_ > 1 else []
+                        perms = shifts + [q for q in itertools.permutations(range(n_)) if q not in shifts]
+                        for diff in (True, False):
+                            for perm in perms:
+                                cand = [(ba[k], bb[perm[k]]) for k in range(n_)]
+                                if all(_ok(a, b, diff) for a, b in cand):
+                                    prs = cand
+                                    break
+                            if prs:
+                                break
+                else:
+                    # N batches (N >= 3): batch j is rotated by j*shift, so each group of N sessions holds N different
+                    # labs (when the class has that many) taught by N different people, all starting together
+                    nb_ = len(lists)
                     for diff in (True, False):
-                        for perm in perms:
-                            cand = [(ba[k], bb[perm[k]]) for k in range(n_)]
-                            if all(_ok(a, b, diff) for a, b in cand):
-                                prs = cand
+                        for sh in list(range(1, n_)) + [0]:
+                            groups_ = [[lists[j][(k + j * sh) % n_] for j in range(nb_)] for k in range(n_)]
+                            if all(_ok(g[a_], g[b_], diff) for g in groups_ for a_ in range(nb_) for b_ in range(a_ + 1, nb_)):
+                                prs = [(g[0], g[j]) for g in groups_ for j in range(1, nb_)]
                                 break
                         if prs:
                             break
@@ -1380,18 +1404,19 @@ class TimetableEngine:
             if getattr(s_, "par_key", "") and options[i]:
                 par_groups[s_.par_key].append(i)
         for key, idxs in par_groups.items():
-            if len(idxs) != 2:
+            if len(idxs) < 2:
                 continue
-            a, b = idxs
-            ka = {(o.day, o.slots[0]): j for j, o in enumerate(options[a])}
-            kb = {(o.day, o.slots[0]): j for j, o in enumerate(options[b])}
-            for k_ in set(ka) | set(kb):
-                if k_ in ka and k_ in kb:
-                    model.Add(X[a][ka[k_]] == X[b][kb[k_]])
-                elif k_ in ka:
-                    model.Add(X[a][ka[k_]] == 0)
-                else:
-                    model.Add(X[b][kb[k_]] == 0)
+            a = idxs[0]
+            for b in idxs[1:]:
+                ka = {(o.day, o.slots[0]): j for j, o in enumerate(options[a])}
+                kb = {(o.day, o.slots[0]): j for j, o in enumerate(options[b])}
+                for k_ in set(ka) | set(kb):
+                    if k_ in ka and k_ in kb:
+                        model.Add(X[a][ka[k_]] == X[b][kb[k_]])
+                    elif k_ in ka:
+                        model.Add(X[a][ka[k_]] == 0)
+                    else:
+                        model.Add(X[b][kb[k_]] == 0)
 
         # ---- same theory subject: at most ceil(n/days) per class-day ----
         grp: Dict[Tuple[str, str], List[int]] = defaultdict(list)

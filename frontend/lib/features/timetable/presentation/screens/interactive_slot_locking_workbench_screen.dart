@@ -740,11 +740,11 @@ class _InteractiveSlotLockingWorkbenchScreenState
                           contentPadding: EdgeInsets.zero,
                           dense: true,
                           activeColor: const Color(0xFFF97316),
-                          title: const Text('Run both batches in parallel',
+                          title: const Text('Run all batches in parallel',
                               style: TextStyle(color: Colors.white, fontSize: 12.5, fontWeight: FontWeight.bold)),
                           subtitle: Text(
                             parallelLab
-                                ? 'Batch 1 and Batch 2 get the SAME day and time, in different labs, with different teachers.'
+                                ? 'Every batch gets the SAME day and time, in different labs, with a different teacher each.'
                                 : 'Off: batches may be on different days / times.',
                             style: const TextStyle(color: Colors.white54, fontSize: 11),
                           ),
@@ -760,7 +760,7 @@ class _InteractiveSlotLockingWorkbenchScreenState
                               filled: true,
                               fillColor: const Color(0xFF1E293B),
                               isDense: true,
-                              labelText: 'Batch 2 Faculty (the field above is Batch 1)',
+                              labelText: 'Other batches\' faculty, separated by ; (Batch 2; Batch 3 ...). The field above is Batch 1.',
                               labelStyle: const TextStyle(color: Color(0xFF94A3B8), fontSize: 12),
                               floatingLabelStyle: const TextStyle(color: Color(0xFFFB923C), fontWeight: FontWeight.bold),
                               border: OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
@@ -895,11 +895,13 @@ class _InteractiveSlotLockingWorkbenchScreenState
                     final hrs = int.tryParse(hoursCtrl.text.trim()) ?? (selectedType == 'Lab' ? 2 : 3);
                     final divs = selectedDivs.isNotEmpty ? selectedDivs.toList() : (divisions.isNotEmpty ? [divisions.first] : ['Class 1']);
                     final isParallel = selectedType == 'Lab' && parallelLab;
-                    final f2 = faculty2Ctrl.text.trim();
-                    if (isParallel && (f2.isEmpty || fName.isEmpty || f2.toLowerCase() == fName.toLowerCase())) {
+                    final others = faculty2Ctrl.text.split(RegExp(r'[;\n]')).map((e) => e.trim()).where((e) => e.isNotEmpty).toList();
+                    final batchFaculty = <String>[fName, ...others];
+                    final distinct = batchFaculty.map((e) => e.toLowerCase()).toSet();
+                    if (isParallel && (fName.isEmpty || others.isEmpty || distinct.length != batchFaculty.length)) {
                       ScaffoldMessenger.of(context).showSnackBar(
                         const SnackBar(
-                          content: Text('Parallel batches need two different teachers (Batch 1 and Batch 2 faculty).'),
+                          content: Text('Parallel batches need a different teacher for every batch (Batch 1, Batch 2, ...).'),
                           backgroundColor: Color(0xFFB91C1C),
                         ),
                       );
@@ -909,10 +911,13 @@ class _InteractiveSlotLockingWorkbenchScreenState
                     provider.setSubjectCategory(sName, selectedCategory);
 
                     for (final div in divs) {
-                      for (final b in (isParallel ? const ['Batch 1', 'Batch 2'] : [selectedType == 'Lab' ? 'Batch 1' : 'All'])) {
+                      final batchNames = isParallel
+                          ? [for (var bi = 1; bi <= batchFaculty.length; bi++) 'Batch $bi']
+                          : [selectedType == 'Lab' ? 'Batch 1' : 'All'];
+                      for (final b in batchNames) {
                         provider.addManualAssignment(
                           TeachingAssignment(
-                            facultyName: (isParallel && b == 'Batch 2') ? f2 : fName,
+                            facultyName: isParallel ? batchFaculty[batchNames.indexOf(b)] : fName,
                             subjectName: sName,
                             subjectCode: sName.toUpperCase(),
                             className: div,
@@ -930,7 +935,7 @@ class _InteractiveSlotLockingWorkbenchScreenState
                     setState(() {});
                     ScaffoldMessenger.of(context).showSnackBar(
                       SnackBar(
-                        content: Text('Added "$sName" ($selectedType, $hrs hrs/wk${(selectedType == 'Theory' && continuous) ? ", $blockLen periods in a row" : ""}${isParallel ? ", both batches in parallel" : ""}) to ${divs.join(", ")}'),
+                        content: Text('Added "$sName" ($selectedType, $hrs hrs/wk${(selectedType == 'Theory' && continuous) ? ", $blockLen periods in a row" : ""}${isParallel ? ", all batches in parallel" : ""}) to ${divs.join(", ")}'),
                         backgroundColor: const Color(0xFF0F172A),
                       ),
                     );

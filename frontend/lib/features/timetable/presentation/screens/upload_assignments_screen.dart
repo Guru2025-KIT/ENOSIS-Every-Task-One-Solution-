@@ -43,6 +43,37 @@ class _UploadAssignmentsScreenState extends State<UploadAssignmentsScreen> {
     }
   }
 
+  /// Clears everything of the previous department (screen, device copy, database) before a new one is uploaded.
+  Future<void> _startNewDepartment() async {
+    final provider = context.read<TimetableProvider>();
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Start a new department?'),
+        content: const Text(
+            'This clears the workload, locks, constraints, rooms and labs, divisions and the published timetable of the '
+            'previous department, so nothing of it mixes into the next one. Working days, periods and breaks are kept.\n\n'
+            'Upload the new department\'s rooms and workload afterwards.'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
+          ElevatedButton(
+            style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFFB91C1C), foregroundColor: Colors.white),
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Clear and start new'),
+          ),
+        ],
+      ),
+    );
+    if (ok != true || !mounted) return;
+    final err = await provider.startNewDepartment();
+    if (!mounted) return;
+    setState(() => _errorMessage = '');
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+      content: Text(err ?? 'Previous department cleared. Upload the new rooms and workload.'),
+      backgroundColor: err == null ? const Color(0xFF0F172A) : const Color(0xFFB91C1C),
+    ));
+  }
+
   Future<void> _downloadTemplate() async {
     // the structured template (Regular / Parallel Groups / Labs) comes from the backend
     try {
@@ -636,6 +667,11 @@ class _UploadAssignmentsScreenState extends State<UploadAssignmentsScreen> {
         foregroundColor: Colors.white,
         elevation: 0,
         actions: [
+          IconButton(
+            tooltip: 'New Department (clear previous data)',
+            icon: const Icon(Icons.domain_add_outlined),
+            onPressed: _startNewDepartment,
+          ),
           IconButton(
             tooltip: 'Add Assignment Manually',
             icon: const Icon(Icons.add_task),

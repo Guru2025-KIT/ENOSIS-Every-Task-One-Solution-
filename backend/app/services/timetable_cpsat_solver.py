@@ -570,7 +570,12 @@ class TimetableCpSatSolver:
             mode = sorted(per_fac.items(), key=lambda kv: (-kv[1], -kv[0]))[0][0] if per_fac else 1
             # a class has AT MOST two batch groups unless lab_groups says otherwise (Batch 1 / Batch 2
             # run two labs in parallel and swap them on other days)
-            groups = int(hint.get(cls, 0) or 0) or max(1, min(mode, 2))
+            generic = [l_ for l_ in labels if re.match(r"^\s*batch\s*\d+\s*$", l_, re.I)]
+            if len(generic) >= 3 and len(generic) == len(labels):
+                # the data itself names 3+ batches ("Batch 1".."Batch N"): the class really has that many batch groups
+                groups = int(hint.get(cls, 0) or 0) or min(len(labels), 6)
+            else:
+                groups = int(hint.get(cls, 0) or 0) or max(1, min(mode, 2))
             names = labels[:groups]
             i = 0
             while len(names) < groups:
@@ -619,43 +624,43 @@ class TimetableCpSatSolver:
         return out
 
     def _parallel_course(self, cls: str, blocks: List[Assignment], names: List[str], nat) -> Optional[List[Assignment]]:
-        """A lab course flagged 'both batches in parallel': one session per weekly block for EACH of the two batches,
-        each pair tied together (same day + start, different lab rooms, different teachers). Returns None (and leaves a
-        note) when the data cannot support it, so the course is laid out the normal way instead."""
+        """A lab course flagged 'all batches in parallel': one session per weekly block for EACH batch of the class
+        (two, three or more), tied together (same day + start, different lab rooms, different teachers). Returns None
+        (and leaves a note) when the data cannot support it, so the course is laid out the normal way instead."""
         from dataclasses import replace
         blank = ("", "-", "all")
-        two = list(names[:2])
-        while len(two) < 2:
-            two.append(f"Batch {len(two) + 1}")
-        two.sort(key=nat)
         subj = blocks[0].subject
         labelled = all((a.batch or "").strip().lower() not in blank for a in blocks)
-        per: Dict[str, List[Assignment]] = {two[0]: [], two[1]: []}
-        if labelled and len({a.batch.strip() for a in blocks}) >= 2:
-            labs = sorted({a.batch.strip() for a in blocks}, key=nat)
+        given = sorted({a.batch.strip() for a in blocks}, key=nat) if labelled else []
+        labs_ = given if len(given) >= 2 else list(names)
+        while len(labs_) < 2:
+            labs_.append(f"Batch {len(labs_) + 1}")
+        labs_ = sorted(labs_, key=nat)
+        per: Dict[str, List[Assignment]] = {l_: [] for l_ in labs_}
+        if len(given) >= 2:
             for a in blocks:
-                per[two[labs.index(a.batch.strip()) % 2]].append(a)
+                per[a.batch.strip()].append(a)
         else:
             order: List[str] = []
             for a in blocks:
                 k = self._normalize(a.faculty)
                 if k not in order:
                     order.append(k)
-            half = (len(order) + 1) // 2
             for a in blocks:
-                per[two[0 if order.index(self._normalize(a.faculty)) < half else 1]].append(a)
-        if not per[two[0]] or not per[two[1]]:
-            self.parallel_notes.append(f"'{subj}' ({cls}) needs two different teachers (one per batch) to run both batches at the same time; "
-                                       f"only one is given, so the batches follow each other.")
+                per[labs_[order.index(self._normalize(a.faculty)) * len(labs_) // max(1, len(order))]].append(a)
+        if any(not v for v in per.values()):
+            self.parallel_notes.append(f"'{subj}' ({cls}) needs a different teacher for every batch to run all batches at the same time; "
+                                       f"not enough teachers are given, so the batches follow each other.")
             return None
-        fac0 = {self._normalize(a.faculty) for a in per[two[0]]}
-        fac1 = {self._normalize(a.faculty) for a in per[two[1]]}
-        if fac0 & fac1:
-            self.parallel_notes.append(f"'{subj}' ({cls}): the same teacher is given to both batches, so they cannot run at the same time. "
-                                       f"Give each batch its own teacher.")
-            return None
+        facs = [{self._normalize(a.faculty) for a in per[l_]} for l_ in labs_]
+        for x in range(len(facs)):
+            for y in range(x + 1, len(facs)):
+                if facs[x] & facs[y]:
+                    self.parallel_notes.append(f"'{subj}' ({cls}): the same teacher is given to {labs_[x]} and {labs_[y]}, so they cannot run at the "
+                                               f"same time. Give each batch its own teacher.")
+                    return None
         lay: Dict[str, List[Assignment]] = {}
-        for lab in two:
+        for lab in labs_:
             by_fac: Dict[str, List[Assignment]] = {}
             for a in per[lab]:
                 by_fac.setdefault(self._normalize(a.faculty), []).append(a)
@@ -666,20 +671,20 @@ class TimetableCpSatSolver:
             res = []
             for gi in sorted(slots):
                 grp = slots[gi]
-                facs, seen = [], set()
+                fl, seen = [], set()
                 for a in grp:
                     k = self._normalize(a.faculty)
                     if k not in seen:
                         seen.add(k)
-                        facs.append(a.faculty.strip())
-                res.append(replace(grp[0], batch=lab, faculty=" | ".join(facs), weekly_hours=max(a.weekly_hours for a in grp)))
+                        fl.append(a.faculty.strip())
+                res.append(replace(grp[0], batch=lab, faculty=" | ".join(fl), weekly_hours=max(a.weekly_hours for a in grp)))
             lay[lab] = res
-        n = min(len(lay[two[0]]), len(lay[two[1]]))
+        n = min(len(v) for v in lay.values())
         out: List[Assignment] = []
-        for lab in two:
+        for lab in labs_:
             for gi, a in enumerate(lay[lab]):
-                out.append(replace(a, par_key=(f"{cls}|{self._normalize(subj)}|{gi}" if gi < n and
-                                               lay[two[0]][gi].weekly_hours == lay[two[1]][gi].weekly_hours else "")))
+                same_len = gi < n and len({lay[l_][gi].weekly_hours for l_ in labs_}) == 1
+                out.append(replace(a, par_key=(f"{cls}|{self._normalize(subj)}|{gi}" if same_len else "")))
         return out
 
     @staticmethod

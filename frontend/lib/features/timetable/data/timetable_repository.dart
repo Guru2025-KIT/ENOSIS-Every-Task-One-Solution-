@@ -450,6 +450,28 @@ class TimetableRepository {
     throw TimetableException(body['detail'] ?? 'Workload import failed');
   }
 
+  /// Upload a finished timetable as a PDF (ENOSIS PDF or the department table layout). Nothing is saved on the server.
+  Future<Map<String, dynamic>> importTimetablePdf(List<int> bytes, String filename, Map<String, dynamic> context) async {
+    final streamedResponse = await ApiClient.uploadFile(
+      '/timetable/import/pdf',
+      fileBytes: bytes,
+      fileName: filename,
+      fieldName: 'file',
+      fields: {'context': jsonEncode(context)},
+      timeoutSeconds: 90,
+    );
+    final response = await http.Response.fromStream(streamedResponse);
+    if (response.statusCode == 200) {
+      return jsonDecode(response.body) as Map<String, dynamic>;
+    }
+    String detail = 'The PDF could not be uploaded (server error ${response.statusCode}).';
+    try {
+      final body = jsonDecode(response.body);
+      if (body is Map && body['detail'] != null) detail = body['detail'].toString();
+    } catch (_) {}
+    throw TimetableException(detail);
+  }
+
   Future<Map<String, dynamic>> importRoomsExcel(List<int> bytes, String filename) async {
     final streamedResponse = await ApiClient.uploadFile(
       '/timetable/rooms/import-excel',

@@ -267,3 +267,39 @@ def test_fill_empty_respects_teacher_availability(tt):
     res = fill_empty_slots(g, cls, [{"subject": "New Course", "faculty": teacher, "lectures": 1}], DAYS, ts, [])
     assert res["ok"]
     assert all(c["key"] != busy_key for c in res["changed"])
+
+
+def _three_batch_asg(parallel_course=None):
+    asg = [{"faculty": f"Dr. Core{i}", "subject": f"Core {i}", "className": "C-A", "type": "Theory", "batch": "-", "weeklyHours": 4}
+           for i in range(4)]
+    for lab in ("Lab One", "Lab Two", "Mini Project"):
+        for b in (1, 2, 3):
+            asg.append({"faculty": f"Dr. {lab[:3]}{b}", "subject": lab, "className": "C-A", "type": "Lab", "batch": f"Batch {b}",
+                        "weeklyHours": 2, "parallelBatches": lab == parallel_course})
+    return asg
+
+
+def test_three_batches_run_three_labs_at_the_same_time():
+    r = solve_from_dicts(_three_batch_asg(), [], time_slots_raw=time_slots_raw(), working_days=DAYS, time_limit_seconds=60,
+                         rooms=make_rooms(2, 5))
+    assert r.status in ("OPTIMAL", "FEASIBLE"), (r.message, r.conflicts)
+    most = 0
+    for k, v in r.timetable["C-A"].items():
+        parts = [p.strip() for p in v[0].split(" | ")]
+        labs_ = [p for p in parts if p.startswith(("Lab ", "Mini"))]
+        rooms = [x.strip() for x in v[2].split(" | ")]
+        most = max(most, len(labs_))
+        assert len(set(rooms)) == len(rooms), (k, v)          # different labs
+    assert most == 3, most                                    # all three batches in labs at once
+
+
+def test_parallel_flag_with_three_batches_puts_all_three_at_the_same_time():
+    r = solve_from_dicts(_three_batch_asg("Mini Project"), [], time_slots_raw=time_slots_raw(), working_days=DAYS,
+                         time_limit_seconds=60, rooms=make_rooms(2, 5))
+    assert r.status in ("OPTIMAL", "FEASIBLE"), (r.message, r.conflicts)
+    hits = [(k, v) for k, v in r.timetable["C-A"].items() if "Mini Project" in v[0]]
+    assert hits
+    for k, v in hits:
+        parts = [p.strip() for p in v[0].split(" | ")]
+        assert parts.count("Mini Project") == 3, (k, v)
+        assert len({x.strip() for x in v[2].split(" | ")}) == 3, (k, v)

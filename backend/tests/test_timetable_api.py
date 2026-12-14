@@ -245,3 +245,26 @@ def test_clear_all_locks_removes_every_saved_lock(admin_token):
     assert len(active()) >= 3
     assert client.put("/timetable/locks", json={"locks": []}, headers=h).json()["saved"] == 0
     assert active() == []
+
+
+def test_new_department_reset_removes_everything_of_the_previous_one(admin_token):
+    """Publish a timetable for 'department 1', reset the workspace, and nothing of it may be left to leak into the next one."""
+    h = _auth_headers(admin_token)
+    asg = {"facultyName": "Dept One Teacher", "subjectName": "Dept One Subject", "subjectCode": "D1S", "className": "D1-A",
+           "type": "Theory", "batch": "-", "weeklyHours": 3}
+    client.post("/timetable/workload/save", json={"assignment": asg}, headers=h)
+    client.post("/timetable/rooms", json={"name": "D1 Room", "type": "lecture", "capacity": 60}, headers=h)
+    pub = client.post("/timetable/publish", headers=h, json={
+        "timetable": {"D1-A": {"Monday_1": ["Dept One Subject", "Dept One Teacher", "D1 Room", "All"]}},
+        "assignments": [asg]})
+    assert pub.status_code == 200, pub.text
+    assert any(r["name"] == "D1 Room" for r in client.get("/timetable/rooms", headers=h).json())
+    assert client.get("/timetable/published", headers=h).json()
+
+    res = client.post("/timetable/reset-workspace", json={}, headers=h)
+    assert res.status_code == 200, res.text
+    assert not any(x["class_name"] == "D1-A" for x in client.get("/timetable/assignments-detailed", headers=h).json())
+    assert not any(r["name"] == "D1 Room" for r in client.get("/timetable/rooms", headers=h).json())
+    pub_after = client.get("/timetable/published", headers=h).json()
+    assert "D1-A" not in str(pub_after)
+    assert client.get("/timetable/constraints", headers=h).json() == []

@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:typed_data';
 import 'package:flutter/foundation.dart';
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import 'package:universal_html/html.dart' as html;
@@ -299,6 +300,13 @@ class _GenerateTimetableScreenState extends State<GenerateTimetableScreen> with 
           overflow: TextOverflow.ellipsis,
         ),
         actions: [
+          IconButton(
+            tooltip: 'Upload a timetable PDF',
+            icon: _isImportingPdf
+                ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(color: Colors.white, strokeWidth: 2))
+                : const Icon(Icons.upload_file),
+            onPressed: _isImportingPdf ? null : _uploadTimetablePdf,
+          ),
           if (generated.isNotEmpty)
             Padding(
               padding: const EdgeInsets.only(right: 12.0),
@@ -683,6 +691,17 @@ class _GenerateTimetableScreenState extends State<GenerateTimetableScreen> with 
                                 },
                               ),
                               ElevatedButton.icon(
+                                icon: const Icon(Icons.upload_file, size: 16),
+                                label: const Text('Upload Timetable (PDF)', style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold)),
+                                style: ElevatedButton.styleFrom(
+                                  backgroundColor: const Color(0xFF475569),
+                                  foregroundColor: Colors.white,
+                                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+                                ),
+                                onPressed: _isImportingPdf ? null : _uploadTimetablePdf,
+                              ),
+                              ElevatedButton.icon(
                                 icon: const Icon(Icons.auto_fix_high, size: 16),
                                 label: const Text('Fill All Empty Slots', style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold)),
                                 style: ElevatedButton.styleFrom(
@@ -802,6 +821,107 @@ class _GenerateTimetableScreenState extends State<GenerateTimetableScreen> with 
   }
 
   // ─── PERFECT CUSTOM RESPONSIVE GRID (FITS HORIZONTALLY, SCROLLS VERTICALLY, ZERO OVERFLOW) ───
+
+  // ── Upload a finished timetable (PDF) ───────────────────────────────────────────────────────
+  // ENOSIS PDF or the department table layout. The server reads it, matches the names to the workload and checks
+  // for clashes; the result is then shown here and edited like a generated timetable. Nothing is saved until Publish.
+  bool _isImportingPdf = false;
+
+  Future<void> _uploadTimetablePdf() async {
+    final provider = context.read<TimetableProvider>();
+    if (provider.generatedTimetable.isNotEmpty) {
+      final ok = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('Replace the timetable on screen?'),
+          content: const Text('The uploaded PDF will replace the timetable shown now. Published data in the database is not '
+              'changed until you press Publish.'),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
+            ElevatedButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Choose PDF')),
+          ],
+        ),
+      );
+      if (ok != true || !mounted) return;
+    }
+    try {
+      final file = await FilePicker.pickFile(type: FileType.custom, allowedExtensions: ['pdf']);
+      if (file == null || !mounted) return;
+      final bytes = await file.readAsBytes();
+      if (bytes.isEmpty) {
+        _toast('Could not read the file. Please try again.');
+        return;
+      }
+      setState(() => _isImportingPdf = true);
+      final res = await provider.importTimetablePdf(bytes, file.name);
+      if (!mounted) return;
+      setState(() {
+        _isImportingPdf = false;
+        if (res['ok'] == true) _selectedDivision = null;
+      });
+      if (res['ok'] != true) {
+        _toast((res['error'] ?? 'The PDF could not be read.').toString());
+        return;
+      }
+      _showImportReport(res);
+    } catch (e) {
+      if (mounted) {
+        setState(() => _isImportingPdf = false);
+        _toast('Could not upload the PDF: $e');
+      }
+    }
+  }
+
+  void _toast(String msg) =>
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg), duration: const Duration(seconds: 6)));
+
+  void _showImportReport(Map<String, dynamic> res) {
+    List<String> L(dynamic v) => ((v as List?) ?? const []).map((e) => e.toString()).toList();
+    final um = (res['unmatched'] as Map?) ?? const {};
+    final classes = L(res['classes']);
+    final warnings = L(res['warnings']);
+    final clashes = L(res['clashes']);
+    final missing = L(res['missing_classes']);
+    final sections = <MapEntry<String, List<String>>>[
+      MapEntry('Clashes found in the uploaded timetable (${clashes.length})', clashes),
+      MapEntry('Subjects not found in the workload', L(um['subjects'])),
+      MapEntry('Faculty not found in the workload', L(um['faculty'])),
+      MapEntry('Rooms not in the room list', L(um['rooms'])),
+      MapEntry('Classes not in the workload', L(um['classes'])),
+      MapEntry('Workload classes missing from the PDF', missing),
+      MapEntry('Notes', warnings),
+    ].where((e) => e.value.isNotEmpty).toList();
+    showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(sections.isEmpty ? 'Timetable loaded' : 'Timetable loaded - please review'),
+        content: SizedBox(
+          width: 560,
+          child: SingleChildScrollView(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text('${classes.length} class(es) read from the ${res['format'] == 'department' ? 'department-style' : res['format'] == 'enosis' ? 'ENOSIS' : 'uploaded'} PDF: ${classes.join(', ')}.',
+                    style: const TextStyle(fontWeight: FontWeight.w600)),
+                const SizedBox(height: 6),
+                const Text('You can now drag lectures, fill empty slots, lock periods, download the PDF or Publish. '
+                    'Names that could not be matched were kept exactly as written in the PDF.',
+                    style: TextStyle(fontSize: 12)),
+                for (final s in sections) ...[
+                  const SizedBox(height: 12),
+                  Text(s.key, style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13)),
+                  const SizedBox(height: 4),
+                  for (final line in s.value.take(40)) Text('• $line', style: const TextStyle(fontSize: 12)),
+                  if (s.value.length > 40) Text('... and ${s.value.length - 40} more', style: const TextStyle(fontSize: 12)),
+                ],
+              ],
+            ),
+          ),
+        ),
+        actions: [TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('OK'))],
+      ),
+    );
+  }
 
   // ── Fill All Empty Slots (after generation) ─────────────────────────────────────────────────
   // The server places the chosen lectures into the class's empty periods only: alternating subjects,

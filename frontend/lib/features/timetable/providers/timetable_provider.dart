@@ -1038,6 +1038,53 @@ class TimetableProvider extends ChangeNotifier {
     return null;
   }
 
+  /// Shows a timetable read from an uploaded PDF on the generated screen. After this it behaves exactly like a
+  /// generated timetable (drag/swap, Fill Empty Slots, locks, PDF export, Publish).
+  /// Returns the server answer: {ok, error, format, classes, warnings, unmatched, clashes, missing_classes, class_teachers}.
+  Future<Map<String, dynamic>> importTimetablePdf(List<int> bytes, String fileName) async {
+    final slots = _timeSlots.isNotEmpty ? _timeSlots : (_scheduleConfig?.buildTimeSlots() ?? <TimeSlot>[]);
+    final dayList = (_scheduleConfig?.dayNames != null && _scheduleConfig!.dayNames.isNotEmpty)
+        ? sortWeekdays(_scheduleConfig!.dayNames)
+        : ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+    final classes = <String>{..._assignments.map((a) => a.className), ..._generatedTimetable.keys}
+      ..removeWhere((c) => c.trim().isEmpty);
+    final ctx = <String, dynamic>{
+      'working_days': dayList,
+      'time_slots': slots.map((s) => {
+            'slot_number': s.lectureNumber,
+            'start_time': s.startTime,
+            'end_time': s.endTime,
+            'is_break': s.isBreak,
+            'label': s.label,
+          }).toList(),
+      'assignments': _assignments.map((a) => a.toWorkloadJson()).toList(),
+      'rooms': _roomModels.where((r) => r.isActive).map((r) => {'name': r.name, 'type': r.type}).toList(),
+      'classes': classes.toList(),
+    };
+    try {
+      final res = await _repository.importTimetablePdf(bytes, fileName, ctx);
+      if (res['ok'] != true) return res;
+      final raw = (res['timetable'] as Map?) ?? const {};
+      _generatedTimetable.clear();
+      for (final entry in raw.entries) {
+        final grid = <String, List<String>>{};
+        for (final slot in (entry.value as Map).entries) {
+          grid[slot.key.toString()] = (slot.value as List).map((e) => e.toString()).toList();
+        }
+        _generatedTimetable[entry.key.toString()] = grid;
+      }
+      _publishedTimetable.clear();
+      _publishedTimetable.addAll(_generatedTimetable);
+      isTimetableSaved = true;
+      _generationError = null;
+      _conflictingConstraints = [];
+      notifyListeners();
+      return res;
+    } catch (e) {
+      return {'ok': false, 'error': e is TimetableException ? e.toString() : 'Could not reach the server. Nothing was changed.'};
+    }
+  }
+
   /// Fill the empty periods of one class with the chosen subjects (checked and laid out by the server:
   /// alternate subjects, no teacher / room double booking, locked periods untouched).
   /// subjects: [{subject, faculty, lectures}]. Returns {error, notes, filled}.
@@ -1254,6 +1301,33 @@ class TimetableProvider extends ChangeNotifier {
   }
 
   /// Public method to force-refresh assignments from backend (called by Step 4 workbench)
+  /// Start a NEW department: clears the published timetable, workload, locks, constraints, rooms/labs and
+  /// divisions of the previous one - on screen, in the saved copy on this device AND in the database - so
+  /// nothing of it can mix into the next generation. The schedule configuration (days, periods, breaks) is kept.
+  /// Returns an error text, or null when everything was cleared.
+  Future<String?> startNewDepartment({bool keepRooms = false}) async {
+    try {
+      final res = await ApiClient.postJson('/timetable/reset-workspace', {'keep_rooms': keepRooms});
+      if (res.statusCode >= 300) return 'The server could not clear the previous department (HTTP ${res.statusCode}).';
+    } catch (_) {
+      return 'Could not reach the server, nothing was cleared.';
+    }
+    _assignments.clear();
+    _constraints.clear();
+    _generatedTimetable.clear();
+    _publishedTimetable.clear();
+    _conflictingConstraints = [];
+    _generationError = null;
+    isTimetableSaved = false;
+    if (!keepRooms) _roomModels = [];
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.remove('enosis_cached_published_timetable');
+    } catch (_) {}
+    notifyListeners();
+    return null;
+  }
+
   Future<void> refreshAssignments() async {
     await _fetchAssignmentsFromBackend();
     notifyListeners();
