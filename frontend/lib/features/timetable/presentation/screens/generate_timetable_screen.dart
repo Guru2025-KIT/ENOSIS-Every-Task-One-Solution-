@@ -135,21 +135,7 @@ class _GenerateTimetableScreenState extends State<GenerateTimetableScreen> with 
     try {
       await provider.generateTimetable();
 
-      if (provider.generationError != null && provider.generatedTimetable.isEmpty) {
-        final strictError = provider.generationError ?? 'Strict constraints over-constrained.';
-        
-        setState(() {
-          _relaxationBannerMessage =
-              'Strict constraints could not be 100% satisfied ($strictError).\n'
-              'Now automatically relaxing soft preferences to generate a complete, collision-free schedule...';
-          _currentSolverStepIndex = 3;
-          _solverStatusMessage = 'Relaxing constraints & re-optimizing schedule...';
-        });
-
-        await Future.delayed(const Duration(milliseconds: 1200));
-
-        await provider.generateTimetable();
-      }
+      // No automatic second attempt: the request would be identical, only slower. A failure is explained below.
 
       if (provider.generatedTimetable.isNotEmpty) {
         if (_selectedDivision == null || !provider.generatedTimetable.containsKey(_selectedDivision)) {
@@ -577,35 +563,7 @@ class _GenerateTimetableScreenState extends State<GenerateTimetableScreen> with 
 
             // ── ERROR MESSAGE (IF ANY) ─────────────────────────────────────
             if (error != null && !isGenerating && generated.isEmpty) ...[
-              Card(
-                color: const Color(0xFF450A0A),
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(12),
-                  side: const BorderSide(color: Color(0xFFDC2626)),
-                ),
-                child: Padding(
-                  padding: const EdgeInsets.all(16.0),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      const Row(
-                        children: [
-                          Icon(Icons.error_outline, color: Color(0xFFF87171)),
-                          SizedBox(width: 8),
-                          Text('Optimization Warning', style: TextStyle(fontWeight: FontWeight.bold, color: Color(0xFFF87171))),
-                        ],
-                      ),
-                      const SizedBox(height: 8),
-                      Text(error, style: const TextStyle(fontSize: 12, color: Color(0xFFFECACA))),
-                      if (provider.conflictingConstraints.isNotEmpty) ...[
-                        const SizedBox(height: 8),
-                        const Text('Conflicting Constraints:', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12, color: Colors.white)),
-                        ...provider.conflictingConstraints.map((c) => Text('• $c', style: const TextStyle(fontSize: 11, color: Color(0xFFCBD5E1)))),
-                      ],
-                    ],
-                  ),
-                ),
-              ),
+              _buildGenerationIssueCard(error, provider.conflictingConstraints),
               const SizedBox(height: 16),
             ],
 
@@ -821,6 +779,85 @@ class _GenerateTimetableScreenState extends State<GenerateTimetableScreen> with 
   }
 
   // ─── PERFECT CUSTOM RESPONSIVE GRID (FITS HORIZONTALLY, SCROLLS VERTICALLY, ZERO OVERFLOW) ───
+
+  // ── Calm, specific explanation when a timetable cannot be generated ─────────────────────────
+  // The server only lists conflicts it has PROVEN (e.g. the smallest set of locks that cannot be kept together).
+  // Each item is split into "what is wrong" and "what to do" so it can be read quickly.
+  Widget _buildGenerationIssueCard(String error, List<String> conflicts) {
+    const ink = Color(0xFF334155);
+    const accent = Color(0xFFB45309);
+    final isNetwork = error.startsWith('Network or server error');
+    final items = conflicts.where((c) => c.trim().isNotEmpty).take(8).toList();
+    return Card(
+      elevation: 0,
+      color: const Color(0xFFFFFBEB),
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(12),
+        side: const BorderSide(color: Color(0xFFFDE68A)),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Icon(isNetwork ? Icons.cloud_off_outlined : Icons.lightbulb_outline, color: accent, size: 20),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    isNetwork ? 'Could not reach the server' : 'We need a small change before this can be generated',
+                    style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 14, color: Color(0xFF78350F)),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 8),
+            Text(error, style: const TextStyle(fontSize: 12.5, color: ink, height: 1.4)),
+            for (final raw in items) ...[
+              const SizedBox(height: 10),
+              _issueTile(raw),
+            ],
+            const SizedBox(height: 10),
+            const Text('Nothing has been changed or deleted. Adjust the item above, then press Generate again.',
+                style: TextStyle(fontSize: 11.5, color: Color(0xFF64748B))),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _issueTile(String raw) {
+    final m = RegExp(r'\s*(?:SUGGESTIONS?|Suggestion|Fix)\s*:\s*', caseSensitive: false).firstMatch(raw);
+    final problem = (m == null ? raw : raw.substring(0, m.start)).trim();
+    final fix = m == null ? '' : raw.substring(m.end).trim();
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: const Color(0xFFE2E8F0)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(problem, style: const TextStyle(fontSize: 12.5, color: Color(0xFF0F172A), height: 1.4)),
+          if (fix.isNotEmpty) ...[
+            const SizedBox(height: 6),
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Icon(Icons.arrow_forward_rounded, size: 14, color: Color(0xFF15803D)),
+                const SizedBox(width: 6),
+                Expanded(child: Text(fix, style: const TextStyle(fontSize: 12.5, color: Color(0xFF166534), height: 1.4))),
+              ],
+            ),
+          ],
+        ],
+      ),
+    );
+  }
 
   // ── Upload a finished timetable (PDF) ───────────────────────────────────────────────────────
   // ENOSIS PDF or the department table layout. The server reads it, matches the names to the workload and checks

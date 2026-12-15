@@ -188,30 +188,29 @@ class TimetableEngine:
 
         if res is None or res["status"] not in ("OPTIMAL", "FEASIBLE"):
             proven = res is not None and res["status"] == "INFEASIBLE"
-            unplaced: List[str] = []
-            if not zero_opt and not lock_problems:
-                left = max(5.0, min(12.0, total - (time.monotonic() - t0)))
-                rel = self._solve(sessions, options, days, require_all=False, strict_soft=False, time_limit=left)
-                if rel["status"] in ("OPTIMAL", "FEASIBLE"):
-                    unplaced = rel["unplaced"]
-                    if fixed_map:
-                        causes = causes + self._explain_lock_blockers(sessions, fixed_map, rel.get("unplaced_idx") or [])
-            grouped: Dict[str, int] = defaultdict(int)
-            for u in unplaced:
-                grouped[u.split(" (faculty")[0].split("h of ", 1)[-1]] += int(u.split("h of")[0] or 1)
-            notes = list(causes) + self._standalone_lock_note(sessions)
-            if not causes and unplaced:
-                notes.append("Most constrained sessions the solver could not fit (a hint, not an exhaustive list):")
-                notes += [f"  {k}: {v}h unplaced" for k, v in sorted(grouped.items(), key=lambda kv: -kv[1])[:12]]
+            lock_core: List[str] = []
+            locks_are_cause = False
+            if not zero_opt and not lock_problems and fixed_map:
+                # Are the LOCKS the reason?  Solve once without them: if that works, find the smallest set of
+                # locks that cannot live together (only proven conflicts are reported, never a guess).
+                verdict, lock_core = self._find_lock_core(sessions, soft_cons, fixed_map, days, total, t0)
+                locks_are_cause = verdict == "locks"
+                if verdict == "locks":
+                    proven = True
+            notes = list(causes)
+            if lock_core:
+                notes = lock_core + notes
             if not notes:
-                notes = ["The solver could not find a schedule satisfying all hard rules."]
+                notes = ["No single cause could be proven in the time available. The timetable is very tightly constrained: "
+                         "try a longer time limit, or remove some locks / reduce weekly hours and generate again."]
             status = "INFEASIBLE" if (proven or causes) else "TIMEOUT"
-            if status == "INFEASIBLE":
-                msg = "No conflict-free timetable exists for this input. "
+            if locks_are_cause:
+                msg = "Your locked slots cannot all be kept together. The slots below are the ones that conflict - nothing else is wrong."
+            elif status == "INFEASIBLE":
+                msg = "A conflict-free timetable is not possible with the current data. The reasons are listed below."
             else:
-                msg = ("Time limit reached before a complete conflict-free timetable was found. The input is "
-                       "very tight: raise the time limit or relax rules. ")
-            msg += "See conflicts for the exact cause."
+                msg = ("The time limit ran out before a complete timetable was found. Nothing is wrong with the data "
+                       "that we could prove; a longer time limit or fewer constraints should help.")
             return SolverResult(status, round(time.monotonic() - t0, 3), conflicts=notes, message=msg)
 
         # ---- build outputs + independent audit ----
@@ -699,6 +698,98 @@ class TimetableEngine:
                 subj = x.subject if len(x.subject) < 40 else x.subject[:37] + "..."
                 released.append(f"{subj} ({', '.join(x.classes)}) {lday[:3]} P{lslot}")
         return res, free_options, released
+
+    def _find_lock_core(self, sessions, soft_cons, fixed_map, days, total, t0):
+        """('locks', messages) when the locks are the cause, ('data', []) when the workload is infeasible even without
+        any lock, ('unknown', []) when that could not be decided in time.
+        The messages name a MINIMAL set of locks that cannot be kept together (every one of them is needed for the
+        conflict: remove any one and a timetable exists)."""
+        budget_end = t0 + total + 55.0                  # at most ~55 s of extra analysis after the main solve
+        by_id = {x.session_id: x for x in sessions}
+        ids = [sid for sid in fixed_map if sid in by_id]
+        calls = [0]
+
+        def infeasible(subset) -> Optional[bool]:
+            """True = proven impossible, False = a timetable exists, None = undecided."""
+            left = budget_end - time.monotonic()
+            if left < 3 or calls[0] > 60:
+                return None
+            calls[0] += 1
+            fm = {sid: fixed_map[sid] for sid in subset}
+            opts, zero = self._build_options(sessions, soft_cons, fm, days)
+            if zero:
+                return True
+            r = self._solve(sessions, opts, days, require_all=True, strict_soft=False, time_limit=min(left, 9.0), optimize=False)
+            if r["status"] in ("OPTIMAL", "FEASIBLE"):
+                return False
+            return True if r["status"] == "INFEASIBLE" else None
+
+        base = infeasible([])
+        if base is True:
+            return "data", []
+        if base is None:
+            return "unknown", []
+        if infeasible(ids) is not True:
+            return "unknown", []
+        core = list(ids)
+        chunk = max(1, len(core) // 2)
+        undecided = False
+        while True:
+            i = 0
+            while i < len(core):
+                rest = core[:i] + core[i + chunk:]
+                verdict = infeasible(rest) if rest else False
+                if verdict is True:
+                    core = rest
+                elif verdict is None:
+                    undecided = True
+                    i += chunk
+                else:
+                    i += chunk
+            if chunk == 1:
+                break
+            chunk = max(1, chunk // 2)
+        if infeasible(core) is not True or len(core) > 12:
+            return "unknown", []
+        self._core_minimal = not undecided
+        return "locks", self._describe_core(core, fixed_map, by_id)
+
+    def _describe_core(self, core, fixed_map, by_id) -> List[str]:
+        def label(x):
+            fac = (x.faculty or "").replace("|", " & ").strip()
+            who = f"{', '.join(x.classes)}" + (f"; {fac}" if fac and not is_unassigned(fac) else "")
+            subj = x.subject if len(x.subject) <= 48 else x.subject[:45] + "..."
+            return f"{subj} ({who})"
+        rows = [(label(by_id[sid]), f"{fixed_map[sid][0]} period {fixed_map[sid][1]}", by_id[sid]) for sid in core]
+        out: List[str] = []
+        listing = "; ".join(f"{n} at {w}" for n, w, _ in rows)
+        reason = self._core_reason([r[2] for r in rows], [fixed_map[sid] for sid in core])
+        if len(rows) == 1:
+            out.append(f"The lock {listing} cannot be satisfied: {reason} "
+                       f"Suggestion: unlock it or move it to another period; the other locks can stay.")
+        elif getattr(self, "_core_minimal", True):
+            out.append(f"These {len(rows)} locked slots cannot all be kept together: {listing}. {reason} "
+                       f"Suggestion: unlock or move any ONE of them - the rest can stay exactly as locked.")
+        else:
+            out.append(f"Some of these {len(rows)} locked slots cannot be kept together: {listing}. {reason} "
+                       f"Suggestion: unlock or move one or two of them (the most recently added first) and generate again.")
+        return out
+
+    @staticmethod
+    def _core_reason(items, slots) -> str:
+        facs = [{canon_person(p) for p in x.faculty.split("|") if p.strip() and not is_unassigned(p)} for x in items]
+        shared_f = set.intersection(*facs) if facs and all(facs) else set()
+        if len(items) == 1:
+            return "Even alone it leaves no valid place for the rest of that subject's teacher/division load."
+        if shared_f and len(items) >= 2:
+            return "One teacher is needed in all of them and the remaining free periods are not enough for the rest of that teacher's lectures."
+        classes = [set(x.classes) for x in items]
+        if classes and set.intersection(*classes):
+            return "They all belong to one division, and the periods left around them are too few for that division's remaining lectures and labs."
+        days = {d for d, _ in slots}
+        if len(days) == 1:
+            return f"All of them sit on {next(iter(days))}, which leaves too little room for the other lectures of the same teachers/divisions."
+        return "Together they take away every period that the remaining lectures of the same teachers or divisions could use."
 
     def _explain_lock_blockers(self, sessions, fixed_map, unplaced_idx) -> List[str]:
         """Turn 'these sessions did not fit' into messages a person can act on: which locks are involved

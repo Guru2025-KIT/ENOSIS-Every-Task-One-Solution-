@@ -413,3 +413,24 @@ def test_room_problems_never_block_the_timetable():
     assert dt["A"]["Tuesday_1"]["room"] == UNASSIGNED_ROOM
     ok, v = audit_timetable(dt, break_slots=[], holidays=[], rooms=[{"name": "Lab 3", "type": "lab"}], assignments=None, check_hours=False)
     assert not [x for x in v if "ROOM" in x]
+
+
+def test_locks_that_only_conflict_together_are_named_and_unrelated_locks_are_not():
+    """A 2-period lab needs two consecutive periods. Each lock alone leaves one such pair; both together leave none.
+    The report must name exactly those two locks (not the unrelated lock of another division)."""
+    def row(f, s, c, t="Theory", h=1):
+        return {"faculty": f, "subject": s, "className": c, "type": t, "batch": "-", "weeklyHours": h}
+    asg = [row("Dr. Aa", "Alpha", "X-1"), row("Dr. Bb", "Beta", "X-1"), row("Dr. Ll", "Zed Lab", "X-1", "Lab", 2),
+           row("Dr. Cc", "Gamma", "X-2"), row("Dr. Dd", "Delta", "X-2"), row("Dr. Mm", "Mu Lab", "X-2", "Lab", 2)]
+
+    def lock(i, a, day, slot):
+        return {"id": f"k{i}", "category": "Fixed Slot | Locked", "intent": "fixed", "facultyNames": [a["faculty"]],
+                "subjectNames": [a["subject"]], "classNames": [a["className"]], "days": [day], "slotNumbers": [slot]}
+    cons = [lock(1, asg[0], "Monday", 2), lock(2, asg[1], "Monday", 7), lock(3, asg[3], "Monday", 1)]
+    res = solve_from_dicts(asg, cons, time_slots_raw=time_slots_raw(), working_days=["Monday"], time_limit_seconds=15,
+                           rooms=make_rooms(4, 3))
+    assert res.status == "INFEASIBLE", (res.status, res.conflicts)
+    text = " ".join(res.conflicts)
+    assert "Alpha" in text and "Beta" in text and "Gamma" not in text, res.conflicts
+    assert "cannot all be kept together" in text and "Suggestion" in text
+    assert "hint, not an exhaustive" not in text and "NOT in the workload" not in text
