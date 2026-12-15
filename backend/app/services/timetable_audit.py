@@ -70,6 +70,9 @@ def _cell_entries(cell: dict) -> list[dict]:
     }]
 
 
+UNASSIGNED_ROOM = "To be assigned"
+
+
 def audit_timetable(
     detailed: dict[str, dict[str, dict]],
     *,
@@ -147,7 +150,7 @@ def audit_timetable(
                         fac_use[(canon_person(fp), day.lower(), slot)][sig].add(cls)
                         if (canon_person(fp), day.lower(), slot) in unavail:
                             v.append(f"UNAVAILABLE: {fp} teaches '{t_subj}' on {day} slot {slot} but is unavailable")
-                    if t_room:
+                    if t_room and t_room.lower() != UNASSIGNED_ROOM.lower():
                         # co-teachers of one session share its room: the session is (subject, batch, room)
                         room_use[(t_room.lower(), day.lower(), slot)][(t_subj.lower(), batch.lower() if not whole else "", t_room.lower())].add(cls)
                         if room_type:
@@ -233,7 +236,7 @@ def audit_entries(entries: list[dict], break_slots: Optional[Iterable[int]] = No
             v.append(f"BREAK: {e['division']} has '{e['subject']}' in break slot {e['slot']}")
         if e["faculty"] and not is_unassigned(str(e["faculty"])):
             fac[(canon_person(str(e["faculty"])),) + key][sig].add(e["division"])
-        if e["room"]:
+        if e["room"] and str(e["room"]).lower() != UNASSIGNED_ROOM.lower():
             # co-teachers (one row per teacher) share the session's room
             room[(str(e["room"]).lower(),) + key][(str(e["subject"]).lower(), str(e.get("batch") or "").lower(), str(e["room"]).lower())].add(e["division"])
     for k, sigs in fac.items():

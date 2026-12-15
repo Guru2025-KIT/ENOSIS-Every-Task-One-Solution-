@@ -39,6 +39,9 @@ class Assignment:
     weekly_hours: int = 3
     subject_code: str = ""
     joint_group_id: Optional[str] = None
+    parallel_batches: bool = False   # lab only: Batch 1 and Batch 2 of this course run at the SAME time (different labs)
+    par_key: str = ""                # set by the batch layout: pairs the two sessions that must start together
+    block_size: int = 1          # theory only: this many consecutive periods form ONE lecture (e.g. 2 = a 2-hour block)
 
 
 @dataclass
@@ -58,7 +61,6 @@ class Constraint:
     faculty_names: List[str] = field(default_factory=list)
     subject_names: List[str] = field(default_factory=list)
     class_names: List[str] = field(default_factory=list)
-    batch_names: List[str] = field(default_factory=list)
     days: List[str] = field(default_factory=list)
     slot_numbers: List[int] = field(default_factory=list)
 
@@ -75,6 +77,7 @@ class SolverSession:
     duration: int      # consecutive teaching slots required
     session_index: int
     joint_group_id: Optional[str] = None
+    par_key: str = ""   # labs: sessions sharing a key (the two batches of a parallel lab) start together
 
 
 @dataclass
@@ -113,7 +116,15 @@ class TimetableCpSatSolver:
         lecture_duration_minutes: int = 60,
         lab_duration_minutes: int = 120,
         rooms: Optional[List[Dict[str, Any]]] = None,
+        class_strengths: Optional[Dict[str, int]] = None,
+        home_rooms: Optional[Dict[str, str]] = None,
+        lab_groups: Optional[Dict[str, int]] = None,
     ):
+        self.class_strengths = class_strengths or {}
+        # optional explicit class -> home classroom map (otherwise derived from capacity)
+        self.parallel_notes: List[str] = []
+        self.lab_groups_hint = {str(k): int(v) for k, v in (lab_groups or {}).items() if k and v}
+        self.home_rooms_hint = {str(k): str(v) for k, v in (home_rooms or {}).items() if k and v}
         self.assignments = assignments
         # Sort by start_time if present to preserve exact chronological order without breaking contiguous lab checks
         if any(s.start_time for s in time_slots):
@@ -152,9 +163,48 @@ class TimetableCpSatSolver:
             for c in group:
                 self.group_lookup[c] = group
 
-        # Classroom and Lab room allocation temporarily disabled while batch allotments are stabilized.
+        all_cls_names = sorted(list({a.class_name for a in self.assignments if a.class_name}))
         self.home_classrooms: Dict[str, str] = {}
+        # Track which real classroom names are already assigned (1-to-1 guarantee)
+        _used_real_rooms: set = set()
+        _synthetic_idx = 0
+        for c_idx, c_name in enumerate(all_cls_names):
+            if self.classrooms:
+                # Find the next real classroom not yet used by another class
+                assigned = None
+                for cr in self.classrooms:
+                    cr_name = cr.get("name", f"Classroom {c_idx + 1}")
+                    if cr_name not in _used_real_rooms:
+                        assigned = cr_name
+                        _used_real_rooms.add(cr_name)
+                        break
+                if assigned is None:
+                    # Overflow: all real rooms taken — generate a unique synthetic name
+                    while f"Room {101 + _synthetic_idx}" in _used_real_rooms:
+                        _synthetic_idx += 1
+                    assigned = f"Room {101 + _synthetic_idx}"
+                    _used_real_rooms.add(assigned)
+                    _synthetic_idx += 1
+                self.home_classrooms[c_name] = assigned
+            else:
+                self.home_classrooms[c_name] = f"Room {101 + c_idx}"
+
+        # Dedicated Lab Rooms: map each unique lab subject to at most 2 dedicated laboratories (never more than 2)
         self.subject_lab_rooms: Dict[str, List[str]] = {}
+        lab_subjects = sorted(list({
+            a.subject for a in self.assignments 
+            if (a.type and a.type.lower() == "lab") or "lab" in a.subject.lower() or "laboratory" in a.subject.lower()
+        }))
+        for idx, sub_name in enumerate(lab_subjects):
+            assigned_labs = []
+            if self.labs_pool:
+                l_count = len(self.labs_pool)
+                lab1 = self.labs_pool[(idx * 2) % l_count].get("name", f"Lab {(idx * 2) % l_count + 1}")
+                lab2 = self.labs_pool[(idx * 2 + 1) % l_count].get("name", f"Lab {(idx * 2 + 1) % l_count + 1}")
+                assigned_labs = [lab1, lab2] if lab1 != lab2 else [lab1]
+            else:
+                assigned_labs = [f"Lab {(idx * 2) % 6 + 1}", f"Lab {(idx * 2 + 1) % 6 + 1}"]
+            self.subject_lab_rooms[sub_name] = assigned_labs
 
 
     # -------------------------------------------------------------- #
@@ -163,6 +213,11 @@ class TimetableCpSatSolver:
 
     def _normalize(self, text: str) -> str:
         return text.strip().lower()
+
+    def _fac_key(self, faculty: str) -> str:
+        """Teacher identity for grouping; every 'no teacher' placeholder ('-', '.', 'TBA', blank ...) is the same key."""
+        from app.services.timetable_audit import is_unassigned
+        return "" if is_unassigned(faculty or "") else self._normalize(faculty)
 
     def _parse_time_to_minutes(self, time_str: str) -> Optional[int]:
         if not time_str or not time_str.strip():
@@ -207,79 +262,20 @@ class TimetableCpSatSolver:
         return True
 
     def _string_match(self, pattern: str, target: str) -> bool:
+        """Name match: equality / containment on canonical names, or >=75% token overlap.
+        (The old rule matched ANY shared 3+ letter token, so 'Prof. Patil' matched every
+        other 'Prof.' and a lock on 'SY Theory 1' also matched 'SY Theory 2'.)"""
         if not pattern or not target:
             return False
         p, t = pattern.lower().strip(), target.lower().strip()
-        if p == t:
+        if p == t or p in t or t in p:
             return True
-        # Safe prefix/substring matching only when reasonably specific (e.g. "Mon" vs "Monday")
-        if min(len(p), len(t)) >= 3 and (p in t or t in p):
-            # Guard against short numeric mismatches like "Batch 1" vs "Batch 2" or "PE-1" vs "PE-2"
-            p_nums = re.findall(r"\d+|\b(?:i|ii|iii|iv|v|vi)\b", p)
-            t_nums = re.findall(r"\d+|\b(?:i|ii|iii|iv|v|vi)\b", t)
-            if p_nums and t_nums and p_nums != t_nums:
-                return False
-            return True
-        return False
-
-    def _is_lab_label(self, text: str) -> bool:
-        return bool(re.search(r"\b(lab|laboratory|practical|workshop)\b", (text or "").lower()))
-
-    def _subject_match(self, pattern: str, target: str, sess_type: str = "") -> bool:
-        if not pattern or not target:
+        stop = {"prof", "dr", "mr", "mrs", "ms", "the", "and", "lab", "theory"}
+        pt = {x for x in re.findall(r"[a-z0-9]{2,}", p) if x not in stop}
+        tt = {x for x in re.findall(r"[a-z0-9]{2,}", t) if x not in stop}
+        if not pt or not tt:
             return False
-        p = re.sub(r"\s+", " ", pattern.lower()).strip()
-        t = re.sub(r"\s+", " ", target.lower()).strip()
-        if p == t:
-            return True
-
-        # Do not match explicit Theory constraints to Lab sessions or vice versa
-        p_is_lab = self._is_lab_label(p)
-        t_is_lab = (sess_type.lower() == "lab") or self._is_lab_label(t)
-        if p_is_lab and not t_is_lab:
-            return False
-        if not p_is_lab and self._is_lab_label(t):
-            return False
-
-        # Never merge different Roman/Arabic course editions (e.g. Mini Project -II vs -IV)
-        p_nums = re.findall(r"\d+|\b(?:i|ii|iii|iv|v|vi)\b", p)
-        t_nums = re.findall(r"\d+|\b(?:i|ii|iii|iv|v|vi)\b", t)
-        if p_nums != t_nums and (p_nums or t_nums):
-            return False
-
-        if min(len(p), len(t)) >= 4 and (p in t or t in p):
-            return True
-
-        stop = {"lab", "laboratory", "practical", "workshop", "in", "and", "of", "the", "for", "to", "tools"}
-        pt = {w for w in re.findall(r"[a-z0-9]{2,}", p) if w not in stop}
-        tt = {w for w in re.findall(r"[a-z0-9]{2,}", t) if w not in stop}
-        return bool(pt and tt and pt == tt and len(pt) >= 2)
-
-    def _faculty_match(self, pattern: str, target: str) -> bool:
-        if not pattern or not target:
-            return False
-        def _clean(s: str) -> List[str]:
-            parts = []
-            for raw in re.split(r"[/|;]+", s.lower()):
-                c = re.sub(r"\b(dr|prof|mr|mrs|ms|miss)\b\.?", "", raw)
-                c = re.sub(r"\s+", " ", c).strip()
-                if c:
-                    parts.append(c)
-            return parts
-        ps = _clean(pattern)
-        ts = _clean(target)
-        for p in ps:
-            for t in ts:
-                if p == t or (min(len(p), len(t)) >= 5 and (p in t or t in p)):
-                    return True
-        return False
-
-    def _batch_match(self, pattern: str, target: str) -> bool:
-        if not pattern or not target:
-            return False
-        def _split(s: str) -> Set[str]:
-            return {x.strip().lower() for x in re.split(r"[;|]+", s) if x.strip()}
-        return bool(_split(pattern) & _split(target))
+        return len(pt & tt) / min(len(pt), len(tt)) >= 0.75 and len(pt & tt) >= 1 and (len(pt) > 1 or len(tt) > 1 or pt == tt)
 
     def _class_match(self, c1: str, c2: str) -> bool:
         if not c1 or not c2:
@@ -330,8 +326,8 @@ class TimetableCpSatSolver:
 
         # 2. MDM / EMDM / Multidisciplinary Minor
         if (
-            re.search(r"\b(e?mdm[\s\-_]*\d*|multidisciplinary\s*minor)\b", sn_lo)
-            or re.search(r"\b(e?mdm[\s\-_]*\d*|multidisciplinary\s*minor)\b", cat_lo)
+            re.search(r"\b(e?mdm|multidisciplinary\s*minor)\b", sn_lo)
+            or re.search(r"\b(e?mdm|multidisciplinary\s*minor)\b", cat_lo)
         ):
             m = re.search(r"\b(e?mdm[\s\-_]*\d+)\b", sn_lo) or re.search(r"\b(e?mdm[\s\-_]*\d+)\b", cat_lo)
             basket_id = m.group(1).upper().replace(" ", "-") if m else "MDM"
@@ -339,8 +335,8 @@ class TimetableCpSatSolver:
 
         # 3. OE / Open Elective / Institute Elective
         if (
-            re.search(r"\b(oe[\s\-_]*\d*|open\s*elective[\s\-_]*\d*|institute\s*elective)\b", sn_lo)
-            or re.search(r"\b(oe[\s\-_]*\d*|open\s*elective[\s\-_]*\d*|institute\s*elective)\b", cat_lo)
+            re.search(r"\b(oe|open\s*elective|institute\s*elective)\b", sn_lo)
+            or re.search(r"\b(oe|open\s*elective|institute\s*elective)\b", cat_lo)
         ):
             m = re.search(r"\b(oe[\s\-_]*\d+)\b", sn_lo) or re.search(r"\b(open\s*elective[\s\-_]*\d+)\b", sn_lo) or re.search(r"\b(oe[\s\-_]*\d+)\b", cat_lo)
             basket_id = m.group(1).upper().replace(" ", "-") if m else "OE"
@@ -348,8 +344,8 @@ class TimetableCpSatSolver:
 
         # 4. PE / Professional Elective / Department Elective / Program Elective
         if (
-            re.search(r"\b(pe[\s\-_]*\d*|dept\s*elective|department\s*elective|program\s*elective|professional\s*elective)\b", sn_lo)
-            or re.search(r"\b(pe[\s\-_]*\d*|dept\s*elective|department\s*elective|program\s*elective|professional\s*elective)\b", cat_lo)
+            re.search(r"\b(pe|dept\s*elective|department\s*elective|program\s*elective|professional\s*elective)\b", sn_lo)
+            or re.search(r"\b(pe|dept\s*elective|department\s*elective|program\s*elective|professional\s*elective)\b", cat_lo)
         ):
             m = re.search(r"\b(pe[\s\-_]*\d+)\b", sn_lo) or re.search(r"\b(professional\s*elective[\s\-_]*\d+)\b", sn_lo) or re.search(r"\b(dept\s*elective[\s\-_]*\d+)\b", sn_lo) or re.search(r"\b(pe[\s\-_]*\d+)\b", cat_lo)
             basket_id = m.group(1).upper().replace(" ", "-") if m else "PE"
@@ -362,29 +358,32 @@ class TimetableCpSatSolver:
         return "CORE", "CORE"
 
     def _get_home_classroom(self, class_name: str) -> str:
-        return ""
+        if not class_name:
+            return self.classrooms[0].get("name", "Classroom 1") if self.classrooms else "Room 101"
+        if class_name in self.home_classrooms:
+            return self.home_classrooms[class_name]
+        # Late-appearing class — assign the first real room not yet taken by any other class,
+        # or fall back to a unique synthetic name.
+        used = set(self.home_classrooms.values())
+        if self.classrooms:
+            for cr in self.classrooms:
+                cr_name = cr.get("name", "Classroom 1")
+                if cr_name not in used:
+                    self.home_classrooms[class_name] = cr_name
+                    return cr_name
+        # All real rooms taken or no real rooms — generate unique synthetic name
+        idx = 101
+        while f"Room {idx}" in used:
+            idx += 1
+        rm = f"Room {idx}"
+        self.home_classrooms[class_name] = rm
+        return rm
 
 
     def _intent_from_raw(self, intent_raw: str, category_raw: str) -> str:
         """Normalise intent regardless of how Flutter encoded it."""
         intent = (intent_raw or "").lower().strip()
         cat = (category_raw or "").lower()
-
-        # Specific soft-preference intents BEFORE the generic 'avoid'/'blacklist'
-        # clause below: "avoid first period" contains "avoid", so the generic check
-        # would collapse it to "avoid" -> _is_hard_constraint then treats it as a
-        # HARD block (when faculty/class present), turning a soft preference into a
-        # hard rule.  (#3 solver side — mirrors the Flutter _resolveIntent fix.)
-        if intent in ("avoid_first_period", "avoid_last_period", "workload_balance", "no_theory_after_lunch"):
-            return intent
-        if "no theory after lunch" in cat:
-            return "no_theory_after_lunch"
-        if "avoid first period" in cat:
-            return "avoid_first_period"
-        if "avoid last period" in cat:
-            return "avoid_last_period"
-        if "workload balance" in cat:
-            return "workload_balance"
 
         # Check explicit avoid/blacklist first
         if intent in ("avoid", "blacklist") or any(kw in cat for kw in ("unavailable", "block", "leave")):
@@ -487,8 +486,7 @@ class TimetableCpSatSolver:
             parsed.append(Constraint(
                 id=c.id, category=c.category, intent=intent,
                 faculty_names=c.faculty_names, subject_names=c.subject_names,
-                class_names=c.class_names, batch_names=c.batch_names,
-                days=c.days, slot_numbers=c.slot_numbers,
+                class_names=c.class_names, days=c.days, slot_numbers=c.slot_numbers,
             ))
 
         return holidays, parsed
@@ -502,22 +500,18 @@ class TimetableCpSatSolver:
         if con.faculty_names:
             has_filter = True
             fac_parts = [f.strip() for f in sess.faculty.split("|")]
-            if not any(self._faculty_match(fn, fp)
+            if not any(self._string_match(fn, fp)
                         for fn in con.faculty_names for fp in fac_parts):
                 return False
         if con.subject_names:
             has_filter = True
             subj_parts = [s.strip() for s in sess.subject.split("|")]
-            if not any(self._subject_match(sn, sp, sess.type)
+            if not any(self._string_match(sn, sp)
                         for sn in con.subject_names for sp in subj_parts):
                 return False
         if con.class_names:
             has_filter = True
             if not any(self._class_match(cn, cls) for cn in con.class_names for cls in sess.classes):
-                return False
-        if con.batch_names:
-            has_filter = True
-            if not any(self._batch_match(bn, sess.batch) for bn in con.batch_names):
                 return False
         if not has_filter:
             if not con.days and not con.slot_numbers:
@@ -527,6 +521,180 @@ class TimetableCpSatSolver:
     # -------------------------------------------------------------- #
     # Session building                                                  #
     # -------------------------------------------------------------- #
+
+    def _regroup_lab_batches(self, lab_assignments: List[Assignment]) -> List[Assignment]:
+        """Lay out the lab batch-groups of every class.
+
+        Real departments split a class into a few batch-groups (e.g. 80 students ->
+        A1,A2 | A3,A4). Each group does a given lab course ONCE a week, and different
+        groups of the same class run different labs in parallel. The workload sheet only
+        says how many practical hours each teacher has, so the importer produces a
+        number of 2h blocks per teacher with round-robin batch names. Here those blocks are
+        turned into a clean layout, with everything derived from the data:
+
+          groups(class)  = explicit hint, else the MOST COMMON number of blocks a lab course
+                           of that class has (a normal lab = one block per group)
+          teacher with n blocks  -> covers n distinct groups of the course
+          several teachers       -> they share each group's session (co-teaching, same time,
+                                    same lab) instead of repeating the course
+          same teacher again     -> a genuine extra weekly session (extra group label)
+        """
+        from dataclasses import replace
+
+        def nat(x: str):
+            return [int(t) if t.isdigit() else t.lower() for t in re.split(r"(\d+)", x)]
+
+        def by_fac_keys(bl):
+            return {self._normalize(a.faculty) for a in bl}
+
+        blank = ("", "-", "all")
+        hint = getattr(self, "lab_groups_hint", {}) or {}
+        by_class: Dict[str, List[Assignment]] = defaultdict(list)
+        for a in lab_assignments:
+            by_class[a.class_name].append(a)
+        out: List[Assignment] = []
+        for cls, items in by_class.items():
+            courses: Dict[str, List[Assignment]] = defaultdict(list)
+            for a in items:
+                courses[self._normalize(re.sub(r"\s+", " ", a.subject))].append(a)
+            # how many batch groups does this class have?  Each teacher covers as many groups as
+            # they have lab blocks, so the most common "blocks per teacher" of a class's lab
+            # courses is its group count (explicit hint wins).
+            per_fac: Dict[int, int] = defaultdict(int)
+            for v in courses.values():
+                cnt: Dict[str, int] = defaultdict(int)
+                for a in v:
+                    cnt[self._normalize(a.faculty)] += 1
+                per_fac[max(cnt.values())] += 1
+            labels = sorted({a.batch.strip() for a in items if (a.batch or "").strip().lower() not in blank}, key=nat)
+            mode = sorted(per_fac.items(), key=lambda kv: (-kv[1], -kv[0]))[0][0] if per_fac else 1
+            # a class has AT MOST two batch groups unless lab_groups says otherwise (Batch 1 / Batch 2
+            # run two labs in parallel and swap them on other days)
+            # 3+ batch labels of ANY naming (Batch 1..N, A1..A3, B1..B3, G1..) mean the class really has that many groups
+            generic = list(labels)
+            if len(generic) >= 3:
+                # the data itself names 3+ batches ("Batch 1".."Batch N"): the class really has that many batch groups
+                groups = int(hint.get(cls, 0) or 0) or min(len(labels), 6)
+            else:
+                groups = int(hint.get(cls, 0) or 0) or max(1, min(mode, 2))
+            names = labels[:groups]
+            i = 0
+            while len(names) < groups:
+                i += 1
+                cand = f"Batch {i}"
+                if cand not in names:
+                    names.append(cand)
+            names.sort(key=nat)
+
+            # "explicit": every lab course of the class already carries distinct, user-given batch labels
+            explicit = all(
+                len({(a.batch or "").strip() for a in v}) == len(v)
+                and all((a.batch or "").strip().lower() not in blank for a in v)
+                for v in courses.values()) and len(labels) >= 2
+            for blocks in courses.values():
+                if any(a.parallel_batches for a in blocks):
+                    pl = self._parallel_course(cls, blocks, names, nat)
+                    if pl is not None:
+                        out.extend(pl)
+                        continue
+                if len(blocks) == 1 and (blocks[0].batch or "").strip().lower() in blank:
+                    out.append(blocks[0])            # whole-class lab, nothing to spread
+                    continue
+                given = [(a.batch or "").strip() for a in blocks]
+                if explicit and all(g.lower() not in blank for g in given) and len(set(given)) == len(given):
+                    out.extend(blocks)               # the data names a distinct batch for every block: keep as given
+                    continue
+                by_fac: Dict[str, List[Assignment]] = {}
+                for a in blocks:
+                    by_fac.setdefault(self._normalize(a.faculty), []).append(a)
+                slots: Dict[int, List[Assignment]] = defaultdict(list)
+                for fac_blocks in by_fac.values():
+                    for gi, a in enumerate(fac_blocks):
+                        slots[gi].append(a)
+                for gi in sorted(slots):
+                    grp = slots[gi]
+                    label = names[gi % len(names)]      # more blocks than groups = a second weekly session for a group
+                    facs, seen = [], set()
+                    for a in grp:
+                        k = self._normalize(a.faculty)
+                        if k not in seen:
+                            seen.add(k)
+                            facs.append(a.faculty.strip())
+                    out.append(replace(grp[0], batch=label, faculty=" | ".join(facs),
+                                       weekly_hours=max(a.weekly_hours for a in grp)))
+        return out
+
+    def _parallel_course(self, cls: str, blocks: List[Assignment], names: List[str], nat) -> Optional[List[Assignment]]:
+        """A lab course flagged 'all batches in parallel': one session per weekly block for EACH batch of the class
+        (two, three or more), tied together (same day + start, different lab rooms, different teachers). Returns None
+        (and leaves a note) when the data cannot support it, so the course is laid out the normal way instead."""
+        from dataclasses import replace
+        blank = ("", "-", "all")
+        subj = blocks[0].subject
+        labelled = all((a.batch or "").strip().lower() not in blank for a in blocks)
+        given = sorted({a.batch.strip() for a in blocks}, key=nat) if labelled else []
+        labs_ = given if len(given) >= 2 else list(names)
+        while len(labs_) < 2:
+            labs_.append(f"Batch {len(labs_) + 1}")
+        labs_ = sorted(labs_, key=nat)
+        per: Dict[str, List[Assignment]] = {l_: [] for l_ in labs_}
+        if len(given) >= 2:
+            for a in blocks:
+                per[a.batch.strip()].append(a)
+        else:
+            order: List[str] = []
+            for a in blocks:
+                k = self._normalize(a.faculty)
+                if k not in order:
+                    order.append(k)
+            for a in blocks:
+                per[labs_[order.index(self._normalize(a.faculty)) * len(labs_) // max(1, len(order))]].append(a)
+        if any(not v for v in per.values()):
+            self.parallel_notes.append(f"'{subj}' ({cls}) needs a different teacher for every batch to run all batches at the same time; "
+                                       f"not enough teachers are given, so the batches follow each other.")
+            return None
+        facs = [{self._normalize(a.faculty) for a in per[l_]} for l_ in labs_]
+        for x in range(len(facs)):
+            for y in range(x + 1, len(facs)):
+                if facs[x] & facs[y]:
+                    self.parallel_notes.append(f"'{subj}' ({cls}): the same teacher is given to {labs_[x]} and {labs_[y]}, so they cannot run at the "
+                                               f"same time. Give each batch its own teacher.")
+                    return None
+        lay: Dict[str, List[Assignment]] = {}
+        for lab in labs_:
+            by_fac: Dict[str, List[Assignment]] = {}
+            for a in per[lab]:
+                by_fac.setdefault(self._normalize(a.faculty), []).append(a)
+            slots: Dict[int, List[Assignment]] = defaultdict(list)
+            for fb in by_fac.values():
+                for gi, a in enumerate(fb):
+                    slots[gi].append(a)
+            res = []
+            for gi in sorted(slots):
+                grp = slots[gi]
+                fl, seen = [], set()
+                for a in grp:
+                    k = self._normalize(a.faculty)
+                    if k not in seen:
+                        seen.add(k)
+                        fl.append(a.faculty.strip())
+                res.append(replace(grp[0], batch=lab, faculty=" | ".join(fl), weekly_hours=max(a.weekly_hours for a in grp)))
+            lay[lab] = res
+        n = min(len(v) for v in lay.values())
+        out: List[Assignment] = []
+        for lab in labs_:
+            for gi, a in enumerate(lay[lab]):
+                same_len = gi < n and len({lay[l_][gi].weekly_hours for l_ in labs_}) == 1
+                out.append(replace(a, par_key=(f"{cls}|{self._normalize(subj)}|{gi}" if same_len else "")))
+        return out
+
+    @staticmethod
+    def _theory_units(hours: int, block: int) -> List[int]:
+        """Weekly theory hours -> lecture lengths: 'block' consecutive periods per lecture, any rest as single periods."""
+        hours, block = max(0, int(hours)), max(1, int(block or 1))
+        if block <= 1:
+            return [1] * hours
+        return [block] * (hours // block) + [1] * (hours % block)
 
     def _build_sessions(self) -> List[SolverSession]:
         sessions: List[SolverSession] = []
@@ -546,9 +714,7 @@ class TimetableCpSatSolver:
         cohort_baskets = defaultdict(list)
         cohort_family_baskets = defaultdict(list)
         for a in self.assignments:
-            has_explicit_batch = bool(a.batch and a.batch.strip() not in ("-", "All", ""))
-            is_lab_type = a.type.lower() == "lab" or has_explicit_batch
-            if not is_lab_type:
+            if a.type.lower() == "theory":
                 cats = " ".join(subject_constraint_cats.get(self._normalize(a.subject), []))
                 family, basket_id = self._extract_elective_basket(a.subject, cats)
                 if family in ("MDM", "PE", "OE", "ELECTIVE"):
@@ -557,15 +723,19 @@ class TimetableCpSatSolver:
                     cohort_family_baskets[(cohort, family)].append(a)
 
         for a in self.assignments:
-            has_explicit_batch = bool(a.batch and a.batch.strip() not in ("-", "All", ""))
-            t = "lab" if (a.type.lower() == "lab" or has_explicit_batch) else "theory"
+            t = a.type.lower()
             if t == "theory":
+                # an explicit Parallel Group from the workload sheet ("PG:<name>") always wins: every course of
+                # the group is one parallel session (students choose one), each in its own room
+                if str(a.joint_group_id or "").startswith("PG:"):
+                    parallel_elective[f"pg_{self._normalize(a.joint_group_id)}"].append(a)
+                    continue
                 # Check explicit parallel constraints first
                 par_id = None
                 for con in self.constraints:
                     if ("parallel" in (con.intent or "").lower()
                             or "parallel" in con.category.lower()) and con.subject_names:
-                        if any(self._subject_match(sn, a.subject, "Theory") for sn in con.subject_names):
+                        if any(self._string_match(sn, a.subject) for sn in con.subject_names):
                             par_id = f"par_{self._normalize(con.subject_names[0])}"
                             break
                 if par_id:
@@ -590,9 +760,11 @@ class TimetableCpSatSolver:
                         or "open elective" in a.subject.lower()
                     )
                     if is_lock and is_cohort_elective:
-                        if con.subject_names and any(self._subject_match(sn, a.subject, "Theory") for sn in con.subject_names):
+                        if con.subject_names and any(self._string_match(sn, a.subject) for sn in con.subject_names):
                             if any(self._class_match(cn, a.class_name) for cn in con.class_names):
-                                cohort_lock_key = f"cohort_lock_{cohort}_{self._normalize(a.subject)}"
+                                # an explicit joint_group_id is the admin's declaration: honour it across cohorts
+                                cohort_lock_key = (f"jg_{a.joint_group_id}" if a.joint_group_id
+                                                   else f"cohort_lock_{cohort}_{self._normalize(a.subject)}")
                                 break
                 if cohort_lock_key:
                     joint_theory[cohort_lock_key].append(a)
@@ -615,9 +787,15 @@ class TimetableCpSatSolver:
                         parallel_elective[par_basket_key].append(a)
                         continue
 
-                    # 3. Single OE / MDM subject shared across multiple divisions of a cohort
-                    if len(basket_group) >= 2:
-                        joint_theory[f"cohort_{cohort.lower()}_{family.lower()}_{self._normalize(a.subject)}_{self._normalize(a.faculty)}"].append(a)
+                    # 3. Same elective, same teacher, several divisions of one cohort => ONE combined lecture
+                    #    (a teacher cannot be in two rooms; an elective is attended by the cohort together)
+                    # ("no teacher" placeholders - '-', '.', 'TBA', blank - all count as the same: no teacher)
+                    twins = [x for x in cohort_family_baskets.get((cohort, family), [])
+                             if self._normalize(x.subject) == self._normalize(a.subject)
+                             and self._fac_key(x.faculty) == self._fac_key(a.faculty)
+                             and x.class_name != a.class_name]
+                    if twins and not a.joint_group_id:
+                        joint_theory[f"elec_{cohort.lower()}_{family.lower()}_{self._normalize(a.subject)}_{self._fac_key(a.faculty)}"].append(a)
                         continue
 
                 # Merge into joint theory if explicitly tagged or part of combined_groups with matching subject+faculty
@@ -646,12 +824,12 @@ class TimetableCpSatSolver:
             first = group[0]
             all_cls: Set[str] = {a.class_name for a in group if a.class_name}
             hours = max(a.weekly_hours for a in group)
-            for h in range(hours):
+            for h, dur in enumerate(self._theory_units(hours, max(a.block_size for a in group))):
                 sessions.append(SolverSession(
                     session_id=f"{key}_h{h}", faculty=first.faculty,
                     subject=first.subject, subject_code=first.subject_code,
                     type="Theory", batch="-", classes=sorted(all_cls),
-                    duration=1, session_index=h, joint_group_id=first.joint_group_id,
+                    duration=dur, session_index=h, joint_group_id=first.joint_group_id,
                 ))
 
         # 2. Parallel electives: merge into ONE slot (different faculty teach
@@ -664,22 +842,30 @@ class TimetableCpSatSolver:
                     unique_tracks[track_k] = a
 
             track_assignments = list(unique_tracks.values())
-            subj = " | ".join(a.subject for a in track_assignments)
-            fac  = " | ".join(a.faculty for a in track_assignments)
-            code = " | ".join(a.subject_code or a.subject for a in track_assignments)
             hours = max(a.weekly_hours for a in track_assignments)
 
             # Strictly restrict parallel elective divisions to ONLY the target cohort year (e.g. TY only to TY)
             target_cohort = self._get_cohort(track_assignments[0].class_name if track_assignments else "")
-            all_classes_set = {a.class_name for a in group if a.class_name and self._get_cohort(a.class_name) == target_cohort}
-            cohort_siblings = [c for c in self._get_cohort_siblings(track_assignments[0].class_name if track_assignments else "") if self._get_cohort(c) == target_cohort]
-            classes = sorted(list(all_classes_set | set(cohort_siblings)))
+            if p_id.startswith("pg_"):
+                classes = sorted({a.class_name for a in group if a.class_name})      # exactly the classes the sheet lists
+            else:
+                all_classes_set = {a.class_name for a in group if a.class_name and self._get_cohort(a.class_name) == target_cohort}
+                cohort_siblings = [c for c in self._get_cohort_siblings(track_assignments[0].class_name if track_assignments else "") if self._get_cohort(c) == target_cohort]
+                classes = sorted(list(all_classes_set | set(cohort_siblings)))
 
-            for h in range(hours):
+            pblock = max(a.block_size for a in track_assignments)
+            units = self._theory_units(hours, pblock)
+            starts = [sum(units[:k]) for k in range(len(units))]
+            for h, dur in enumerate(units):
+                # a track only takes part in as many parallel sessions as it has hours
+                act = [a for a in track_assignments if a.weekly_hours > starts[h]]
+                subj = " | ".join(a.subject for a in act)
+                fac = " | ".join(a.faculty for a in act)
+                code = " | ".join(a.subject_code or a.subject for a in act)
                 sessions.append(SolverSession(
                     session_id=f"{p_id}_h{h}", faculty=fac,
                     subject=subj, subject_code=code, type="Theory",
-                    batch="-", classes=classes, duration=1, session_index=h,
+                    batch="-", classes=classes, duration=dur, session_index=h,
                 ))
 
         # 3. Individual (division-specific theory + labs)
@@ -687,33 +873,39 @@ class TimetableCpSatSolver:
         lab_individual: List[Assignment] = []
 
         for idx, a in enumerate(individual):
-            has_explicit_batch = bool(a.batch and a.batch.strip() not in ("-", "All", ""))
-            t = "lab" if (a.type.lower() == "lab" or has_explicit_batch) else a.type.lower()
-            if t == "lab":
-                lab_individual.append(a)
-            else:
+            t = a.type.lower()
+            if t == "theory":
                 theory_individual.append(a)
+            elif t == "lab":
+                lab_individual.append(a)
 
         # Emit theory sessions
         for idx, a in enumerate(theory_individual):
-            for h in range(a.weekly_hours):
+            for h, dur in enumerate(self._theory_units(a.weekly_hours, a.block_size)):
                 sessions.append(SolverSession(
                     session_id=f"th_{id(a)}_h{h}", faculty=a.faculty,
                     subject=a.subject, subject_code=a.subject_code,
                     type="Theory", batch="-", classes=[a.class_name],
-                    duration=1, session_index=h,
+                    duration=dur, session_index=h,
                 ))
 
-        # Emit lab sessions — strictly satisfy configured lab duration (e.g. 100 min or 120 min, minimum 2 consecutive slots)
+        # Emit lab sessions — enforce: each lab block is >= 2 consecutive slots
         lab_slots = max(2, self.lab_slots_per_session)
+        lab_individual = self._regroup_lab_batches(lab_individual)
         for a in lab_individual:
-            if a.weekly_hours <= 0:
-                continue
             bl = (a.batch if a.batch and a.batch not in ("-", "All", "") else "All").strip()
-            # Standard workload specifies 2h per lab session (or lab_slots * 1h); always enforce dur = lab_slots slots
-            dur = lab_slots
-            blocks = max(1, a.weekly_hours // 2) if a.weekly_hours >= 2 else 1
-            for b in range(blocks):
+            # If lab assignment has weekly_hours >= lab_slots, emit in blocks of lab_slots
+            # Hours are preserved EXACTLY: full blocks of `lab_slots`, plus one shorter block
+            # for any remainder (e.g. 3h with 2h blocks -> one 3h block; previously the extra hour vanished).
+            total_h = max(1, a.weekly_hours)
+            dur = lab_slots if total_h >= lab_slots else total_h
+            if total_h % dur and total_h <= dur + 1:
+                sizes = [total_h]          # e.g. 3h with 2h blocks -> one contiguous 3h session
+            else:
+                sizes = [dur] * (total_h // dur)
+                if total_h % dur:
+                    sizes.append(total_h % dur)
+            for b, size in enumerate(sizes):
                 sessions.append(SolverSession(
                     session_id=f"lab_{id(a)}_{bl.replace(' ', '_')}_b{b}",
                     faculty=a.faculty,
@@ -722,8 +914,9 @@ class TimetableCpSatSolver:
                     type="Lab",
                     batch=bl,
                     classes=[a.class_name],
-                    duration=dur,
+                    duration=size,
                     session_index=b,
+                    par_key=(f"{a.par_key}|{b}" if a.par_key else ""),
                 ))
 
         return sessions
@@ -746,9 +939,6 @@ class TimetableCpSatSolver:
         pre_assigned_faculty_busy: Optional[Set[Tuple[str, str, int]]] = None,
         pre_assigned_class_busy: Optional[Set[Tuple[str, str, int]]] = None,
         pre_assigned_room_busy: Optional[Set[Tuple[str, str, int]]] = None,
-        pre_assigned_batch_busy: Optional[Set[Tuple[str, str, int, str]]] = None,
-        pre_assigned_any_batch_busy: Optional[Set[Tuple[str, str, int]]] = None,
-        pre_assigned_lab_subj_busy: Optional[Set[Tuple[str, str, int, str]]] = None,
     ) -> Optional[SolverResult]:
 
         if not sessions:
@@ -761,9 +951,7 @@ class TimetableCpSatSolver:
 
         pre_fac = pre_assigned_faculty_busy or set()
         pre_cls = pre_assigned_class_busy or set()
-        pre_batch = pre_assigned_batch_busy or set()
-        pre_any_batch = pre_assigned_any_batch_busy or set()
-        pre_lab_subj = pre_assigned_lab_subj_busy or set()
+        pre_rm_set = pre_assigned_room_busy or set()
 
         teaching_slots = [s for s in self.time_slots if not s.is_break and s.slot_number > 0]
         if not teaching_slots:
@@ -806,21 +994,16 @@ class TimetableCpSatSolver:
                         if not self._is_contiguous_block(block):
                             continue
 
-                    # Skip pre-assigned busy (allow different lab batches in parallel unless whole class/same batch/same lab subject is locked)
+                    # Skip pre-assigned busy
                     if any((fp, day, s) in pre_fac for fp in fac_parts for s in block_slots):
                         continue
                     if any((self._normalize(cls), day, s) in pre_cls for cls in sess.classes for s in block_slots):
                         continue
-                    is_batch_lab = sess.type == "Lab" and sess.batch not in ("-", "All", "")
-                    if is_batch_lab:
-                        norm_b = self._normalize(sess.batch)
-                        norm_sub = self._normalize(sess.subject)
-                        if any((self._normalize(cls), day, s, norm_b) in pre_batch for cls in sess.classes for s in block_slots):
-                            continue
-                        if any((self._normalize(cls), day, s, norm_sub) in pre_lab_subj for cls in sess.classes for s in block_slots):
-                            continue
-                    else:
-                        if any((self._normalize(cls), day, s) in pre_any_batch for cls in sess.classes for s in block_slots):
+
+                    # For single division theory, ensure division's home room isn't pre-assigned busy
+                    if sess.type == "Theory" and len(sess.classes) == 1:
+                        home_rm = self._normalize(self._get_home_classroom(sess.classes[0]))
+                        if any((home_rm, day, s) in pre_rm_set for s in block_slots):
                             continue
 
                     penalty = 0
@@ -947,7 +1130,7 @@ class TimetableCpSatSolver:
                         if whole:
                             th_vars[(norm_cls, opt.day, s)].append(v)
                         else:
-                            bt_vars[(norm_cls, opt.day, s, self._normalize(sess.batch))].append(v)
+                            bt_vars[(norm_cls, opt.day, s, sess.batch)].append(v)
 
         for vl in th_vars.values():
             if len(vl) > 1:
@@ -960,6 +1143,18 @@ class TimetableCpSatSolver:
                 model.AddAtMostOne(combined)
             if len(bvl) > 1:
                 model.AddAtMostOne(bvl)
+
+        # Home Classroom separation: No two single-division theory sessions using the same Home Classroom
+        home_room_slot: Dict[Tuple[str, str, int], List] = defaultdict(list)
+        for i, (sess, opts) in enumerate(zip(sessions, session_options)):
+            if sess.type == "Theory" and len(sess.classes) == 1:
+                hrm = self._normalize(self._get_home_classroom(sess.classes[0]))
+                for j, opt in enumerate(opts):
+                    for s in opt.slots:
+                        home_room_slot[(hrm, opt.day, s)].append(choice_vars[i][j])
+        for vl in home_room_slot.values():
+            if len(vl) > 1:
+                model.AddAtMostOne(vl)
 
         # Same subject taught at most once per (class, day) for theory
         sd_vars: Dict[Tuple[str, str, str], List] = defaultdict(list)
@@ -974,9 +1169,8 @@ class TimetableCpSatSolver:
             if len(vl) > 1:
                 model.AddAtMostOne(vl)
 
-        # No two batches of the same class should take the SAME physical lab subject at the same (day, slot).
-        # For project guides ("project" in name) with distinct faculty, forbid overlap by default
-        # via high soft penalty so it only happens as last resort when distinct-subject pairing is impossible.
+        # No two batches of the same class should take the SAME lab subject at the same (day, slot)
+        # In college labs, Batch 1 and Batch 2 do different subjects simultaneously (e.g. Batch 1 does Python Lab, Batch 2 does Web Lab)
         cls_lab_subj_slot: Dict[Tuple[str, str, int, str], List] = defaultdict(list)
         for i, (sess, opts) in enumerate(zip(sessions, session_options)):
             if sess.type == "Lab":
@@ -988,15 +1182,36 @@ class TimetableCpSatSolver:
                         for s in opt.slots:
                             cls_lab_subj_slot[(norm_cls, opt.day, s, norm_subj)].append(v)
 
-        same_subj_proj_penalties = []
         for (cls, day, slot, subj), vl in cls_lab_subj_slot.items():
             if len(vl) > 1:
-                if "project" in subj:
-                    ov = model.NewIntVar(0, len(vl) - 1, f"projov_{abs(hash((cls, day, slot, subj))) % 1000000}")
-                    model.Add(ov >= sum(vl) - 1)
-                    same_subj_proj_penalties.append(ov * 15000)
-                else:
-                    model.AddAtMostOne(vl)
+                model.AddAtMostOne(vl)
+
+        # Simultaneous Theory & Lab Room constraints to guarantee zero classroom/lab double-booking
+        if self.classrooms:
+            max_classrooms = len(self.classrooms)
+            theory_slot_vars: Dict[Tuple[str, int], List] = defaultdict(list)
+            for i, (sess, opts) in enumerate(zip(sessions, session_options)):
+                if sess.type == "Theory":
+                    for j, opt in enumerate(opts):
+                        v = choice_vars[i][j]
+                        for s in opt.slots:
+                            theory_slot_vars[(opt.day, s)].append(v)
+            for (day, slot), tvl in theory_slot_vars.items():
+                if len(tvl) > max_classrooms:
+                    model.Add(sum(tvl) <= max_classrooms)
+
+        if self.labs_pool:
+            max_labs = len(self.labs_pool)
+            lab_slot_vars: Dict[Tuple[str, int], List] = defaultdict(list)
+            for i, (sess, opts) in enumerate(zip(sessions, session_options)):
+                if sess.type == "Lab":
+                    for j, opt in enumerate(opts):
+                        v = choice_vars[i][j]
+                        for s in opt.slots:
+                            lab_slot_vars[(opt.day, s)].append(v)
+            for (day, slot), lvl in lab_slot_vars.items():
+                if len(lvl) > max_labs:
+                    model.Add(sum(lvl) <= max_labs)
 
         # Daily workload spread (soft penalty to avoid clustering on one day)
         cd_vars: Dict[Tuple[str, str], List] = defaultdict(list)
@@ -1033,122 +1248,31 @@ class TimetableCpSatSolver:
                         pen.append(excess_var * 200)
 
         # ── Synchronize parallel lab batches ──────────────────
-        # All batches of the same class (e.g. a1,12 & a3 & batch3,batch4) should run different
-        # lab subjects in parallel during the same time slots rather than leaving batches staggered/solo.
+        # Multiple batches of the same class (e.g. Batch 1 & Batch 2) running different subjects simultaneously
+        # are strongly rewarded to align in the same time slot across separate labs with separate teachers.
         lab_class_slot_batches: Dict[Tuple[str, str, int], Dict[str, List]] = defaultdict(lambda: defaultdict(list))
-        class_all_batches: Dict[str, Set[str]] = defaultdict(set)
         for i, (sess, opts) in enumerate(zip(sessions, session_options)):
             if sess.type == "Lab" and sess.batch and sess.batch not in ("-", "All", ""):
-                nb = self._normalize(sess.batch)
                 for j, opt in enumerate(opts):
                     v = choice_vars[i][j]
                     for cls in sess.classes:
-                        ncls = self._normalize(cls)
-                        class_all_batches[ncls].add(nb)
                         for s in opt.slots:
-                            lab_class_slot_batches[(ncls, opt.day, s)][nb].append(v)
+                            lab_class_slot_batches[(cls, opt.day, s)][sess.batch].append(v)
 
-        # Also pull in any pre-locked batch names per class
-        pre_locked_slots_by_class: Dict[Tuple[str, str, int], Set[str]] = defaultdict(set)
-        for (pcls, pday, ps, pbatch) in pre_batch:
-            class_all_batches[pcls].add(pbatch)
-            pre_locked_slots_by_class[(pcls, pday, ps)].add(pbatch)
-
-        pen.extend(same_subj_proj_penalties)
-
-        for (ncls, day, slot), batch_vars_map in lab_class_slot_batches.items():
-            # 1. Massive reward for scheduling remaining batches into a slot that already has a locked batch
-            locked_here = pre_locked_slots_by_class.get((ncls, day, slot), set())
-            if locked_here:
-                for nb, b_list in batch_vars_map.items():
-                    if b_list and nb not in locked_here:
-                        rew.append(sum(b_list) * 60000)
-
-            # 2. Pairwise alignment across ALL batches of this class (dominates gaps/spread so parallel labs always pair when feasible)
-            all_b = sorted(class_all_batches.get(ncls, set()))
-            if len(all_b) >= 2:
-                b_active: Dict[str, Any] = {}
-                for nb in all_b:
-                    if nb in locked_here:
-                        b_active[nb] = 1
-                    elif batch_vars_map.get(nb):
-                        b_active[nb] = sum(batch_vars_map[nb])
-                    else:
-                        b_active[nb] = 0
-
-                for idx1 in range(len(all_b)):
-                    for idx2 in range(idx1 + 1, len(all_b)):
-                        a1 = b_active[all_b[idx1]]
-                        a2 = b_active[all_b[idx2]]
-                        if isinstance(a1, int) and isinstance(a2, int):
-                            continue
-                        sync_v = model.NewBoolVar(f"sync_{abs(hash((ncls, day, slot, idx1, idx2))) % 1000000}")
-                        model.Add(a1 >= sync_v)
-                        model.Add(a2 >= sync_v)
-                        rew.append(sync_v * 20000)
-
-                        # Heavily penalize when one batch has a lab and the other batch of the same class does not
-                        diff_pos = model.NewBoolVar(f"dpos_{abs(hash((ncls, day, slot, idx1, idx2))) % 1000000}")
-                        diff_neg = model.NewBoolVar(f"dneg_{abs(hash((ncls, day, slot, idx1, idx2))) % 1000000}")
-                        model.Add(diff_pos >= a1 - a2)
-                        model.Add(diff_neg >= a2 - a1)
-                        pen.append(diff_pos * 50000)
-                        pen.append(diff_neg * 50000)
+        for (cls, day, slot), batch_vars_map in lab_class_slot_batches.items():
+            if len(batch_vars_map) > 1:
+                batch_keys = sorted(batch_vars_map.keys())
+                for b_idx in range(len(batch_keys) - 1):
+                    b1_list = batch_vars_map[batch_keys[b_idx]]
+                    b2_list = batch_vars_map[batch_keys[b_idx + 1]]
+                    sync_var = model.NewBoolVar(f"sync_lab_{abs(hash((cls, day, slot, b_idx))) % 1000000}")
+                    model.Add(sum(b1_list) >= sync_var)
+                    model.Add(sum(b2_list) >= sync_var)
+                    rew.append(sync_var * 3000)
 
 
-        # Schedule Compaction & Gap Minimization using O(S) linear prefix/suffix envelopes (eliminates cubic var blowup)
+        # Schedule Compaction & Gap Minimization (strictly eliminate free holes/empty periods in the middle of a class day)
         valid_slots = sorted([ts.slot_number for ts in self.time_slots if not ts.is_break])
-
-        def _add_linear_gap_penalties(
-            tag: str,
-            slot_lists: Dict[int, List],
-            pre_active_slots: Set[int],
-            weight: int,
-        ) -> None:
-            if len(valid_slots) < 3 or weight <= 0:
-                return
-            act: List[Any] = []
-            possible_count = 0
-            for idx_s, s in enumerate(valid_slots):
-                if s in pre_active_slots:
-                    act.append(1)
-                    possible_count += 1
-                else:
-                    v_list = slot_lists.get(s) or []
-                    if v_list:
-                        av = model.NewBoolVar(f"{tag}_a_{idx_s}")
-                        model.Add(sum(v_list) >= av)
-                        model.Add(sum(v_list) <= len(v_list) * av)
-                        act.append(av)
-                        possible_count += 1
-                    else:
-                        act.append(0)
-            if possible_count < 2:
-                return
-
-            n_slots = len(valid_slots)
-            pref: List[Any] = [act[0]]
-            for k in range(1, n_slots):
-                pk = model.NewBoolVar(f"{tag}_p_{k}")
-                model.Add(pk >= pref[k - 1])
-                model.Add(pk >= act[k])
-                pref.append(pk)
-
-            suff: List[Any] = [None] * n_slots
-            suff[n_slots - 1] = act[n_slots - 1]
-            for k in range(n_slots - 2, -1, -1):
-                sk = model.NewBoolVar(f"{tag}_s_{k}")
-                model.Add(sk >= suff[k + 1])
-                model.Add(sk >= act[k])
-                suff[k] = sk
-
-            for k in range(1, n_slots - 1):
-                if isinstance(act[k], int) and act[k] == 1:
-                    continue
-                gv = model.NewBoolVar(f"{tag}_g_{k}")
-                model.Add(gv >= pref[k] + suff[k] - act[k] - 1)
-                pen.append(gv * weight)
-
         cls_day_slot_active: Dict[Tuple[str, str, int], List] = defaultdict(list)
         for i, (sess, opts) in enumerate(zip(sessions, session_options)):
             for j, opt in enumerate(opts):
@@ -1161,11 +1285,35 @@ class TimetableCpSatSolver:
 
         for cls in {self._normalize(c) for s in sessions for c in s.classes}:
             for day in available_days:
-                s_map = {s: cls_day_slot_active[(cls, day, s)] for s in valid_slots}
-                pre_s = {s for s in valid_slots if (cls, day, s) in pre_cls or (cls, day, s) in pre_any_batch}
-                _add_linear_gap_penalties(f"cg_{abs(hash((cls, day))) % 100000}", s_map, pre_s, 2500)
+                slot_active_vars = {}
+                for s in valid_slots:
+                    v_list = cls_day_slot_active[(cls, day, s)]
+                    if v_list:
+                        act_v = model.NewBoolVar(f"act_{cls}_{day}_{s}")
+                        model.Add(sum(v_list) >= act_v)
+                        model.Add(sum(v_list) <= len(v_list) * act_v)
+                        slot_active_vars[s] = act_v
 
-        # Faculty Gap Minimization
+                # For any pair of active slots s_start < s_end, penalize every empty intermediate slot s_mid
+                for i_s in range(len(valid_slots)):
+                    s_start = valid_slots[i_s]
+                    if s_start not in slot_active_vars:
+                        continue
+                    for i_e in range(i_s + 2, len(valid_slots)):
+                        s_end = valid_slots[i_e]
+                        if s_end not in slot_active_vars:
+                            continue
+                        for i_m in range(i_s + 1, i_e):
+                            s_mid = valid_slots[i_m]
+                            v_mid = slot_active_vars.get(s_mid)
+                            gap_var = model.NewBoolVar(f"gap_{cls}_{day}_{s_start}_{s_mid}_{s_end}")
+                            if v_mid is not None:
+                                model.Add(gap_var >= slot_active_vars[s_start] + slot_active_vars[s_end] - v_mid - 1)
+                            else:
+                                model.Add(gap_var >= slot_active_vars[s_start] + slot_active_vars[s_end] - 1)
+                            pen.append(gap_var * 2500)
+
+        # Faculty Gap Minimization: avoid idle gaps between lectures for faculty members
         all_fac_set = {self._normalize(f) for sess in sessions for f in sess.faculty.split("|") if f.strip()}
         fac_day_slot_active: Dict[Tuple[str, str, int], List] = defaultdict(list)
         for i, (sess, opts) in enumerate(zip(sessions, session_options)):
@@ -1179,9 +1327,31 @@ class TimetableCpSatSolver:
 
         for fp in all_fac_set:
             for day in available_days:
-                s_map = {s: fac_day_slot_active[(fp, day, s)] for s in valid_slots}
-                pre_s = {s for s in valid_slots if (fp, day, s) in pre_fac}
-                _add_linear_gap_penalties(f"fg_{abs(hash((fp, day))) % 100000}", s_map, pre_s, 800)
+                fac_active_vars = {}
+                for s in valid_slots:
+                    fv_list = fac_day_slot_active[(fp, day, s)]
+                    if fv_list:
+                        fac_act_v = model.NewBoolVar(f"fac_act_{fp}_{day}_{s}")
+                        model.Add(sum(fv_list) >= fac_act_v)
+                        model.Add(sum(fv_list) <= len(fv_list) * fac_act_v)
+                        fac_active_vars[s] = fac_act_v
+                for i_s in range(len(valid_slots)):
+                    s_start = valid_slots[i_s]
+                    if s_start not in fac_active_vars:
+                        continue
+                    for i_e in range(i_s + 2, len(valid_slots)):
+                        s_end = valid_slots[i_e]
+                        if s_end not in fac_active_vars:
+                            continue
+                        for i_m in range(i_s + 1, i_e):
+                            s_mid = valid_slots[i_m]
+                            v_mid = fac_active_vars.get(s_mid)
+                            f_gap = model.NewBoolVar(f"fgap_{fp}_{day}_{s_start}_{s_mid}_{s_end}")
+                            if v_mid is not None:
+                                model.Add(f_gap >= fac_active_vars[s_start] + fac_active_vars[s_end] - v_mid - 1)
+                            else:
+                                model.Add(f_gap >= fac_active_vars[s_start] + fac_active_vars[s_end] - 1)
+                            pen.append(f_gap * 800)
 
         if rew or pen:
             model.Maximize(sum(rew) - sum(pen))
@@ -1221,6 +1391,9 @@ class TimetableCpSatSolver:
                         rdt[c_name][key] = {"subject": "Free", "faculty": "", "batch": "", "type": "Free"}
 
         rel_notes, unsched, sched_cnt = [], [], 0
+        room_use: Dict[Tuple[str, int], Set[str]] = defaultdict(set)
+        for (p_rm, p_day, p_s) in pre_rm_set:
+            room_use[(p_day, p_s)].add(p_rm)
 
         for i, (sess, opts) in enumerate(zip(sessions, session_options)):
             placed = False
@@ -1229,8 +1402,108 @@ class TimetableCpSatSolver:
                     placed = True
                     sched_cnt += 1
                     bl = "All" if sess.type == "Theory" else (sess.batch or "Batch 1")
-                    # Classroom and lab room allocation temporarily disabled
                     rm = ""
+
+                    # 1. Lab Practical Sessions: assign strictly from subject's dedicated lab rooms (max 2 labs)
+                    if sess.type == "Lab":
+                        cand_labs = self.subject_lab_rooms.get(sess.subject, [])
+                        batch_num = 0
+                        b_str = (sess.batch or "").lower()
+                        if "2" in b_str or "b2" in b_str or "b" in b_str:
+                            batch_num = 1
+                        
+                        preferred = cand_labs[batch_num % len(cand_labs)] if cand_labs else None
+                        if preferred and all(preferred not in room_use[(opt.day, s)] for s in opt.slots):
+                            rm = preferred
+                        else:
+                            for lab_cand in cand_labs:
+                                if all(lab_cand not in room_use[(opt.day, s)] for s in opt.slots):
+                                    rm = lab_cand
+                                    break
+                        if not rm:
+                            for r in self.labs_pool:
+                                rn = r.get("name", "")
+                                if rn and all(rn not in room_use[(opt.day, s)] for s in opt.slots):
+                                    rm = rn
+                                    break
+                        if not rm:
+                            l_idx = 1
+                            while any(f"Lab {l_idx}" in room_use[(opt.day, s)] for s in opt.slots):
+                                l_idx += 1
+                            rm = f"Lab {l_idx}"
+                        for s in opt.slots:
+                            room_use[(opt.day, s)].add(rm)
+
+                    # 2. Theory Sessions:
+                    else:
+                        if " | " in sess.subject:
+                            # Multi-track Parallel Electives (e.g. PE-1 | PE-2 | PE-3 or MDM-1 | MDM-2):
+                            # Assign each track to a separate classroom so all tracks run simultaneously in separate rooms
+                            sub_tracks = [st.strip() for st in sess.subject.split(" | ")]
+                            assigned_rooms = []
+
+                            # 1. Use the cohort divisions' home classrooms first (e.g. Room 301 for Div A, Room 302 for Div B, Room 303 for Div C)
+                            for cls_n in sess.classes:
+                                if len(assigned_rooms) >= len(sub_tracks):
+                                    break
+                                home_rm = self._get_home_classroom(cls_n)
+                                if home_rm and all(home_rm not in room_use[(opt.day, s)] for s in opt.slots) and home_rm not in assigned_rooms:
+                                    assigned_rooms.append(home_rm)
+
+                            # 2. If more tracks than assigned rooms, assign from available classrooms pool
+                            for r in self.classrooms:
+                                if len(assigned_rooms) >= len(sub_tracks):
+                                    break
+                                rn = r.get("name", "")
+                                if rn and all(rn not in room_use[(opt.day, s)] for s in opt.slots) and rn not in assigned_rooms:
+                                    assigned_rooms.append(rn)
+
+                            # 3. Fallback numbering if pool is smaller
+                            c_idx = 1
+                            while len(assigned_rooms) < len(sub_tracks):
+                                candidate = f"Room {300 + c_idx}"
+                                if all(candidate not in room_use[(opt.day, s)] for s in opt.slots) and candidate not in assigned_rooms:
+                                    assigned_rooms.append(candidate)
+                                c_idx += 1
+
+                            for r_assigned in assigned_rooms:
+                                for s in opt.slots:
+                                    room_use[(opt.day, s)].add(r_assigned)
+
+                            rm = " | ".join(assigned_rooms)
+                        elif len(sess.classes) > 1 or sess.joint_group_id:
+                            # Single joint subject across multiple classes in a shared hall
+                            for r in self.classrooms:
+                                rn = r.get("name", "")
+                                if rn and all(rn not in room_use[(opt.day, s)] for s in opt.slots):
+                                    rm = rn
+                                    break
+                            if not rm:
+                                c_idx = 1
+                                while any(f"Shared Hall {c_idx}" in room_use[(opt.day, s)] for s in opt.slots):
+                                    c_idx += 1
+                                rm = f"Shared Hall {c_idx}"
+                            for s in opt.slots:
+                                room_use[(opt.day, s)].add(rm)
+                        else:
+                            # Single class-level theory lecture: MUST strictly use the division's dedicated HOME CLASSROOM
+                            cls_name = sess.classes[0] if sess.classes else ""
+                            candidate_home = self._get_home_classroom(cls_name)
+                            if candidate_home and all(candidate_home not in room_use[(opt.day, s)] for s in opt.slots):
+                                rm = candidate_home
+                            else:
+                                for r in self.classrooms:
+                                    rn = r.get("name", "")
+                                    if rn and all(rn not in room_use[(opt.day, s)] for s in opt.slots):
+                                        rm = rn
+                                        break
+                                if not rm:
+                                    c_idx = 1
+                                    while any(f"Classroom {c_idx}" in room_use[(opt.day, s)] for s in opt.slots):
+                                        c_idx += 1
+                                    rm = f"Classroom {c_idx}"
+                            for s in opt.slots:
+                                room_use[(opt.day, s)].add(rm)
 
                     # Build detailed batch & track mappings
                     if " | " in sess.subject:
@@ -1333,7 +1606,7 @@ class TimetableCpSatSolver:
             st = "FEASIBLE"
             msg = f"Partial: {sched_cnt}/{tot} scheduled. {len(unsched)} unplaced."
         else:
-            st = "OPTIMAL" if (sc == cp_model.OPTIMAL and strict_soft and not rel_notes) else "FEASIBLE"
+            st = "OPTIMAL" if (strict_soft and not rel_notes) else "FEASIBLE"
             msg = (f"Timetable generated! {sched_cnt}/{tot} sessions scheduled (100% hard constraints satisfied)."
                    if not rel_notes
                    else f"Timetable generated! 100% hard constraints satisfied, soft preferences optimized ({sched_cnt}/{tot} sessions).")
@@ -1350,6 +1623,12 @@ class TimetableCpSatSolver:
     # -------------------------------------------------------------- #
 
     def solve(self) -> SolverResult:
+        """Conflict-free engine (rooms inside the model, no partial results, audited)."""
+        from app.services.timetable_engine import engine_solve
+        return engine_solve(self)
+
+    def solve_legacy(self) -> SolverResult:
+        """DEPRECATED previous core, kept only for comparison/benchmarks. Do not use."""
         start_time = time.monotonic()
         holidays, active_constraints = self._parse_constraints()
         available_days = [d for d in self.working_days if d not in holidays]
@@ -1381,9 +1660,6 @@ class TimetableCpSatSolver:
         pre_dt: Dict[str, Dict[str, Any]] = {c: {} for c in all_classes}
         fac_busy: Set[Tuple[str, str, int]] = set()
         cls_busy: Set[Tuple[str, str, int]] = set()
-        cls_batch_busy: Set[Tuple[str, str, int, str]] = set()
-        cls_any_batch_busy: Set[Tuple[str, str, int]] = set()
-        cls_lab_subj_busy: Set[Tuple[str, str, int, str]] = set()
         room_busy: Set[Tuple[str, str, int]] = set()
         ts_nums = {ts.slot_number for ts in self.time_slots}
 
@@ -1405,10 +1681,6 @@ class TimetableCpSatSolver:
 
         def try_place_fixed(sess: SolverSession) -> bool:
             fps = [self._normalize(f) for f in sess.faculty.split("|") if f.strip()]
-            is_batch_lab = sess.type == "Lab" and sess.batch not in ("-", "All", "")
-            bl = sess.batch if (sess.type == "Lab" and sess.batch and sess.batch not in ("-", "All", "")) else "All"
-            norm_bl = self._normalize(bl)
-            norm_subj = self._normalize(sess.subject)
             for con in fixed_cons:
                 if not self._constraint_matches_session(con, sess):
                     continue
@@ -1419,105 +1691,76 @@ class TimetableCpSatSolver:
                     for sn in con.slot_numbers:
                         if (id(con), day, sn) in used_fixed_slots:
                             continue
-                        cand_blocks = (
-                            [[sn]]
-                            if sess.duration <= 1
-                            else [list(range(sn - off, sn - off + sess.duration)) for off in range(sess.duration)]
-                        )
-                        placed_block = None
-                        for block in cand_blocks:
-                            if not all(s in ts_nums and s not in self.break_slots for s in block):
-                                continue
-                            if sess.duration > 1:
-                                block_slot_objs = [s for s in self.time_slots if s.slot_number in block and not s.is_break]
-                                if len(block_slot_objs) != len(block) or not self._is_contiguous_block(block_slot_objs):
-                                    continue
-                            if any((fp, day, s) in fac_busy for fp in fps for s in block):
-                                continue
-                            if any((self._normalize(cls), day, s) in cls_busy for cls in sess.classes for s in block):
-                                continue
-                            if is_batch_lab:
-                                if any((self._normalize(cls), day, s, norm_bl) in cls_batch_busy for cls in sess.classes for s in block):
-                                    continue
-                                if any((self._normalize(cls), day, s, norm_subj) in cls_lab_subj_busy for cls in sess.classes for s in block):
-                                    continue
-                            else:
-                                if any((self._normalize(cls), day, s) in cls_any_batch_busy for cls in sess.classes for s in block):
-                                    continue
-                            placed_block = block
-                            break
-                        if not placed_block:
+                        block = [sn] if sess.duration == 1 else list(range(sn, sn + sess.duration))
+                        if not all(s in ts_nums and s not in self.break_slots for s in block):
                             continue
-                        block = placed_block
+                        if sess.duration > 1:
+                            block_slot_objs = [s for s in self.time_slots if s.slot_number in block and not s.is_break]
+                            if len(block_slot_objs) != len(block) or not self._is_contiguous_block(block_slot_objs):
+                                continue
+                        if any((fp, day, s) in fac_busy for fp in fps for s in block):
+                            continue
+                        if any((self._normalize(cls), day, s) in cls_busy for cls in sess.classes for s in block):
+                            continue
 
-                        # Classroom and lab room allocation temporarily disabled
+                        # Determine unique non-colliding fixed room
                         fixed_rm = ""
+                        if sess.type == "Theory":
+                            if len(sess.classes) == 1:
+                                cand_rm = self._get_home_classroom(sess.classes[0])
+                                if all((cand_rm, day, s) not in room_busy for s in block):
+                                    fixed_rm = cand_rm
+                            if not fixed_rm:
+                                for r in self.classrooms:
+                                    rn = r.get("name", "")
+                                    if rn and all((rn, day, s) not in room_busy for s in block):
+                                        fixed_rm = rn
+                                        break
+                            if not fixed_rm:
+                                c_idx = 1
+                                while any((f"Classroom {c_idx}", day, s) in room_busy for s in block):
+                                    c_idx += 1
+                                fixed_rm = f"Classroom {c_idx}"
+                        else:
+                            for r in self.labs_pool:
+                                rn = r.get("name", "")
+                                if rn and all((rn, day, s) not in room_busy for s in block):
+                                    fixed_rm = rn
+                                    break
+                            if not fixed_rm:
+                                l_idx = 1
+                                while any((f"Lab {l_idx}", day, s) in room_busy for s in block):
+                                    l_idx += 1
+                                fixed_rm = f"Lab {l_idx}"
 
                         for cls in sess.classes:
                             for s in block:
                                 key = f"{day}_{s}"
-                                pre_tt[cls][key].append([sess.subject, sess.faculty, fixed_rm, bl])
-                                existing = pre_dt[cls].get(key, {})
-                                if not existing or existing.get("subject") in ("Free", "Break", "Holiday"):
-                                    pre_dt[cls][key] = {
-                                        "subject": sess.subject, "faculty": sess.faculty,
-                                        "room": fixed_rm, "batch": bl, "type": sess.type,
-                                        "is_joint": len(sess.classes) > 1, "code": sess.subject_code,
-                                        "batches": [{
-                                            "subject": sess.subject, "faculty": sess.faculty,
-                                            "room": fixed_rm, "batch": bl, "type": sess.type,
-                                            "code": sess.subject_code,
-                                        }],
-                                    }
-                                else:
-                                    prev_batches = existing.get("batches", [{
-                                        "subject": existing.get("subject", ""),
-                                        "faculty": existing.get("faculty", ""),
-                                        "room": existing.get("room", ""),
-                                        "batch": existing.get("batch", ""),
-                                        "type": existing.get("type", ""),
-                                        "code": existing.get("code", ""),
-                                    }])
-                                    prev_batches.append({
-                                        "subject": sess.subject, "faculty": sess.faculty,
-                                        "room": fixed_rm, "batch": bl, "type": sess.type,
-                                        "code": sess.subject_code,
-                                    })
-                                    pre_dt[cls][key] = {
-                                        "subject": " | ".join(b["subject"] for b in prev_batches),
-                                        "faculty": " | ".join(b["faculty"] for b in prev_batches),
-                                        "room": " | ".join(b["room"] for b in prev_batches if b.get("room")),
-                                        "batch": " | ".join(b["batch"] for b in prev_batches if b.get("batch")),
-                                        "type": "Lab" if any(b.get("type") == "Lab" for b in prev_batches) else sess.type,
-                                        "is_joint": len(sess.classes) > 1,
-                                        "code": " | ".join(b["code"] for b in prev_batches if b.get("code")),
-                                        "batches": prev_batches,
-                                    }
+                                pre_tt[cls][key].append([sess.subject, sess.faculty, fixed_rm, "All"])
+                                pre_dt[cls][key] = {
+                                    "subject": sess.subject, "faculty": sess.faculty,
+                                    "room": fixed_rm, "batch": "All", "type": sess.type,
+                                    "is_joint": len(sess.classes) > 1, "code": sess.subject_code,
+                                }
                         for fp in fps:
                             for s in block:
                                 fac_busy.add((fp, day, s))
                         for cls in sess.classes:
-                            c_norm = self._normalize(cls)
                             for s in block:
-                                if is_batch_lab:
-                                    cls_batch_busy.add((c_norm, day, s, norm_bl))
-                                    cls_any_batch_busy.add((c_norm, day, s))
-                                    cls_lab_subj_busy.add((c_norm, day, s, norm_subj))
-                                else:
-                                    cls_busy.add((c_norm, day, s))
+                                cls_busy.add((self._normalize(cls), day, s))
+                        for s in block:
+                            room_busy.add((fixed_rm, day, s))
                         used_fixed_slots.add((id(con), day, sn))
                         return True
             return False
 
         remaining: List[SolverSession] = []
-        # Place multi-slot fixed labs before single-slot fixed theory so 2-slot lab locks reserve contiguous windows cleanly
-        ordered_for_fixed = sorted(sessions, key=lambda s: (0 if s.duration > 1 else 1))
-        for sess in ordered_for_fixed:
+        for sess in sessions:
             if not try_place_fixed(sess):
                 remaining.append(sess)
 
         # Directly anchor any remaining fixed constraints not yet bound to sessions
-        # (only for custom placeholder subjects like Library/Sports not already modeled in sessions)
+        # (e.g. custom subjects like Library/Sports, or subjects with slight name/faculty variations)
         for con in fixed_cons:
             tgt_days = [d for d in (con.days or available_days) if d in available_days]
             if not con.slot_numbers:
@@ -1537,104 +1780,47 @@ class TimetableCpSatSolver:
 
                     subj = con.subject_names[0] if con.subject_names else "Locked Subject"
                     fac = con.faculty_names[0] if con.faculty_names else ""
-                    con_batch = con.batch_names[0].strip() if con.batch_names and con.batch_names[0].strip() else "All"
-                    is_batch_lock = con_batch not in ("-", "All", "")
-                    is_lab_lock = is_batch_lock or self._is_lab_label(subj)
-                    lock_dur = max(2, self.lab_slots_per_session) if is_lab_lock else 1
-                    lock_block = None
-                    for off in range(lock_dur):
-                        cand = list(range(sn - off, sn - off + lock_dur))
-                        if not all(s in ts_nums and s not in self.break_slots for s in cand):
-                            continue
-                        if lock_dur > 1:
-                            block_slot_objs = [s for s in self.time_slots if s.slot_number in cand and not s.is_break]
-                            if len(block_slot_objs) != len(cand) or not self._is_contiguous_block(block_slot_objs):
-                                continue
-                        lock_block = cand
-                        break
-                    if not lock_block:
-                        # Never shrink a Lab lock into an invalid 1-slot lecture block
-                        continue
 
                     for cls in target_classes:
-                        # If real sessions already exist for this (class, subject) in `sessions`, do not fabricate a duplicate phantom slot
-                        has_real_session = any(
-                            any(self._class_match(cn, cls) for cn in s.classes)
-                            and self._subject_match(subj, s.subject, s.type)
-                            and (not is_batch_lock or self._batch_match(con_batch, s.batch))
-                            for s in sessions
-                        )
-                        if has_real_session:
-                            continue
-
                         cls_norm = self._normalize(cls)
-                        if any((cls_norm, day, bs) in cls_busy for bs in lock_block):
-                            continue
-                        if is_batch_lock:
-                            if any((cls_norm, day, bs, self._normalize(con_batch)) in cls_batch_busy for bs in lock_block):
-                                continue
-                        elif any((cls_norm, day, bs) in cls_any_batch_busy for bs in lock_block):
+                        if (cls_norm, day, sn) in cls_busy:
                             continue
 
                         cls_fac = fac
                         if not cls_fac:
                             for a in self.assignments:
-                                if self._class_match(a.class_name, cls) and self._subject_match(subj, a.subject, a.type):
+                                if self._class_match(a.class_name, cls) and self._string_match(a.subject, subj):
                                     cls_fac = a.faculty
                                     break
 
-                        fixed_rm = ""
+                        fixed_rm = self._get_home_classroom(cls)
+                        if not fixed_rm or (fixed_rm, day, sn) in room_busy:
+                            for r in self.classrooms:
+                                rn = r.get("name", "")
+                                if rn and (rn, day, sn) not in room_busy:
+                                    fixed_rm = rn
+                                    break
+                        if not fixed_rm:
+                            fixed_rm = f"Room {101 + abs(hash(cls)) % 50}"
 
-                        for bs in lock_block:
-                            key = f"{day}_{bs}"
-                            if is_batch_lock and pre_tt[cls].get(key):
-                                pre_tt[cls][key].append([subj, cls_fac, fixed_rm, con_batch])
-                            else:
-                                pre_tt[cls][key] = [[subj, cls_fac, fixed_rm, con_batch]]
-                            existing_dt = pre_dt[cls].get(key, {})
-                            if not is_batch_lock or not existing_dt or existing_dt.get("subject") in ("Free", "Break", "Holiday"):
-                                pre_dt[cls][key] = {
-                                    "subject": subj, "faculty": cls_fac,
-                                    "room": fixed_rm, "batch": con_batch,
-                                    "type": "Lab" if is_lab_lock else "Theory",
-                                    "is_joint": len(target_classes) > 1, "code": "",
-                                    "batches": [{
-                                        "subject": subj, "faculty": cls_fac,
-                                        "room": fixed_rm, "batch": con_batch,
-                                        "type": "Lab" if is_lab_lock else "Theory", "code": "",
-                                    }],
-                                }
-                            else:
-                                prev_batches = existing_dt.get("batches", [])
-                                prev_batches.append({
-                                    "subject": subj, "faculty": cls_fac,
-                                    "room": fixed_rm, "batch": con_batch, "type": "Lab", "code": "",
-                                })
-                                pre_dt[cls][key] = {
-                                    "subject": " | ".join(b["subject"] for b in prev_batches),
-                                    "faculty": " | ".join(b["faculty"] for b in prev_batches),
-                                    "room": "",
-                                    "batch": " | ".join(b["batch"] for b in prev_batches if b.get("batch")),
-                                    "type": "Lab",
-                                    "is_joint": len(target_classes) > 1, "code": "",
-                                    "batches": prev_batches,
-                                }
-                            if is_batch_lock:
-                                cls_batch_busy.add((cls_norm, day, bs, self._normalize(con_batch)))
-                                cls_any_batch_busy.add((cls_norm, day, bs))
-                                cls_lab_subj_busy.add((cls_norm, day, bs, self._normalize(subj)))
-                            else:
-                                cls_busy.add((cls_norm, day, bs))
-                            if cls_fac:
-                                fac_busy.add((self._normalize(cls_fac), day, bs))
+                        key = f"{day}_{sn}"
+                        pre_tt[cls][key] = [[subj, cls_fac, fixed_rm, "All"]]
+                        pre_dt[cls][key] = {
+                            "subject": subj, "faculty": cls_fac,
+                            "room": fixed_rm, "batch": "All", "type": "Theory",
+                            "is_joint": len(target_classes) > 1, "code": "",
+                        }
+                        cls_busy.add((cls_norm, day, sn))
+                        if cls_fac:
+                            fac_busy.add((self._normalize(cls_fac), day, sn))
+                        room_busy.add((fixed_rm, day, sn))
                         used_fixed_slots.add((id(con), day, sn))
 
                         # If this subject has an assignment in remaining, consume 1 session so weekly hours are preserved
                         for idx, rem_sess in enumerate(remaining):
-                            if self._subject_match(subj, rem_sess.subject, rem_sess.type) and any(self._class_match(cn, cls) for cn in rem_sess.classes):
-                                if (not is_batch_lock and rem_sess.batch in ("-", "All", "")) or (is_batch_lock and self._batch_match(con_batch, rem_sess.batch)):
-                                    remaining.pop(idx)
-                                    break
+                            if self._string_match(rem_sess.subject, subj) and any(self._class_match(cn, cls) for cn in rem_sess.classes):
+                                remaining.pop(idx)
+                                break
 
         # Remaining sessions are flexible; strip fixed/force constraints so they can use any free slot
         remaining_constraints = [c for c in active_constraints if c.intent not in ("fixed", "force")]
@@ -1651,7 +1837,7 @@ class TimetableCpSatSolver:
         res = None
         if not hours_exceed_capacity:
             # Stage 1: Try 100% Hard + Strict Soft + 100% Hours
-            stage1_time = min(20.0, max(10.0, self.time_limit_seconds * 0.65))
+            stage1_time = min(8.0, max(4.0, self.time_limit_seconds * 0.35))
             res = self._solve_model(
                 sessions=remaining, active_constraints=remaining_constraints,
                 holidays=holidays, available_days=available_days,
@@ -1660,15 +1846,12 @@ class TimetableCpSatSolver:
                 pre_assigned_faculty_busy=fac_busy,
                 pre_assigned_class_busy=cls_busy,
                 pre_assigned_room_busy=room_busy,
-                pre_assigned_batch_busy=cls_batch_busy,
-                pre_assigned_any_batch_busy=cls_any_batch_busy,
-                pre_assigned_lab_subj_busy=cls_lab_subj_busy,
             )
 
             # Stage 2: Optimize Soft constraints while keeping 100% Hard + 100% Hours
             if res is None:
                 elapsed = time.monotonic() - start_time
-                stage2_time = min(8.0, max(5.0, self.time_limit_seconds * 0.25))
+                stage2_time = min(8.0, max(4.0, self.time_limit_seconds * 0.35))
                 res = self._solve_model(
                     sessions=remaining, active_constraints=remaining_constraints,
                     holidays=holidays, available_days=available_days,
@@ -1678,9 +1861,6 @@ class TimetableCpSatSolver:
                     pre_assigned_faculty_busy=fac_busy,
                     pre_assigned_class_busy=cls_busy,
                     pre_assigned_room_busy=room_busy,
-                    pre_assigned_batch_busy=cls_batch_busy,
-                    pre_assigned_any_batch_busy=cls_any_batch_busy,
-                    pre_assigned_lab_subj_busy=cls_lab_subj_busy,
                 )
 
         # Stage 3: Robust fallback when total hours exceed capacity or hard constraints physically collide
@@ -1696,9 +1876,6 @@ class TimetableCpSatSolver:
                 pre_assigned_faculty_busy=fac_busy,
                 pre_assigned_class_busy=cls_busy,
                 pre_assigned_room_busy=room_busy,
-                pre_assigned_batch_busy=cls_batch_busy,
-                pre_assigned_any_batch_busy=cls_any_batch_busy,
-                pre_assigned_lab_subj_busy=cls_lab_subj_busy,
             )
 
 
@@ -1717,39 +1894,8 @@ class TimetableCpSatSolver:
                 pre_dt[c_name] = {}
             for key, entry in slots_dict.items():
                 if isinstance(entry, list) and entry and entry[0] not in ("Free", "Break", "Holiday"):
-                    existing_pre = pre_tt[c_name].get(key, [])
-                    has_locked = any(r[0] not in ("Free", "Break", "Holiday") for r in existing_pre)
-                    if has_locked:
-                        # Allow parallel lab batch sessions from CP-SAT to coexist with locked lab batches
-                        existing_is_lab_batch = all(len(r) > 3 and r[3] not in ("", "All", "-") for r in existing_pre)
-                        entry_is_lab_batch = len(entry) > 3 and entry[3] not in ("", "All", "-")
-                        if not (existing_is_lab_batch and entry_is_lab_batch):
-                            continue
-                        sub_p = [x.strip() for x in str(entry[0]).split(" | ")]
-                        fac_p = [x.strip() for x in str(entry[1]).split(" | ")]
-                        rm_p = [x.strip() for x in str(entry[2]).split(" | ")] if len(entry) > 2 and entry[2] else []
-                        bat_p = [x.strip() for x in str(entry[3]).split(" | ")]
-                        for p_idx in range(len(sub_p)):
-                            pre_tt[c_name][key].append([
-                                sub_p[p_idx],
-                                fac_p[p_idx] if p_idx < len(fac_p) else (fac_p[0] if fac_p else ""),
-                                rm_p[p_idx] if p_idx < len(rm_p) else "",
-                                bat_p[p_idx] if p_idx < len(bat_p) else (bat_p[0] if bat_p else "All"),
-                            ])
-                        existing_dt = pre_dt[c_name].get(key, {})
-                        res_dt = res.detailed_timetable.get(c_name, {}).get(key, {})
-                        merged_batches = list(existing_dt.get("batches", [])) + list(res_dt.get("batches", []))
-                        if merged_batches:
-                            pre_dt[c_name][key] = {
-                                "subject": " | ".join(b.get("subject", "") for b in merged_batches),
-                                "faculty": " | ".join(b.get("faculty", "") for b in merged_batches),
-                                "room": "",
-                                "batch": " | ".join(b.get("batch", "") for b in merged_batches if b.get("batch")),
-                                "type": "Lab",
-                                "is_joint": False,
-                                "code": " | ".join(b.get("code", "") for b in merged_batches if b.get("code")),
-                                "batches": merged_batches,
-                            }
+                    # If this slot already has a fixed locked entry, do NOT overwrite or append another entry
+                    if pre_tt[c_name].get(key) and any(r[0] not in ("Free", "Break", "Holiday") for r in pre_tt[c_name][key]):
                         continue
                     pre_tt[c_name].setdefault(key, []).append(entry)
                     pre_dt[c_name][key] = res.detailed_timetable.get(c_name, {}).get(key, {})
@@ -1812,6 +1958,9 @@ def solve_from_dicts(
     lecture_duration_minutes: int = 60,
     lab_duration_minutes: int = 120,
     rooms: Optional[List[Dict[str, Any]]] = None,
+    class_strengths: Optional[Dict[str, int]] = None,
+    home_rooms: Optional[Dict[str, str]] = None,
+    lab_groups: Optional[Dict[str, int]] = None,
 ) -> SolverResult:
 
     assignments = [
@@ -1824,6 +1973,9 @@ def solve_from_dicts(
             weekly_hours=int(a.get("weeklyHours") or a.get("weekly_hours", 3)),
             subject_code=a.get("subjectCode") or a.get("subject_code", ""),
             joint_group_id=a.get("joint_group_id"),
+            parallel_batches=str(a.get("parallelBatches", a.get("parallel_batches", False))).strip().lower() in ("true", "1", "yes"),
+            block_size=max(1, int(a.get("blockSize") or a.get("block_size")
+                                  or (re.match(r"^\s*block\s*(\d+)\s*$", str(a.get("batch") or ""), re.I) or [0, 1])[1] or 1)),
         ) for a in assignments_raw
     ]
     constraints = [
@@ -1832,11 +1984,6 @@ def solve_from_dicts(
             faculty_names=c.get("facultyNames") or c.get("faculty_names", []),
             subject_names=c.get("subjectNames") or c.get("subject_names", []),
             class_names=c.get("classNames") or c.get("class_names", []),
-            batch_names=(
-                c.get("batchNames")
-                or c.get("batch_names")
-                or ([c["batch"]] if c.get("batch") and str(c.get("batch")).strip() not in ("", "-", "All") else [])
-            ),
             days=c.get("days", []),
             slot_numbers=c.get("slotNumbers") or c.get("slot_numbers", []),
         ) for c in constraints_raw
@@ -1877,5 +2024,6 @@ def solve_from_dicts(
         time_limit_seconds=time_limit_seconds,
         lecture_duration_minutes=lecture_duration_minutes,
         lab_duration_minutes=lab_duration_minutes, rooms=rooms,
+        class_strengths=class_strengths, home_rooms=home_rooms, lab_groups=lab_groups,
     )
     return solver.solve()

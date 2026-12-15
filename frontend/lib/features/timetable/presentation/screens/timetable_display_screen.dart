@@ -119,42 +119,21 @@ class _TimetableDisplayScreenState extends State<TimetableDisplayScreen> with Si
     }
   }
 
-  String _resolveActiveKey(Map<String, Map<String, List<String>>> timetableData) {
-    if (timetableData.isEmpty) return '';
-    final keys = timetableData.keys.toList()..sort();
-    if (_selectedTarget != null && timetableData.containsKey(_selectedTarget)) {
-      return _selectedTarget!;
-    }
-    String? defaultKey;
-    if (_tabController.index == 1 && AuthSession.fullName != null && AuthSession.fullName!.trim().isNotEmpty) {
-      final userFacName = AuthSession.fullName!.trim().toLowerCase();
-      for (final k in keys) {
-        final kClean = k.trim().toLowerCase();
-        if (kClean == userFacName || kClean.contains(userFacName) || userFacName.contains(kClean)) {
-          defaultKey = k;
-          break;
-        }
-      }
-    }
-    return defaultKey ?? keys.first;
-  }
-
   Future<void> _handleExport(String format, {bool downloadAll = false}) async {
     final provider = context.read<TimetableProvider>();
-    final viewKind = _getViewTypeForCurrentTab();
-    final source = _gridsForView(provider, viewKind);
-    final activeTarget = _resolveActiveKey(source);
     ExportOptions? pdfOptions;
     if (format == 'pdf') {
       // Preview + edit heading / class teachers / signatures BEFORE the PDF is produced.
+      final viewKind = _getViewTypeForCurrentTab();
+      final src = _gridsForView(provider, viewKind);
       final cfg = provider.scheduleConfig;
       pdfOptions = await showTimetableExportDialog(
         context,
-        grids: source,
+        grids: src,
         days: provider.days,
         slots: provider.timeSlots,
         viewType: viewKind == 'lab' ? 'room' : viewKind,
-        initialTarget: activeTarget,
+        initialTarget: _selectedTarget ?? (src.isNotEmpty ? src.keys.first : ''),
         allClasses: downloadAll,
         defaults: {
           'institute': cfg?.collegeName ?? '',
@@ -167,7 +146,7 @@ class _TimetableDisplayScreenState extends State<TimetableDisplayScreen> with Si
     }
     setState(() => _isExporting = true);
     final viewType = _getViewTypeForCurrentTab();
-    final targetName = activeTarget.isNotEmpty ? activeTarget : "All";
+    final targetName = _selectedTarget ?? "All";
     final viewTitle = downloadAll ? 'All Classes Master Timetable' : '${viewType.toUpperCase()} View - $targetName';
     final days = provider.days;
     final timeSlots = provider.timeSlots.map((s) => {
@@ -178,8 +157,9 @@ class _TimetableDisplayScreenState extends State<TimetableDisplayScreen> with Si
       'is_break': s.isBreak,
       'label': s.isBreak ? (s.label.isNotEmpty ? s.label : 'Break') : 'Slot ${s.lectureNumber}'
     }).toList();
-    final Map<String, List<String>>? rawGrid = (activeTarget.isNotEmpty && source.containsKey(activeTarget))
-        ? source[activeTarget]
+    final source = _gridsForView(provider, viewType);
+    final Map<String, List<String>>? rawGrid = (_selectedTarget != null && source.containsKey(_selectedTarget))
+        ? source[_selectedTarget]
         : (source.isNotEmpty ? source.values.first : null);
     final Map<String, dynamic>? gridData = rawGrid != null ? Map<String, dynamic>.from(rawGrid) : null;
     final Map<String, dynamic>? multiGrid = downloadAll ? Map<String, dynamic>.from(source) : null;
@@ -189,7 +169,7 @@ class _TimetableDisplayScreenState extends State<TimetableDisplayScreen> with Si
           ? await provider.exportPdf(
               viewTitle: viewTitle,
               viewType: viewType == 'lab' ? 'room' : viewType,
-              target: downloadAll ? 'ALL' : activeTarget,
+              target: downloadAll ? 'ALL' : (_selectedTarget ?? ''),
               days: days,
               timeSlots: timeSlots,
               gridData: downloadAll ? null : gridData,
@@ -204,7 +184,7 @@ class _TimetableDisplayScreenState extends State<TimetableDisplayScreen> with Si
           : await provider.exportExcel(
               viewTitle: viewTitle,
               viewType: viewType,
-              target: downloadAll ? 'ALL' : activeTarget,
+              target: downloadAll ? 'ALL' : (_selectedTarget ?? ''),
               days: days,
               timeSlots: timeSlots,
               gridData: downloadAll ? null : gridData,
@@ -226,7 +206,7 @@ class _TimetableDisplayScreenState extends State<TimetableDisplayScreen> with Si
           html.document.body?.append(anchor);
           anchor.click();
           anchor.remove();
-          Future.delayed(const Duration(seconds: 2), () => html.Url.revokeObjectUrl(url));
+          html.Url.revokeObjectUrl(url);
         }
 
         if (mounted) {
@@ -276,7 +256,18 @@ class _TimetableDisplayScreenState extends State<TimetableDisplayScreen> with Si
     }
 
     final keys = timetableData.keys.toList()..sort();
-    final activeKey = _resolveActiveKey(timetableData);
+    String? defaultKey;
+    if (_tabController.index == 1 && AuthSession.fullName != null && AuthSession.fullName!.trim().isNotEmpty) {
+      final userFacName = AuthSession.fullName!.trim().toLowerCase();
+      for (final k in keys) {
+        final kClean = k.trim().toLowerCase();
+        if (kClean == userFacName || kClean.contains(userFacName) || userFacName.contains(kClean)) {
+          defaultKey = k;
+          break;
+        }
+      }
+    }
+    final activeKey = _selectedTarget ?? defaultKey ?? (keys.isNotEmpty ? keys.first : '');
     final grid = timetableData[activeKey] ?? {};
 
     return Column(
@@ -585,29 +576,26 @@ class _TimetableDisplayScreenState extends State<TimetableDisplayScreen> with Si
                       continue;
                     }
 
-                    // Check if this slot and subsequent slots form a contiguous multi-hour lab session (2+ slots)
-                    final bool isLabSession = rawSubj.toLowerCase().contains('lab') ||
-                        rawSubj.toLowerCase().contains('practical') ||
-                        (cellData.length > 3 && cellData[3] != 'All' && cellData[3] != '-' && cellData[3].isNotEmpty);
-                    int labSpan = 1;
-                    if (isLabSession) {
-                      while (sIdx + labSpan < timeSlots.length) {
-                        final nextSlot = timeSlots[sIdx + labSpan];
-                        if (nextSlot.isBreak) break;
-                        final nextKey = '${d}_${nextSlot.lectureNumber}';
-                        final List<String>? nextData = grid[nextKey];
-                        if (nextData == null || nextData.isEmpty) break;
-                        final String nextSubj = nextData[0].trim();
-                        final bool sameSubj = rawSubj == nextSubj;
-                        final bool sameFac = cellData.length < 2 || nextData.length < 2 || cellData[1] == nextData[1];
-                        final bool sameBat = cellData.length < 4 || nextData.length < 4 || cellData[3] == nextData[3];
-                        if (!sameSubj || !sameFac || !sameBat) break;
-                        labSpan++;
+                    // Check if this slot and the next slot form a contiguous 2-hour lab session
+                    bool isTwoHourLab = false;
+                    if (sIdx + 1 < timeSlots.length) {
+                      final nextSlot = timeSlots[sIdx + 1];
+                      if (!nextSlot.isBreak) {
+                        String nextKey = '${d}_${nextSlot.lectureNumber}';
+                        List<String>? nextData = grid[nextKey];
+                        if (nextData != null && nextData.isNotEmpty) {
+                          String nextSubj = nextData[0].trim();
+                          bool isLabSession = rawSubj.toLowerCase().contains('lab') ||
+                              (cellData.length > 3 && cellData[3] != 'All' && cellData[3] != '-' && cellData[3].isNotEmpty);
+                          if (isLabSession && rawSubj == nextSubj && (cellData.length < 2 || nextData.length < 2 || cellData[1] == nextData[1])) {
+                            isTwoHourLab = true;
+                          }
+                        }
                       }
                     }
 
-                    if (labSpan >= 2) {
-                      final double mergedHeight = singleHeight * labSpan + (labSpan - 1) * 4.0;
+                    if (isTwoHourLab) {
+                      final double mergedHeight = singleHeight * 2 + 4.0;
                       dayWidgets.add(
                         Padding(
                           padding: const EdgeInsets.only(bottom: 4.0),
@@ -624,7 +612,7 @@ class _TimetableDisplayScreenState extends State<TimetableDisplayScreen> with Si
                           ),
                         ),
                       );
-                      sIdx += labSpan;
+                      sIdx += 2;
                     } else {
                       dayWidgets.add(
                         Padding(
@@ -1139,7 +1127,9 @@ class _TimetableDisplayScreenState extends State<TimetableDisplayScreen> with Si
                       return;
                     }
                     final fac = facultyController.text.trim();
-                    final rm = roomController.text.trim();
+                    final rm = roomController.text.trim().isNotEmpty
+                        ? roomController.text.trim()
+                        : provider.getHomeClassroomForDivision(targetClass);
                     final bt = batchController.text.trim().isNotEmpty ? batchController.text.trim() : 'All';
 
                     provider.updateSlotLecture(
@@ -1259,17 +1249,27 @@ class _TimetableDisplayScreenState extends State<TimetableDisplayScreen> with Si
     }
 
     return DragTarget<Map<String, dynamic>>(
-      onAcceptWithDetails: (details) {
+      onAcceptWithDetails: (details) async {
         final source = details.data;
         final sourceKey = source['cellKey'] as String;
         if (sourceKey != targetKey) {
-          provider.moveOrSwapSlot(activeClass, sourceKey, targetKey);
-          final res = provider.resolveLocalConflicts(
-            className: activeClass,
-            sourceKey: sourceKey,
-            targetKey: targetKey,
-          );
+          final smartRes = await provider.smartMove(activeClass, sourceKey, targetKey);
+          if (!mounted) return;
+          final blockedMsg = smartRes['error'] as String?;
+          if (blockedMsg != null) {
+            ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(blockedMsg), backgroundColor: const Color(0xFFB91C1C)));
+            return;
+          }
+          final res = smartRes;
           final int conflictsCount = res['conflicts'] as int? ?? 0;
+          final lockNotes = ((res['notes'] as List?) ?? const []).map((e) => e.toString()).where((n) => n.startsWith('FACULTY CONFLICT')).toList();
+          if (lockNotes.isNotEmpty) {
+            ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+              content: Text(lockNotes.join('\n')),
+              backgroundColor: const Color(0xFFB91C1C),
+              duration: const Duration(seconds: 6),
+            ));
+          }
           setState(() {
             _hasUnsavedChanges = true;
           });
@@ -1317,17 +1317,19 @@ class _TimetableDisplayScreenState extends State<TimetableDisplayScreen> with Si
     String room = cellData.length > 2 ? cellData[2] : '';
     String batch = cellData.length > 3 ? cellData[3] : '';
 
+    if (batch != 'All' && batch != '-') {
+      batch = provider.getBatchAlias(activeKey ?? '', batch);
+    } else {
+      batch = '';
+    }
+
     List<String> subjs = rawSubj.split(' | ');
     List<String> facs = fac.split(' | ');
     List<String> rooms = room.split(' | ');
-    List<String> batches = batch
-        .split(' | ')
-        .map((b) => (b.trim() == 'All' || b.trim() == '-') ? '' : provider.getBatchAlias(activeKey ?? '', b.trim()))
-        .toList();
-    final hasAnyBatch = batches.any((b) => b.isNotEmpty);
+    List<String> batches = batch.split(' | ');
 
     final cat = provider.getSubjectCategory(rawSubj);
-    bool isLab = isTwoHourLab || rawSubj.toLowerCase().contains('lab') || hasAnyBatch;
+    bool isLab = isTwoHourLab || rawSubj.toLowerCase().contains('lab') || batch.isNotEmpty;
 
     // Distinct Theme Palette:
     // Blue for Lectures (Theory) & Orange for Labs (Practicals) as per ENOSIS theme
@@ -1538,18 +1540,28 @@ class _TimetableDisplayScreenState extends State<TimetableDisplayScreen> with Si
     }
 
     return DragTarget<Map<String, dynamic>>(
-      onAcceptWithDetails: (details) {
+      onAcceptWithDetails: (details) async {
         final source = details.data;
         final sourceKey = source['cellKey'] as String;
         final targetKey = currentKey;
         if (sourceKey != targetKey) {
-          provider.moveOrSwapSlot(activeKey, sourceKey, targetKey);
-          final res = provider.resolveLocalConflicts(
-            className: activeKey,
-            sourceKey: sourceKey,
-            targetKey: targetKey,
-          );
+          final smartRes = await provider.smartMove(activeKey, sourceKey, targetKey);
+          if (!mounted) return;
+          final blockedMsg = smartRes['error'] as String?;
+          if (blockedMsg != null) {
+            ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(blockedMsg), backgroundColor: const Color(0xFFB91C1C)));
+            return;
+          }
+          final res = smartRes;
           final int conflictsCount = res['conflicts'] as int? ?? 0;
+          final lockNotes = ((res['notes'] as List?) ?? const []).map((e) => e.toString()).where((n) => n.startsWith('FACULTY CONFLICT')).toList();
+          if (lockNotes.isNotEmpty) {
+            ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+              content: Text(lockNotes.join('\n')),
+              backgroundColor: const Color(0xFFB91C1C),
+              duration: const Duration(seconds: 6),
+            ));
+          }
           setState(() {
             _hasUnsavedChanges = true;
           });

@@ -120,12 +120,15 @@ def test_clashing_locks_are_reported_not_dropped():
     th = [a for a in asg if a["type"] == "Theory"]
     pair = [th[0], next(a for a in th if a["className"] != th[0]["className"])]
     pair[1]["faculty"] = pair[0]["faculty"]  # one teacher, two classes, both locked at the same slot
+    pair[1]["subject"] = "Zeta Workshop Practice"   # different subjects: a real clash
     cons = [{"id": f"k{i}", "category": "Fixed Slot | Locked", "intent": "fixed", "facultyNames": [a["faculty"]],
              "subjectNames": [a["subject"]], "classNames": [a["className"]], "days": ["Tuesday"], "slotNumbers": [1]}
             for i, a in enumerate(pair)]
     res = _gen(asg, make_rooms(), cons, limit=10)
-    assert res.status == "INFEASIBLE"
-    assert any("Locked-slot conflict" in c for c in res.conflicts), res.conflicts
+    # strict locking: a locked session is never moved. Two locks that cannot both hold are reported by name.
+    assert res.status == "INFEASIBLE", res.conflicts
+    assert any("Locked-slot conflict" in c and "Tuesday" in c for c in res.conflicts), res.conflicts
+    assert not res.timetable
 
 
 def test_valid_lock_is_honoured_exactly():
@@ -279,3 +282,155 @@ def test_api_generate_infeasible_returns_diagnostics_not_a_timetable(admin_token
     assert r.status_code == 200
     assert body["status"] == "INFEASIBLE" and body["timetable"] == {}
     assert any("Prof. Busy" in c for c in body["conflictingConstraints"])
+
+
+def test_same_lock_entered_several_times_is_one_lock():
+    """The UI can hold the same lock many times; that must not be reported as a clash."""
+    asg, _ = make_college(seed=1, divisions_per_year=(2, 0, 0))
+    tgt = next(a for a in asg if a["type"] == "Theory")
+    one = {"category": "Fixed Slot | Locked", "intent": "fixed", "facultyNames": [tgt["faculty"]],
+           "subjectNames": [tgt["subject"]], "classNames": [tgt["className"]], "days": ["Wednesday"], "slotNumbers": [4]}
+    cons = [{**one, "id": f"k{i}"} for i in range(3)]
+    res = _gen(asg, make_rooms(), cons)
+    assert res.status in ("OPTIMAL", "FEASIBLE"), res.conflicts
+    assert res.timetable[tgt["className"]]["Wednesday_4"][0] == tgt["subject"]
+
+
+def test_room_capacity_never_blocks_generation():
+    asg, _ = make_college(seed=1, divisions_per_year=(2, 0, 0))
+    classes = {a["className"] for a in asg}
+    res = _gen(asg, make_rooms(), limit=15, class_strengths={c: 5000 for c in classes})   # nothing is "big enough"
+    assert res.status in ("OPTIMAL", "FEASIBLE"), res.conflicts
+    assert not any("large enough" in c for c in res.conflicts)
+
+
+def test_locked_combined_lecture_across_divisions_is_one_joint_lecture():
+    """Dept / institute level lecture: locked at the same slot for every division = ONE lecture, not a clash."""
+    asg, _ = make_college(seed=1, divisions_per_year=(3, 0, 0))
+    asg = copy.deepcopy(asg)
+    classes = sorted({a["className"] for a in asg})
+    rows = []
+    for c in classes:                       # same subject + same teacher in every division
+        a = next(x for x in asg if x["className"] == c and x["type"] == "Theory")
+        a["subject"], a["faculty"], a["weeklyHours"] = "Open Elective", "Dr. Shared", 2
+        rows.append(a)
+    cons = [{"id": f"k{i}", "category": "Fixed Slot | Locked", "intent": "fixed", "facultyNames": ["Dr. Shared"],
+             "subjectNames": ["Open Elective"], "classNames": [c], "days": ["Friday"], "slotNumbers": [4]}
+            for i, c in enumerate(classes)]
+    rooms = make_rooms(6, 2)
+    res = _gen(asg, rooms, cons, limit=30)
+    assert res.status in ("OPTIMAL", "FEASIBLE"), res.conflicts
+    cells = {c: res.timetable[c]["Friday_4"] for c in classes}
+    assert all(v[0] == "Open Elective" for v in cells.values()), cells
+    assert len({v[2] for v in cells.values()}) == 1          # one shared room
+    assert _audit(res, asg, rooms)[0]
+
+
+def test_locked_combined_lecture_without_assignments_and_with_two_spellings():
+    """Locks with no matching assignment (stand-alone) and the same subject spelled differently per year are still one lecture."""
+    asg, _ = make_college(seed=1, divisions_per_year=(2, 1, 0))
+    classes = sorted({a["className"] for a in asg})
+    names = ["MDM-2: Embedded System", "(CODE1)-Embedded System -Minor- Level Courses- MDM-2"] + ["MDM-2: Embedded System"] * (len(classes) - 2)
+    cons = [{"id": f"k{i}", "category": "Fixed Slot | Locked", "intent": "fixed", "facultyNames": ["Dr. Kamble"],
+             "subjectNames": [names[i]], "classNames": [c], "days": ["Thursday"], "slotNumbers": [1]}
+            for i, c in enumerate(classes)]
+    res = _gen(asg, make_rooms(6, 2), cons, limit=30)
+    assert res.status in ("OPTIMAL", "FEASIBLE"), res.conflicts
+
+
+def test_duplicate_or_differently_spelled_room_names_never_double_book():
+    asg, _ = make_college(seed=1, divisions_per_year=(2, 1, 0))
+    rooms = make_rooms()
+    labs = [r for r in rooms if r.get("type") == "lab"]
+    extra = [{**r, "id": r["id"] + "x", "name": r["name"].upper() + " "} for r in labs] + [{**r, "id": r["id"] + "y"} for r in labs]
+    res = _gen(asg, rooms + extra, limit=30)
+    assert res.status in ("OPTIMAL", "FEASIBLE"), res.conflicts
+    assert _audit(res, asg, rooms)[0]
+
+
+def test_room_repair_moves_a_double_booked_session():
+    from app.services.timetable_engine import TimetableEngine, _Placement
+    from app.services.timetable_cpsat_solver import SolverSession
+    eng = TimetableEngine.__new__(TimetableEngine)
+    eng.real_lab = [{"name": "Lab 1", "capacity": 40}, {"name": "Lab 2", "capacity": 40}]
+    eng.real_class, eng.strength, eng.home = [], {}, {}
+    mk = lambda i: SolverSession(f"s{i}", "F", "Sub", "C", "Lab", "Batch 1", ["X"], 2, 0)
+    a, b = _Placement(mk(1), "Monday", [5, 6], ["Lab 1"], []), _Placement(mk(2), "Monday", [5, 6], ["lab 1"], [])
+    eng._repair_rooms([a, b])
+    assert a.rooms != b.rooms and b.rooms[0] == "Lab 2"
+
+
+def test_final_room_guard_separates_two_sessions_in_one_room():
+    from app.services.timetable_engine import TimetableEngine, _Placement
+    from app.services.timetable_cpsat_solver import SolverSession
+    eng = TimetableEngine.__new__(TimetableEngine)
+    eng.virtual_lab_names, eng.virtual_class_names = [], []
+    mk = lambda i, sub: SolverSession(f"s{i}", "F", sub, "C", "Lab", "Batch 1", ["X"], 2, 0)
+    a, b = _Placement(mk(1, "Lab A"), "Monday", [5, 6], ["Lab 3"], []), _Placement(mk(2, "Lab B"), "Monday", [5, 6], ["lab 3"], [])
+    eng._final_room_guard([a, b])
+    assert a.rooms[0].lower() != b.rooms[0].lower()
+
+
+def test_grid_room_fix_separates_two_sessions_sharing_a_room():
+    """Last-resort net: even if a room is double-booked in the rendered grid, it is split before the audit."""
+    from types import SimpleNamespace
+    from app.services.timetable_engine import TimetableEngine
+    from app.services.timetable_audit import audit_timetable
+    eng = TimetableEngine.__new__(TimetableEngine)
+    eng.real_lab = [{"name": "Lab 3"}, {"name": "Lab 4"}]
+    eng.real_class = []
+    eng.virtual_lab_names, eng.virtual_class_names = [], []
+
+    def cell(subj, room, batch="Batch 1"):
+        e = {"subject": subj, "faculty": "T " + subj, "room": room, "batch": batch, "type": "Lab", "code": ""}
+        return {**e, "batches": [e]}
+    dt = {"A": {"Monday_1": cell("Lab X", "Lab 3"), "Monday_2": cell("Lab X", "Lab 3")},
+          "B": {"Monday_1": cell("Lab Y", "Lab 3"), "Monday_2": cell("Lab Y", "Lab 3")}}
+    tt = {c: {k: [[v["subject"], v["faculty"], v["room"], v["batch"]]] for k, v in d.items()} for c, d in dt.items()}
+    eng._grid_room_fix(tt, dt)
+    assert dt["A"]["Monday_1"]["room"] != dt["B"]["Monday_1"]["room"]
+    assert dt["B"]["Monday_1"]["room"] == dt["B"]["Monday_2"]["room"] == "Lab 4"
+    assert tt["B"]["Monday_1"][0][2] == "Lab 4"
+    ok, v = audit_timetable(dt, break_slots=[], holidays=[], rooms=[{"name": "Lab 3", "type": "lab"}, {"name": "Lab 4", "type": "lab"}], assignments=None, check_hours=False)
+    assert not [x for x in v if x.startswith("ROOM CLASH")]
+
+
+def test_room_problems_never_block_the_timetable():
+    """Double-booked / unknown rooms become 'To be assigned'; day, slot and teacher stay."""
+    from app.services.timetable_engine import TimetableEngine
+    from app.services.timetable_audit import audit_timetable, UNASSIGNED_ROOM
+    eng = TimetableEngine.__new__(TimetableEngine)
+
+    def cell(subj, room):
+        e = {"subject": subj, "faculty": "T " + subj, "room": room, "batch": "Batch 1", "type": "Lab", "code": ""}
+        return {**e, "batches": [e]}
+    dt = {"A": {"Monday_1": cell("Lab X", "Lab 3"), "Tuesday_1": cell("Lab X", "Lab 9")},
+          "B": {"Monday_1": cell("Lab Y", "Lab 3")}}
+    tt = {c: {k: [[v["subject"], v["faculty"], v["room"], v["batch"]]] for k, v in d.items()} for c, d in dt.items()}
+    n = eng._blank_room_problems(dt, tt, {"lab 3"})
+    assert n == 2
+    assert dt["A"]["Monday_1"]["room"] == "Lab 3" and dt["B"]["Monday_1"]["room"] == UNASSIGNED_ROOM
+    assert dt["A"]["Tuesday_1"]["room"] == UNASSIGNED_ROOM
+    ok, v = audit_timetable(dt, break_slots=[], holidays=[], rooms=[{"name": "Lab 3", "type": "lab"}], assignments=None, check_hours=False)
+    assert not [x for x in v if "ROOM" in x]
+
+
+def test_locks_that_only_conflict_together_are_named_and_unrelated_locks_are_not():
+    """A 2-period lab needs two consecutive periods. Each lock alone leaves one such pair; both together leave none.
+    The report must name exactly those two locks (not the unrelated lock of another division)."""
+    def row(f, s, c, t="Theory", h=1):
+        return {"faculty": f, "subject": s, "className": c, "type": t, "batch": "-", "weeklyHours": h}
+    asg = [row("Dr. Aa", "Alpha", "X-1"), row("Dr. Bb", "Beta", "X-1"), row("Dr. Ll", "Zed Lab", "X-1", "Lab", 2),
+           row("Dr. Cc", "Gamma", "X-2"), row("Dr. Dd", "Delta", "X-2"), row("Dr. Mm", "Mu Lab", "X-2", "Lab", 2)]
+
+    def lock(i, a, day, slot):
+        return {"id": f"k{i}", "category": "Fixed Slot | Locked", "intent": "fixed", "facultyNames": [a["faculty"]],
+                "subjectNames": [a["subject"]], "classNames": [a["className"]], "days": [day], "slotNumbers": [slot]}
+    cons = [lock(1, asg[0], "Monday", 2), lock(2, asg[1], "Monday", 7), lock(3, asg[3], "Monday", 1)]
+    res = solve_from_dicts(asg, cons, time_slots_raw=time_slots_raw(), working_days=["Monday"], time_limit_seconds=15,
+                           rooms=make_rooms(4, 3))
+    assert res.status == "INFEASIBLE", (res.status, res.conflicts)
+    text = " ".join(res.conflicts)
+    assert "Alpha" in text and "Beta" in text and "Gamma" not in text, res.conflicts
+    assert "cannot all be kept together" in text and "Suggestion" in text
+    assert "hint, not an exhaustive" not in text and "NOT in the workload" not in text

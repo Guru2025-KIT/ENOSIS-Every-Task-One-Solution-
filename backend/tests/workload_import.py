@@ -116,7 +116,13 @@ def expand(raw: List[dict]) -> List[dict]:
             if r["theory"]:
                 out.append({"faculty": r["faculty"], "subject": r["name"], "code": r["code"], "class": c, "type": "Theory", "hours": r["theory"]})
             if r["prac"]:
-                blocks = max(1, r["prac"] // 2)
-                for _ in range(blocks):
-                    out.append({"faculty": r["faculty"], "subject": r["name"], "code": r["code"], "class": c, "type": "Lab", "hours": 2 if r["prac"] >= 2 else r["prac"]})
+                P = r["prac"]
+                # a teacher's practical hours = (groups covered) x (session length); an odd short
+                # remainder (e.g. 3h) is one single block rather than silently losing an hour
+                if P % 2 and P <= 3:
+                    sizes = [P]
+                else:
+                    sizes = [2] * max(1, P // 2) + ([P % 2] if P % 2 and P > 3 else [])
+                for h in sizes:
+                    out.append({"faculty": r["faculty"], "subject": r["name"], "code": r["code"], "class": c, "type": "Lab", "hours": h})
     return out

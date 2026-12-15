@@ -1,6 +1,8 @@
 import 'dart:async';
 import 'dart:typed_data';
 import 'package:flutter/foundation.dart';
+import 'package:file_picker/file_picker.dart';
+import '../../utils/timetable_views.dart';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import 'package:universal_html/html.dart' as html;
@@ -9,8 +11,10 @@ import '../../../dashboard/presentation/providers/dashboard_provider.dart';
 import '../../../faculty_insights/presentation/providers/sli_end_provider.dart';
 import '../../../faculty_insights/presentation/providers/sli_mid_provider.dart';
 import '../../../faculty_insights/presentation/providers/sli_pre_provider.dart';
+import '../../models/teaching_assignment.dart';
 import '../../models/timetable_constraint.dart';
 import '../../providers/timetable_provider.dart';
+import '../widgets/timetable_export_dialog.dart';
 import 'timetable_display_screen.dart';
 
 class GenerateTimetableScreen extends StatefulWidget {
@@ -22,6 +26,9 @@ class GenerateTimetableScreen extends StatefulWidget {
 
 class _GenerateTimetableScreenState extends State<GenerateTimetableScreen> with TickerProviderStateMixin {
   String? _selectedDivision;
+  // which view the PDF / Excel download is for: class | faculty | lab | room
+  String _exportView = 'class';
+  String? _exportTarget;
   bool _isSaving = false;
   bool _isExporting = false;
   bool _isSolvingInteractive = false;
@@ -132,21 +139,7 @@ class _GenerateTimetableScreenState extends State<GenerateTimetableScreen> with 
     try {
       await provider.generateTimetable();
 
-      if (provider.generationError != null && provider.generatedTimetable.isEmpty) {
-        final strictError = provider.generationError ?? 'Strict constraints over-constrained.';
-        
-        setState(() {
-          _relaxationBannerMessage =
-              'Strict constraints could not be 100% satisfied ($strictError).\n'
-              'Now automatically relaxing soft preferences to generate a complete, collision-free schedule...';
-          _currentSolverStepIndex = 3;
-          _solverStatusMessage = 'Relaxing constraints & re-optimizing schedule...';
-        });
-
-        await Future.delayed(const Duration(milliseconds: 1200));
-
-        await provider.generateTimetable();
-      }
+      // No automatic second attempt: the request would be identical, only slower. A failure is explained below.
 
       if (provider.generatedTimetable.isNotEmpty) {
         if (_selectedDivision == null || !provider.generatedTimetable.containsKey(_selectedDivision)) {
@@ -169,11 +162,52 @@ class _GenerateTimetableScreenState extends State<GenerateTimetableScreen> with 
     }
   }
 
+  static const _viewNames = {'class': 'Class', 'faculty': 'Faculty', 'lab': 'Lab', 'room': 'Classroom'};
+
+  /// The grids of the chosen download view (class grids as they are; faculty / lab / classroom derived from them).
+  Map<String, Map<String, List<String>>> _gridsForExport(TimetableProvider provider) {
+    final classGrids = Map<String, Map<String, List<String>>>.from(provider.generatedTimetable);
+    if (_exportView == 'class') return classGrids;
+    return buildTimetableViews(classGrids).byKind(_exportView);
+  }
+
   Future<void> _downloadTimetable(String format, {bool downloadAll = false}) async {
-    setState(() => _isExporting = true);
     final provider = context.read<TimetableProvider>();
-    final targetClass = _selectedDivision ?? (provider.generatedTimetable.keys.isNotEmpty ? provider.generatedTimetable.keys.first : 'All');
-    final viewTitle = downloadAll ? 'All Classes Master Timetable' : 'Generated Timetable - $targetClass';
+    final view = _exportView;
+    final grids = _gridsForExport(provider);
+    if (grids.isEmpty) {
+      _toast('There is nothing to download for the ${_viewNames[view]!.toLowerCase()} view yet.');
+      return;
+    }
+    final sortedKeys = grids.keys.toList()..sort();
+    final targetClass = view == 'class'
+        ? (_selectedDivision != null && grids.containsKey(_selectedDivision) ? _selectedDivision! : sortedKeys.first)
+        : (_exportTarget != null && grids.containsKey(_exportTarget) ? _exportTarget! : sortedKeys.first);
+    final viewType = view == 'lab' ? 'room' : view; // the server knows class | faculty | room
+    ExportOptions? pdfOptions;
+    if (format == 'pdf') {
+      // Preview + edit heading / class teachers / HOD signature BEFORE the PDF is produced.
+      final cfg = provider.scheduleConfig;
+      pdfOptions = await showTimetableExportDialog(
+        context,
+        grids: grids,
+        days: provider.days,
+        slots: provider.timeSlots,
+        viewType: viewType,
+        initialTarget: targetClass,
+        allClasses: downloadAll,
+        defaults: {
+          'institute': cfg?.collegeName ?? '',
+          'department': cfg?.departmentName ?? '',
+          'academic_year': cfg?.academicYear ?? '',
+          'semester': cfg?.semester ?? '',
+        },
+      );
+      if (pdfOptions == null) return; // cancelled
+    }
+    if (!mounted) return;
+    setState(() => _isExporting = true);
+    final viewTitle = downloadAll ? 'All ${_viewNames[view]} Timetables' : '${_viewNames[view]} Timetable - $targetClass';
     final days = provider.days;
     final timeSlots = provider.timeSlots.map((s) => {
       'slot_number': s.lectureNumber,
@@ -181,28 +215,32 @@ class _GenerateTimetableScreenState extends State<GenerateTimetableScreen> with 
       'start_time': s.startTime,
       'end_time': s.endTime,
       'is_break': s.isBreak,
-      'label': s.isBreak ? 'Break' : 'Slot ${s.lectureNumber}'
+      'label': s.isBreak ? (s.label.isNotEmpty ? s.label : 'Break') : 'Slot ${s.lectureNumber}'
     }).toList();
-    final Map<String, dynamic>? gridData = provider.generatedTimetable.containsKey(targetClass)
-        ? Map<String, dynamic>.from(provider.generatedTimetable[targetClass]!)
+    final Map<String, dynamic>? gridData = grids.containsKey(targetClass)
+        ? Map<String, dynamic>.from(grids[targetClass]!)
         : null;
-    final Map<String, dynamic>? multiGrid = downloadAll ? Map<String, dynamic>.from(provider.generatedTimetable) : null;
+    final Map<String, dynamic>? multiGrid = downloadAll ? Map<String, dynamic>.from(grids) : null;
 
     try {
       final List<int> bytes = format == 'pdf'
           ? await provider.exportPdf(
               viewTitle: viewTitle,
-              viewType: 'class',
+              viewType: viewType,
               target: downloadAll ? 'ALL' : targetClass,
               days: days,
               timeSlots: timeSlots,
               gridData: downloadAll ? null : gridData,
               allClasses: downloadAll,
-              multiGridData: multiGrid,
+              multiGridData: Map<String, dynamic>.from(grids),
+              header: pdfOptions?.header,
+              classTeachers: pdfOptions?.classTeachers,
+              signatures: pdfOptions?.signatures,
+              classes: pdfOptions?.classes,
             )
           : await provider.exportExcel(
               viewTitle: viewTitle,
-              viewType: 'class',
+              viewType: viewType,
               target: downloadAll ? 'ALL' : targetClass,
               days: days,
               timeSlots: timeSlots,
@@ -225,13 +263,13 @@ class _GenerateTimetableScreenState extends State<GenerateTimetableScreen> with 
           html.document.body?.append(anchor);
           anchor.click();
           anchor.remove();
-          Future.delayed(const Duration(seconds: 2), () => html.Url.revokeObjectUrl(url));
+          html.Url.revokeObjectUrl(url);
         }
 
         if (mounted) {
           ScaffoldMessenger.of(context).showSnackBar(
             SnackBar(
-              content: Text('${downloadAll ? "All classes" : targetClass} ${format.toUpperCase()} downloaded successfully! Check your Downloads folder.'),
+              content: Text('${downloadAll ? "All ${_viewNames[view]!.toLowerCase()} timetables" : targetClass} ${format.toUpperCase()} downloaded successfully! Check your Downloads folder.'),
               backgroundColor: const Color(0xFF10B981),
             ),
           );
@@ -271,6 +309,13 @@ class _GenerateTimetableScreenState extends State<GenerateTimetableScreen> with 
           overflow: TextOverflow.ellipsis,
         ),
         actions: [
+          IconButton(
+            tooltip: 'Upload a timetable PDF',
+            icon: _isImportingPdf
+                ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(color: Colors.white, strokeWidth: 2))
+                : const Icon(Icons.upload_file),
+            onPressed: _isImportingPdf ? null : _uploadTimetablePdf,
+          ),
           if (generated.isNotEmpty)
             Padding(
               padding: const EdgeInsets.only(right: 12.0),
@@ -541,35 +586,7 @@ class _GenerateTimetableScreenState extends State<GenerateTimetableScreen> with 
 
             // ── ERROR MESSAGE (IF ANY) ─────────────────────────────────────
             if (error != null && !isGenerating && generated.isEmpty) ...[
-              Card(
-                color: const Color(0xFF450A0A),
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(12),
-                  side: const BorderSide(color: Color(0xFFDC2626)),
-                ),
-                child: Padding(
-                  padding: const EdgeInsets.all(16.0),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      const Row(
-                        children: [
-                          Icon(Icons.error_outline, color: Color(0xFFF87171)),
-                          SizedBox(width: 8),
-                          Text('Optimization Warning', style: TextStyle(fontWeight: FontWeight.bold, color: Color(0xFFF87171))),
-                        ],
-                      ),
-                      const SizedBox(height: 8),
-                      Text(error, style: const TextStyle(fontSize: 12, color: Color(0xFFFECACA))),
-                      if (provider.conflictingConstraints.isNotEmpty) ...[
-                        const SizedBox(height: 8),
-                        const Text('Conflicting Constraints:', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12, color: Colors.white)),
-                        ...provider.conflictingConstraints.map((c) => Text('• $c', style: const TextStyle(fontSize: 11, color: Color(0xFFCBD5E1)))),
-                      ],
-                    ],
-                  ),
-                ),
-              ),
+              _buildGenerationIssueCard(error, provider.conflictingConstraints),
               const SizedBox(height: 16),
             ],
 
@@ -655,10 +672,33 @@ class _GenerateTimetableScreenState extends State<GenerateTimetableScreen> with 
                                 },
                               ),
                               ElevatedButton.icon(
+                                icon: const Icon(Icons.upload_file, size: 16),
+                                label: const Text('Upload Timetable (PDF)', style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold)),
+                                style: ElevatedButton.styleFrom(
+                                  backgroundColor: const Color(0xFF475569),
+                                  foregroundColor: Colors.white,
+                                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+                                ),
+                                onPressed: _isImportingPdf ? null : _uploadTimetablePdf,
+                              ),
+                              ElevatedButton.icon(
+                                icon: const Icon(Icons.auto_fix_high, size: 16),
+                                label: const Text('Fill All Empty Slots', style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold)),
+                                style: ElevatedButton.styleFrom(
+                                  backgroundColor: const Color(0xFF0F766E),
+                                  foregroundColor: Colors.white,
+                                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+                                ),
+                                onPressed: selectedClass == null ? null : () => _showFillEmptyDialog(selectedClass),
+                              ),
+                              _buildExportViewPicker(generated),
+                              ElevatedButton.icon(
                                 icon: _isExporting
                                     ? const SizedBox(width: 14, height: 14, child: CircularProgressIndicator(color: Colors.white, strokeWidth: 2))
                                     : const Icon(Icons.picture_as_pdf, size: 16),
-                                label: const Text('PDF (Class)', style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold)),
+                                label: Text('PDF (${_viewNames[_exportView]})', style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold)),
                                 style: ElevatedButton.styleFrom(
                                   backgroundColor: const Color(0xFFDC2626),
                                   foregroundColor: Colors.white,
@@ -671,7 +711,7 @@ class _GenerateTimetableScreenState extends State<GenerateTimetableScreen> with 
                                 icon: _isExporting
                                     ? const SizedBox(width: 14, height: 14, child: CircularProgressIndicator(color: Colors.white, strokeWidth: 2))
                                     : const Icon(Icons.table_view, size: 16),
-                                label: const Text('Excel (Class)', style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold)),
+                                label: Text('Excel (${_viewNames[_exportView]})', style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold)),
                                 style: ElevatedButton.styleFrom(
                                   backgroundColor: const Color(0xFF059669),
                                   foregroundColor: Colors.white,
@@ -681,7 +721,7 @@ class _GenerateTimetableScreenState extends State<GenerateTimetableScreen> with 
                                 onPressed: _isExporting ? null : () => _downloadTimetable('excel', downloadAll: false),
                               ),
                               PopupMenuButton<String>(
-                                tooltip: 'Download All Classes',
+                                tooltip: 'Download every page of the chosen view',
                                 color: Colors.white,
                                 shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
                                 onSelected: (val) {
@@ -692,23 +732,23 @@ class _GenerateTimetableScreenState extends State<GenerateTimetableScreen> with 
                                   }
                                 },
                                 itemBuilder: (ctx) => [
-                                  const PopupMenuItem(
+                                  PopupMenuItem(
                                     value: 'all_pdf',
                                     child: Row(
                                       children: [
-                                        Icon(Icons.picture_as_pdf, color: Color(0xFFDC2626), size: 18),
-                                        SizedBox(width: 8),
-                                        Text('All Classes (PDF Booklet)', style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold)),
+                                        const Icon(Icons.picture_as_pdf, color: Color(0xFFDC2626), size: 18),
+                                        const SizedBox(width: 8),
+                                        Text('All ${_viewNames[_exportView]} (PDF Booklet)', style: const TextStyle(fontSize: 12, fontWeight: FontWeight.bold)),
                                       ],
                                     ),
                                   ),
-                                  const PopupMenuItem(
+                                  PopupMenuItem(
                                     value: 'all_excel',
                                     child: Row(
                                       children: [
-                                        Icon(Icons.table_view, color: Color(0xFF059669), size: 18),
-                                        SizedBox(width: 8),
-                                        Text('All Classes (Excel Sheets)', style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold)),
+                                        const Icon(Icons.table_view, color: Color(0xFF059669), size: 18),
+                                        const SizedBox(width: 8),
+                                        Text('All ${_viewNames[_exportView]} (Excel Sheets)', style: const TextStyle(fontSize: 12, fontWeight: FontWeight.bold)),
                                       ],
                                     ),
                                   ),
@@ -763,6 +803,439 @@ class _GenerateTimetableScreenState extends State<GenerateTimetableScreen> with 
   }
 
   // ─── PERFECT CUSTOM RESPONSIVE GRID (FITS HORIZONTALLY, SCROLLS VERTICALLY, ZERO OVERFLOW) ───
+
+  // ── Which view to download: Class / Faculty / Lab / Classroom (+ which one) ───────────────────
+  Widget _buildExportViewPicker(Map<String, Map<String, List<String>>> generated) {
+    final views = buildTimetableViews(generated);
+    final targets = _exportView == 'class' ? <String>[] : (views.byKind(_exportView).keys.toList()..sort());
+    final target = targets.contains(_exportTarget) ? _exportTarget : (targets.isNotEmpty ? targets.first : null);
+    Widget box(Widget child) => Container(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 0),
+          decoration: BoxDecoration(
+            color: Colors.white,
+            borderRadius: BorderRadius.circular(8),
+            border: Border.all(color: const Color(0xFFCBD5E1)),
+          ),
+          child: DropdownButtonHideUnderline(child: child),
+        );
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        box(DropdownButton<String>(
+          value: _exportView,
+          dropdownColor: Colors.white,
+          style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: Color(0xFF0F172A)),
+          items: [
+            for (final e in _viewNames.entries)
+              DropdownMenuItem(value: e.key, child: Text('Download: ${e.value} view')),
+          ],
+          onChanged: (v) => setState(() {
+            _exportView = v ?? 'class';
+            _exportTarget = null;
+          }),
+        )),
+        if (targets.isNotEmpty) ...[
+          const SizedBox(width: 6),
+          box(DropdownButton<String>(
+            value: target,
+            dropdownColor: Colors.white,
+            style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: Color(0xFF0F172A)),
+            items: [for (final t in targets) DropdownMenuItem(value: t, child: Text(t))],
+            onChanged: (v) => setState(() => _exportTarget = v),
+          )),
+        ],
+        if (_exportView != 'class' && targets.isEmpty)
+          const Padding(
+            padding: EdgeInsets.only(left: 8),
+            child: Text('none in this timetable', style: TextStyle(fontSize: 11, color: Color(0xFF64748B))),
+          ),
+      ],
+    );
+  }
+
+  // ── Calm, specific explanation when a timetable cannot be generated ─────────────────────────
+  // The server only lists conflicts it has PROVEN (e.g. the smallest set of locks that cannot be kept together).
+  // Each item is split into "what is wrong" and "what to do" so it can be read quickly.
+  Widget _buildGenerationIssueCard(String error, List<String> conflicts) {
+    const ink = Color(0xFF334155);
+    const accent = Color(0xFFB45309);
+    final isNetwork = error.startsWith('Network or server error');
+    final items = conflicts.where((c) => c.trim().isNotEmpty).take(8).toList();
+    return Card(
+      elevation: 0,
+      color: const Color(0xFFFFFBEB),
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(12),
+        side: const BorderSide(color: Color(0xFFFDE68A)),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Icon(isNetwork ? Icons.cloud_off_outlined : Icons.lightbulb_outline, color: accent, size: 20),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    isNetwork ? 'Could not reach the server' : 'We need a small change before this can be generated',
+                    style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 14, color: Color(0xFF78350F)),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 8),
+            Text(error, style: const TextStyle(fontSize: 12.5, color: ink, height: 1.4)),
+            for (final raw in items) ...[
+              const SizedBox(height: 10),
+              _issueTile(raw),
+            ],
+            const SizedBox(height: 10),
+            const Text('Nothing has been changed or deleted. Adjust the item above, then press Generate again.',
+                style: TextStyle(fontSize: 11.5, color: Color(0xFF64748B))),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _issueTile(String raw) {
+    final m = RegExp(r'\s*(?:SUGGESTIONS?|Suggestion|Fix)\s*:\s*', caseSensitive: false).firstMatch(raw);
+    final problem = (m == null ? raw : raw.substring(0, m.start)).trim();
+    final fix = m == null ? '' : raw.substring(m.end).trim();
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: const Color(0xFFE2E8F0)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(problem, style: const TextStyle(fontSize: 12.5, color: Color(0xFF0F172A), height: 1.4)),
+          if (fix.isNotEmpty) ...[
+            const SizedBox(height: 6),
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Icon(Icons.arrow_forward_rounded, size: 14, color: Color(0xFF15803D)),
+                const SizedBox(width: 6),
+                Expanded(child: Text(fix, style: const TextStyle(fontSize: 12.5, color: Color(0xFF166534), height: 1.4))),
+              ],
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  // ── Upload a finished timetable (PDF) ───────────────────────────────────────────────────────
+  // ENOSIS PDF or the department table layout. The server reads it, matches the names to the workload and checks
+  // for clashes; the result is then shown here and edited like a generated timetable. Nothing is saved until Publish.
+  bool _isImportingPdf = false;
+
+  Future<void> _uploadTimetablePdf() async {
+    final provider = context.read<TimetableProvider>();
+    if (provider.generatedTimetable.isNotEmpty) {
+      final ok = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('Replace the timetable on screen?'),
+          content: const Text('The uploaded PDF will replace the timetable shown now. Published data in the database is not '
+              'changed until you press Publish.'),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
+            ElevatedButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Choose PDF')),
+          ],
+        ),
+      );
+      if (ok != true || !mounted) return;
+    }
+    try {
+      final file = await FilePicker.pickFile(type: FileType.custom, allowedExtensions: ['pdf']);
+      if (file == null || !mounted) return;
+      final bytes = await file.readAsBytes();
+      if (bytes.isEmpty) {
+        _toast('Could not read the file. Please try again.');
+        return;
+      }
+      setState(() => _isImportingPdf = true);
+      final res = await provider.importTimetablePdf(bytes, file.name);
+      if (!mounted) return;
+      setState(() {
+        _isImportingPdf = false;
+        if (res['ok'] == true) _selectedDivision = null;
+      });
+      if (res['ok'] != true) {
+        _toast((res['error'] ?? 'The PDF could not be read.').toString());
+        return;
+      }
+      _showImportReport(res);
+    } catch (e) {
+      if (mounted) {
+        setState(() => _isImportingPdf = false);
+        _toast('Could not upload the PDF: $e');
+      }
+    }
+  }
+
+  void _toast(String msg) =>
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg), duration: const Duration(seconds: 6)));
+
+  void _showImportReport(Map<String, dynamic> res) {
+    List<String> L(dynamic v) => ((v as List?) ?? const []).map((e) => e.toString()).toList();
+    final um = (res['unmatched'] as Map?) ?? const {};
+    final classes = L(res['classes']);
+    final warnings = L(res['warnings']);
+    final clashes = L(res['clashes']);
+    final missing = L(res['missing_classes']);
+    final sections = <MapEntry<String, List<String>>>[
+      MapEntry('Clashes found in the uploaded timetable (${clashes.length})', clashes),
+      MapEntry('Subjects not found in the workload', L(um['subjects'])),
+      MapEntry('Faculty not found in the workload', L(um['faculty'])),
+      MapEntry('Rooms not in the room list', L(um['rooms'])),
+      MapEntry('Classes not in the workload', L(um['classes'])),
+      MapEntry('Workload classes missing from the PDF', missing),
+      MapEntry('Notes', warnings),
+    ].where((e) => e.value.isNotEmpty).toList();
+    showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(sections.isEmpty ? 'Timetable loaded' : 'Timetable loaded - please review'),
+        content: SizedBox(
+          width: 560,
+          child: SingleChildScrollView(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text('${classes.length} class(es) read from the ${res['format'] == 'department' ? 'department-style' : res['format'] == 'enosis' ? 'ENOSIS' : 'uploaded'} PDF: ${classes.join(', ')}.',
+                    style: const TextStyle(fontWeight: FontWeight.w600)),
+                const SizedBox(height: 6),
+                const Text('You can now drag lectures, fill empty slots, lock periods, download the PDF or Publish. '
+                    'Names that could not be matched were kept exactly as written in the PDF.',
+                    style: TextStyle(fontSize: 12)),
+                for (final s in sections) ...[
+                  const SizedBox(height: 12),
+                  Text(s.key, style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13)),
+                  const SizedBox(height: 4),
+                  for (final line in s.value.take(40)) Text('• $line', style: const TextStyle(fontSize: 12)),
+                  if (s.value.length > 40) Text('... and ${s.value.length - 40} more', style: const TextStyle(fontSize: 12)),
+                ],
+              ],
+            ),
+          ),
+        ),
+        actions: [TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('OK'))],
+      ),
+    );
+  }
+
+  // ── Fill All Empty Slots (after generation) ─────────────────────────────────────────────────
+  // The server places the chosen lectures into the class's empty periods only: alternating subjects,
+  // no teacher/room double booking, locked and existing lectures untouched.
+  void _showFillEmptyDialog(String className) {
+    final provider = context.read<TimetableProvider>();
+    final all = provider.assignments
+        .where((a) => a.className == className && a.type.toLowerCase() != 'lab' && a.subjectName.trim().isNotEmpty)
+        .toList();
+    final seen = <String>{};
+    final existing = all.where((a) => seen.add('${a.subjectName}|${a.facultyName}')).toList()
+      ..sort((x, y) => x.subjectName.compareTo(y.subjectName));
+    final picked = <String, int>{}; // key -> lectures
+    final newOnes = <Map<String, dynamic>>[];
+    final nameCtrl = TextEditingController();
+    final facCtrl = TextEditingController();
+    final cntCtrl = TextEditingController(text: '2');
+    final classes = provider.divisions.isNotEmpty ? provider.divisions : [className];
+    String newClass = className;
+    bool busy = false;
+    bool adding = false;
+    String key(TeachingAssignment a) => '${a.subjectName}|${a.facultyName}';
+
+    showDialog(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setD) {
+          Future<void> run() async {
+            final subjects = <Map<String, dynamic>>[];
+            for (final a in existing) {
+              final n = picked[key(a)];
+              if (n != null && n > 0) subjects.add({'subject': a.subjectName, 'faculty': a.facultyName, 'lectures': n});
+            }
+            final mine = newOnes.where((m) => m['class'] == className).toList();
+            for (final m in mine) {
+              subjects.add({'subject': m['subject'], 'faculty': m['faculty'], 'lectures': m['lectures']});
+            }
+            if (subjects.isEmpty) {
+              ScaffoldMessenger.of(ctx).showSnackBar(const SnackBar(content: Text('Choose at least one subject and lecture count.')));
+              return;
+            }
+            setD(() => busy = true);
+            final res = await provider.fillEmptySlots(className, subjects);
+            if (!ctx.mounted) return;
+            final err = res['error'] as String?;
+            if (err != null) {
+              setD(() => busy = false);
+              ScaffoldMessenger.of(ctx).showSnackBar(SnackBar(content: Text(err), backgroundColor: const Color(0xFFB91C1C)));
+              return;
+            }
+            // New subjects are saved to the database (and so appear in the Workbench) once they were placed.
+            final saveErrors = <String>[];
+            for (final m in mine) {
+              final e = await provider.saveNewAssignment(TeachingAssignment(
+                facultyName: m['faculty'].toString(),
+                subjectName: m['subject'].toString(),
+                subjectCode: m['subject'].toString().toUpperCase(),
+                className: className,
+                weeklyHours: m['lectures'] as int,
+                type: 'Theory',
+                batch: 'All',
+              ));
+              if (e != null) saveErrors.add('${m['subject']}: $e');
+            }
+            if (!ctx.mounted) return;
+            Navigator.pop(ctx);
+            if (mounted) {
+              setState(() {});
+              final notes = (res['notes'] as List).cast<String>();
+              ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+                content: Text('Filled ${res['filled']} empty period(s) in $className.'
+                    '${notes.isNotEmpty ? "\n${notes.take(4).join("\n")}" : ""}'
+                    '${saveErrors.isNotEmpty ? "\nNot saved to database: ${saveErrors.join("; ")}" : ""}'),
+                duration: const Duration(seconds: 8),
+              ));
+            }
+          }
+
+          InputDecoration dec(String l) => InputDecoration(labelText: l, isDense: true, border: const OutlineInputBorder());
+          final mineNew = newOnes.where((m) => m['class'] == className).toList();
+          return AlertDialog(
+            title: Text('Fill All Empty Slots · $className'),
+            content: SizedBox(
+              width: 520,
+              height: 460,
+              child: SingleChildScrollView(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Text(
+                      'Tick the subjects to place in the empty periods and set how many lectures of each. '
+                      'They are spread alternately (never the same subject in two periods in a row), '
+                      'without clashing with any teacher, room or locked slot.',
+                      style: TextStyle(fontSize: 12, color: Colors.black54),
+                    ),
+                    const SizedBox(height: 10),
+                    if (existing.isEmpty) const Text('No existing subjects found for this class.'),
+                    for (final a in existing)
+                      Row(
+                        children: [
+                          Checkbox(
+                            value: picked.containsKey(key(a)),
+                            onChanged: (v) => setD(() {
+                              if (v == true) {
+                                picked[key(a)] = 1;
+                              } else {
+                                picked.remove(key(a));
+                              }
+                            }),
+                          ),
+                          Expanded(
+                            child: Text('${a.subjectName}${a.facultyName.isEmpty ? "" : "  ·  ${a.facultyName}"}',
+                                style: const TextStyle(fontSize: 13)),
+                          ),
+                          if (picked.containsKey(key(a))) ...[
+                            IconButton(
+                              icon: const Icon(Icons.remove_circle_outline, size: 20),
+                              onPressed: () => setD(() => picked[key(a)] = (picked[key(a)]! > 1 ? picked[key(a)]! - 1 : 1)),
+                            ),
+                            Text('${picked[key(a)]}', style: const TextStyle(fontWeight: FontWeight.bold)),
+                            IconButton(
+                              icon: const Icon(Icons.add_circle_outline, size: 20),
+                              onPressed: () => setD(() => picked[key(a)] = picked[key(a)]! + 1),
+                            ),
+                          ],
+                        ],
+                      ),
+                    const Divider(),
+                    for (final m in mineNew)
+                      ListTile(
+                        dense: true,
+                        contentPadding: EdgeInsets.zero,
+                        leading: const Icon(Icons.fiber_new_outlined),
+                        title: Text('${m['subject']}  ×${m['lectures']}'),
+                        subtitle: Text('${m['faculty']} · new subject, saved when you fill'),
+                        trailing: IconButton(
+                          icon: const Icon(Icons.close),
+                          onPressed: () => setD(() => newOnes.remove(m)),
+                        ),
+                      ),
+                    if (!adding)
+                      TextButton.icon(
+                        icon: const Icon(Icons.add),
+                        label: const Text('Add New Subject'),
+                        onPressed: () => setD(() => adding = true),
+                      )
+                    else ...[
+                      TextField(controller: nameCtrl, decoration: dec('Subject name')),
+                      const SizedBox(height: 8),
+                      Row(
+                        children: [
+                          Expanded(child: TextField(controller: facCtrl, decoration: dec('Faculty name'))),
+                          const SizedBox(width: 8),
+                          SizedBox(width: 110, child: TextField(controller: cntCtrl, keyboardType: TextInputType.number, decoration: dec('Lectures'))),
+                        ],
+                      ),
+                      const SizedBox(height: 8),
+                      DropdownButtonFormField<String>(
+                        value: classes.contains(newClass) ? newClass : classes.first,
+                        decoration: dec('Class / division'),
+                        items: classes.map((c) => DropdownMenuItem(value: c, child: Text(c))).toList(),
+                        onChanged: (v) => setD(() => newClass = v ?? newClass),
+                      ),
+                      Align(
+                        alignment: Alignment.centerRight,
+                        child: TextButton(
+                          onPressed: () {
+                            final n = nameCtrl.text.trim();
+                            final f = facCtrl.text.trim();
+                            final c = int.tryParse(cntCtrl.text.trim()) ?? 0;
+                            if (n.isEmpty || f.isEmpty || c <= 0) {
+                              ScaffoldMessenger.of(ctx).showSnackBar(
+                                  const SnackBar(content: Text('Enter subject name, faculty name and number of lectures.')));
+                              return;
+                            }
+                            if (newClass != className) {
+                              ScaffoldMessenger.of(ctx).showSnackBar(SnackBar(
+                                  content: Text('This dialog fills $className. Open $newClass in the class selector to fill that class.')));
+                              return;
+                            }
+                            setD(() {
+                              newOnes.add({'subject': n, 'faculty': f, 'lectures': c, 'class': newClass});
+                              nameCtrl.clear();
+                              facCtrl.clear();
+                              adding = false;
+                            });
+                          },
+                          child: const Text('Add to list'),
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+            ),
+            actions: [
+              TextButton(onPressed: busy ? null : () => Navigator.pop(ctx), child: const Text('Cancel')),
+              ElevatedButton(onPressed: busy ? null : run, child: Text(busy ? 'Filling...' : 'Fill Empty Slots')),
+            ],
+          );
+        },
+      ),
+    );
+  }
 
   Widget _buildCustomTimetableGrid(
     Map<String, Map<String, List<String>>> generated,
@@ -1020,29 +1493,26 @@ class _GenerateTimetableScreenState extends State<GenerateTimetableScreen> with 
                           continue;
                         }
 
-                        // Check if this slot and subsequent slots form a contiguous multi-hour lab session (2+ slots)
-                        final bool isLabSession = rawSubj.toLowerCase().contains('lab') ||
-                            rawSubj.toLowerCase().contains('practical') ||
-                            (cellData.length > 3 && cellData[3] != 'All' && cellData[3] != '-' && cellData[3].isNotEmpty);
-                        int labSpan = 1;
-                        if (isLabSession) {
-                          while (sIdx + labSpan < timeSlots.length) {
-                            final nextSlot = timeSlots[sIdx + labSpan];
-                            if (nextSlot.isBreak) break;
-                            final nextKey = '${d}_${nextSlot.lectureNumber}';
-                            final List<String>? nextData = generated[selectedClass]?[nextKey];
-                            if (nextData == null || nextData.isEmpty) break;
-                            final String nextSubj = nextData[0].trim();
-                            final bool sameSubj = rawSubj == nextSubj;
-                            final bool sameFac = cellData.length < 2 || nextData.length < 2 || cellData[1] == nextData[1];
-                            final bool sameBat = cellData.length < 4 || nextData.length < 4 || cellData[3] == nextData[3];
-                            if (!sameSubj || !sameFac || !sameBat) break;
-                            labSpan++;
+                        // Check if this slot and the next slot form a contiguous 2-hour lab session
+                        bool isTwoHourLab = false;
+                        if (sIdx + 1 < timeSlots.length) {
+                          final nextSlot = timeSlots[sIdx + 1];
+                          if (!nextSlot.isBreak) {
+                            String nextKey = '${d}_${nextSlot.lectureNumber}';
+                            List<String>? nextData = generated[selectedClass]?[nextKey];
+                            if (nextData != null && nextData.isNotEmpty) {
+                              String nextSubj = nextData[0].trim();
+                              bool isLabSession = rawSubj.toLowerCase().contains('lab') ||
+                                  (cellData.length > 3 && cellData[3] != 'All' && cellData[3] != '-' && cellData[3].isNotEmpty);
+                              if (isLabSession && rawSubj == nextSubj && (cellData.length < 2 || nextData.length < 2 || cellData[1] == nextData[1])) {
+                                isTwoHourLab = true;
+                              }
+                            }
                           }
                         }
 
-                        if (labSpan >= 2) {
-                          final double mergedHeight = singleHeight * labSpan + (labSpan - 1) * 4.0;
+                        if (isTwoHourLab) {
+                          final double mergedHeight = singleHeight * 2 + 4.0;
                           dayWidgets.add(
                             Padding(
                               padding: const EdgeInsets.only(bottom: 4.0),
@@ -1058,7 +1528,7 @@ class _GenerateTimetableScreenState extends State<GenerateTimetableScreen> with 
                               ),
                             ),
                           );
-                          sIdx += labSpan;
+                          sIdx += 2;
                         } else {
                           dayWidgets.add(
                             Padding(
@@ -1569,7 +2039,9 @@ class _GenerateTimetableScreenState extends State<GenerateTimetableScreen> with 
                       return;
                     }
                     final fac = facultyController.text.trim();
-                    final rm = roomController.text.trim();
+                    final rm = roomController.text.trim().isNotEmpty
+                        ? roomController.text.trim()
+                        : provider.getHomeClassroomForDivision(targetClass);
                     final bt = batchController.text.trim().isNotEmpty ? batchController.text.trim() : 'All';
 
                     provider.updateSlotLecture(
@@ -1607,11 +2079,17 @@ class _GenerateTimetableScreenState extends State<GenerateTimetableScreen> with 
   }) {
     final targetKey = '${day}_$slotNumber';
     return DragTarget<Map<String, dynamic>>(
-      onAcceptWithDetails: (details) {
+      onAcceptWithDetails: (details) async {
         final source = details.data;
         final sourceKey = source['cellKey'] as String;
         if (sourceKey != targetKey) {
-          provider.moveOrSwapSlot(className, sourceKey, targetKey);
+          final smartRes = await provider.smartMove(className, sourceKey, targetKey);
+          if (!mounted) return;
+          final blockedMsg = smartRes['error'] as String?;
+          if (blockedMsg != null) {
+            ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(blockedMsg), backgroundColor: const Color(0xFFB91C1C)));
+            return;
+          }
           setState(() {
             _lastShiftedSlot = {
               'subject': source['rawSubj'],
@@ -1627,7 +2105,7 @@ class _GenerateTimetableScreenState extends State<GenerateTimetableScreen> with 
           });
           ScaffoldMessenger.of(context).showSnackBar(
             SnackBar(
-              content: Text('Moved "${source['rawSubj']}" to $day Period $slotNumber.'),
+              content: Text('Moved "${source['rawSubj']}" to $day Period $slotNumber.${((smartRes['notes'] as List?) ?? const []).length > 1 ? ' ' + ((smartRes['notes'] as List).skip(1).join(' ')) : ''}'),
               duration: const Duration(seconds: 3),
               backgroundColor: const Color(0xFF0F172A),
               action: SnackBarAction(
@@ -1738,17 +2216,19 @@ class _GenerateTimetableScreenState extends State<GenerateTimetableScreen> with 
     String room = cellData.length > 2 ? cellData[2] : '';
     String batch = cellData.length > 3 ? cellData[3] : '';
 
+    if (batch != 'All' && batch != '-') {
+      batch = provider.getBatchAlias(className, batch);
+    } else {
+      batch = '';
+    }
+
     List<String> subjs = rawSubj.split(' | ');
     List<String> facs = fac.split(' | ');
     List<String> rooms = room.split(' | ');
-    List<String> batches = batch
-        .split(' | ')
-        .map((b) => (b.trim() == 'All' || b.trim() == '-') ? '' : provider.getBatchAlias(className, b.trim()))
-        .toList();
-    final hasAnyBatch = batches.any((b) => b.isNotEmpty);
+    List<String> batches = batch.split(' | ');
 
     final cat = provider.getSubjectCategory(rawSubj);
-    bool isLab = isTwoHourLab || rawSubj.toLowerCase().contains('lab') || hasAnyBatch;
+    bool isLab = isTwoHourLab || rawSubj.toLowerCase().contains('lab') || batch.isNotEmpty;
 
     // Distinct Theme Palette:
     // Blue for Lectures (Theory) & Orange for Labs (Practicals) as per ENOSIS theme
@@ -1955,12 +2435,18 @@ class _GenerateTimetableScreenState extends State<GenerateTimetableScreen> with 
     );
 
     return DragTarget<Map<String, dynamic>>(
-      onAcceptWithDetails: (details) {
+      onAcceptWithDetails: (details) async {
         final source = details.data;
         final sourceKey = source['cellKey'] as String;
         final targetKey = currentKey;
         if (sourceKey != targetKey) {
-          provider.moveOrSwapSlot(className, sourceKey, targetKey);
+          final smartRes = await provider.smartMove(className, sourceKey, targetKey);
+          if (!mounted) return;
+          final blockedMsg = smartRes['error'] as String?;
+          if (blockedMsg != null) {
+            ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(blockedMsg), backgroundColor: const Color(0xFFB91C1C)));
+            return;
+          }
           setState(() {
             _lastShiftedSlot = {
               'subject': source['rawSubj'],
@@ -1976,7 +2462,7 @@ class _GenerateTimetableScreenState extends State<GenerateTimetableScreen> with 
           });
           ScaffoldMessenger.of(context).showSnackBar(
             SnackBar(
-              content: Text('Swapped "${source['rawSubj']}" with "$rawSubj" ($day Period $slotNumber).'),
+              content: Text('Swapped "${source['rawSubj']}" with "$rawSubj" ($day Period $slotNumber).${((smartRes['notes'] as List?) ?? const []).length > 1 ? ' ' + ((smartRes['notes'] as List).skip(1).join(' ')) : ''}'),
               duration: const Duration(seconds: 3),
               backgroundColor: const Color(0xFF0F172A),
               action: SnackBarAction(

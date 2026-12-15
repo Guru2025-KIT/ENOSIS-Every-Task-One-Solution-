@@ -62,14 +62,19 @@ class TimetableProvider extends ChangeNotifier {
   List<String> get divisions => classesAndBatches;
   List<String> get days {
     if (_scheduleConfig != null && _scheduleConfig!.dayNames.isNotEmpty) {
-      return _scheduleConfig!.dayNames;
+      return sortWeekdays(_scheduleConfig!.dayNames);
     }
     return const ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
   }
 
   String getHomeClassroomForDivision(String divisionName) {
-    // Classroom & lab room allocation temporarily disabled
-    return '';
+    if (divisionName.isEmpty) return 'Room 101';
+    final classrooms = _roomModels.where((r) => r.type.toLowerCase() != 'lab').toList();
+    if (classrooms.isNotEmpty) {
+      final idx = divisionName.hashCode.abs() % classrooms.length;
+      return classrooms[idx].name;
+    }
+    return 'Room 101';
   }
 
   // Initialization & Data Loading
@@ -111,7 +116,10 @@ class TimetableProvider extends ChangeNotifier {
         final batch = (m['batch'] ?? '-').toString().trim();
         final type = (m['type'] ?? 'Theory').toString().trim();
         final hours = int.tryParse((m['weekly_hours'] ?? m['weeklyHours'] ?? 3).toString()) ?? 3;
-        final jointId = (m['joint_group_id'] ?? '').toString().trim();
+        var jointId = (m['joint_group_id'] ?? '').toString().trim();
+        final parallelLab = jointId == 'PARALLEL_BATCHES';
+        if (parallelLab) jointId = '';
+        final blockMatch = RegExp(r'^\s*block\s*(\d+)\s*$', caseSensitive: false).firstMatch(batch);
         final rawCat = (m['category'] ?? '').toString().trim().toLowerCase();
 
         if (subject.isEmpty) continue;
@@ -125,6 +133,8 @@ class TimetableProvider extends ChangeNotifier {
           weeklyHours: hours,
           type: type,
           jointGroupId: jointId,
+          blockSize: blockMatch != null ? (int.tryParse(blockMatch.group(1)!) ?? 1) : 1,
+          parallelBatches: parallelLab,
         ));
 
         // Auto-classify based on category payload or subject name keywords
@@ -141,7 +151,12 @@ class TimetableProvider extends ChangeNotifier {
       }
       if (loaded.isNotEmpty) {
         _assignments.clear();
-        _assignments.addAll(loaded);
+        final seenRows = <String>{};
+        for (final a in loaded) {
+          // identical rows (same teacher, subject, class, type, batch, hours) are one workload line
+          final k = '${a.facultyName}|${a.subjectName}|${a.className}|${a.type}|${a.batch}|${a.weeklyHours}'.toLowerCase();
+          if (seenRows.add(k)) _assignments.add(a);
+        }
         debugPrint('Loaded ${loaded.length} assignments from backend for workbench.');
       }
     } catch (e) {
@@ -226,8 +241,28 @@ class TimetableProvider extends ChangeNotifier {
     notifyListeners();
   }
 
+  TeachingAssignment _asManual(TeachingAssignment a) => TeachingAssignment(
+        facultyName: a.facultyName,
+        subjectName: a.subjectName,
+        subjectCode: a.subjectCode,
+        className: a.className,
+        batch: a.batch,
+        weeklyHours: a.weeklyHours,
+        type: a.type,
+        jointGroupId: a.jointGroupId,
+        isManual: true,
+        blockSize: a.blockSize,
+        parallelBatches: a.parallelBatches,
+      );
+
+  /// Drops everything that was added by hand (called on refresh / new workload).
+  void clearManualAssignments() {
+    _assignments.removeWhere((a) => a.isManual);
+    notifyListeners();
+  }
+
   void addAssignment(TeachingAssignment assignment) {
-    _assignments.add(assignment);
+    _assignments.add(_asManual(assignment));
     notifyListeners();
   }
 
@@ -458,10 +493,24 @@ class TimetableProvider extends ChangeNotifier {
   }
 
   String getBatchAlias(String className, String batchName) {
-    final trimmed = batchName.trim();
-    if (trimmed.isEmpty || trimmed == 'All' || trimmed == '-') return '';
-    // Always preserve exact batch names specified in the uploaded workload sheet
-    return trimmed;
+    if (batchName.isEmpty || batchName == 'All' || batchName == '-') return '';
+    try {
+      var parts = className.split('-');
+      if (parts.length >= 3) {
+        String year = parts[0]; 
+        String div = parts[2];  
+        var divInfo = _divisionStructure[year]?.firstWhere((d) => d['division'] == div);
+        if (divInfo != null) {
+          int idx = int.tryParse(batchName.replaceAll(RegExp(r'[^0-9]'), '')) ?? 1;
+          idx--; 
+          var aliases = divInfo['aliases'] as List<dynamic>;
+          if (idx >= 0 && idx < aliases.length) {
+            return aliases[idx];
+          }
+        }
+      }
+    } catch (_) {}
+    return batchName; 
   }
   // Natural Language Rule Parsing
   bool _stringMatches(String a, String b) {
@@ -495,16 +544,7 @@ class TimetableProvider extends ChangeNotifier {
     final t = text.toLowerCase();
     if (t.contains('replace') || t.contains('fill')) return 'fill';
     if (t.contains('between') || t.contains('only in') || t.contains('only at')) return 'whitelist';
-    // Specific soft-preference intents MUST be checked BEFORE the generic
-    // 'avoid'/'not ' clause below: "avoid first period" / "no theory after lunch"
-    // contain 'avoid' / were in the blacklist bucket, so they'd be misclassified
-    // as 'blacklist' (a hard-ish avoid) — turning a soft preference into a hard
-    // block.  Same #3 root cause as _resolveIntent. (#3 NLP side.)
-    if (t.contains('no theory after lunch')) return 'no_theory_after_lunch';
-    if (t.contains('avoid first period')) return 'avoid_first_period';
-    if (t.contains('avoid last period')) return 'avoid_last_period';
-    if (t.contains('workload balance')) return 'workload_balance';
-    if (t.contains('not ') || t.contains("don't") || t.contains('unavailable') || t.contains('avoid') || t.contains('no lecture') || t.contains("shouldn't") || t.contains('off') || t.contains('leave')) return 'blacklist';
+    if (t.contains('not ') || t.contains("don't") || t.contains('unavailable') || t.contains('avoid') || t.contains('no lecture') || t.contains("shouldn't") || t.contains('no theory after lunch') || t.contains('off') || t.contains('leave')) return 'blacklist';
     if (t.contains('1st') || t.contains('first') || t.contains('last') || t.contains('keep') || t.contains('fix') || t.contains('assign') || t.contains('schedule') || t.contains('always') || t.contains('set')) return 'fixed';
     return 'fixed';
   }
@@ -618,19 +658,13 @@ class TimetableProvider extends ChangeNotifier {
               }
             }
 
-            final batchList = p['batchNames'] ?? p['batch_names'];
-            final String batch = (batchList is List && batchList.isNotEmpty)
-                ? batchList.first.toString().trim()
-                : (p['batch_name']?.toString().trim() ?? p['batch']?.toString().trim() ?? '');
-
             final slot = slotRaw is int ? slotRaw : int.tryParse(slotRaw?.toString() ?? '');
             if (cls.isNotEmpty && day.isNotEmpty && slot != null && subj.isNotEmpty) {
-              final key = '${cls}_${day}_$slot${batch.isNotEmpty ? "_$batch" : ""}';
+              final key = '${cls}_${day}_$slot';
               final alreadyExists = _constraints.any((c) =>
                   c.classNames.contains(cls) &&
                   c.days.contains(day) &&
-                  c.slotNumbers.contains(slot) &&
-                  (batch.isEmpty ? c.batchNames.isEmpty : c.batchNames.contains(batch)));
+                  c.slotNumbers.contains(slot));
               if (!alreadyExists) {
                 _constraints.add(
                   TimetableConstraint(
@@ -639,7 +673,6 @@ class TimetableProvider extends ChangeNotifier {
                     facultyNames: fac.isNotEmpty ? [fac] : [],
                     subjectNames: [subj],
                     classNames: [cls],
-                    batchNames: (batch.isNotEmpty && batch != '-' && batch != 'All') ? [batch] : [],
                     days: [day],
                     slotNumbers: [slot],
                   ),
@@ -664,8 +697,7 @@ class TimetableProvider extends ChangeNotifier {
     notifyListeners();
 
     try {
-      // Ensure any saved locks in database are loaded
-      await fetchSavedConstraints();
+      // locks are exactly what is in _constraints now (never re-read from the database here)
       final assignmentsPayload = _assignments.map((a) => {
         'facultyName': a.facultyName,
         'subjectName': a.subjectName,
@@ -675,6 +707,8 @@ class TimetableProvider extends ChangeNotifier {
         'batch': a.batch,
         'weeklyHours': a.weeklyHours,
         'joint_group_id': a.jointGroupId,
+        'block_size': a.blockSize,
+        'parallelBatches': a.parallelBatches,
       }).toList();
 
       final timeSlotsPayload = _timeSlots.map((s) => {
@@ -697,7 +731,6 @@ class TimetableProvider extends ChangeNotifier {
         'facultyNames': c.facultyNames,
         'subjectNames': c.subjectNames,
         'classNames': c.classNames,
-        'batchNames': c.batchNames,
         'days': c.days,
         'slotNumbers': c.slotNumbers,
       }).toList();
@@ -707,7 +740,7 @@ class TimetableProvider extends ChangeNotifier {
       final List<List<String>> combinedGroups = [];
 
       final chosenDays = (_scheduleConfig?.dayNames != null && _scheduleConfig!.dayNames.isNotEmpty)
-          ? _scheduleConfig!.dayNames
+          ? sortWeekdays(_scheduleConfig!.dayNames)
           : ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
 
       final payload = <String, dynamic>{
@@ -719,7 +752,7 @@ class TimetableProvider extends ChangeNotifier {
         'schedule_config': _scheduleConfig?.toJson(),
         'lecture_duration_minutes': _scheduleConfig?.lectureDurationMinutes ?? 60,
         'lab_duration_minutes': _scheduleConfig?.labDurationMinutes ?? 120,
-        'time_limit_seconds': 30,
+        'time_limit_seconds': 80,
         // ✅ SEND THE DIVISION STRUCTURE TO THE BACKEND
         'division_structure': _divisionStructure, 
       };
@@ -727,7 +760,7 @@ class TimetableProvider extends ChangeNotifier {
       final response = await ApiClient.postJson(
         '/timetable/generate',
         payload,
-        timeout: const Duration(seconds: 120),
+        timeout: const Duration(seconds: 170),
       );
       final body = jsonDecode(response.body) as Map<String, dynamic>;
       final status = body['status'] as String? ?? 'UNKNOWN';
@@ -777,16 +810,12 @@ class TimetableProvider extends ChangeNotifier {
     if (cat.contains('parallel') || cat.contains('combined') || cat.contains('joint session') || cat.contains('elective')) return 'parallel';
     if (cat.contains('replacement') || cat.contains('substitute free') || cat.contains('fill')) return 'fill';
     if (cat.contains('holiday') || cat.contains('closed')) return 'holiday';
-    // Specific soft-preference intents MUST be checked BEFORE the generic
-    // 'avoid'/'not ' clause below: "avoid first period" contains "avoid", so the
-    // generic check would misclassify it as 'blacklist' (a hard-ish avoid) and
-    // silently turn a soft preference into a hard block. (#3 Flutter side.)
-    if (cat.contains('no theory after lunch')) return 'no_theory_after_lunch';
+    if (cat.contains('unavailable') || cat.contains('block') || cat.contains('avoid') || cat.contains('not ')) return 'blacklist';
+    if (cat.contains('preferred') || cat.contains('only') || cat.contains('whitelist')) return 'preferred';
     if (cat.contains('avoid first period')) return 'avoid_first_period';
     if (cat.contains('avoid last period')) return 'avoid_last_period';
     if (cat.contains('workload balance')) return 'workload_balance';
-    if (cat.contains('unavailable') || cat.contains('block') || cat.contains('avoid') || cat.contains('not ')) return 'blacklist';
-    if (cat.contains('preferred') || cat.contains('only') || cat.contains('whitelist')) return 'preferred';
+    if (cat.contains('no theory after lunch')) return 'no_theory_after_lunch';
 
     // Check if category has '|' separated parts with an explicit intent code
     final parts = con.category.split('|');
@@ -891,11 +920,301 @@ class TimetableProvider extends ChangeNotifier {
     return siblings.isNotEmpty ? siblings : [className];
   }
 
+  String _normClass(String c) => c.toLowerCase().replaceAll(RegExp(r'[^a-z0-9]'), '');
+
+  /// True when [key] ("Day_slot") of [className] is a locked slot. Locked slots can never be moved or swapped.
+  bool isSlotLocked(String className, String key, {String? cellSubject}) {
+    final i = key.lastIndexOf('_');
+    if (i <= 0) return false;
+    final day = key.substring(0, i);
+    final slot = int.tryParse(key.substring(i + 1));
+    if (slot == null) return false;
+    final cn = _normClass(className);
+    for (final c in _constraints) {
+      final cat = c.category.toLowerCase();
+      if (!(cat.contains('lock') || cat.contains('fixed'))) continue;
+      if (!c.days.any((d) => d.toLowerCase() == day.toLowerCase())) continue;
+      if (!c.slotNumbers.contains(slot)) continue;
+      if (!c.classNames.any((x) => _normClass(x) == cn)) continue;
+      // a lock only protects the slot while that subject is really in it (a stale lock over another course
+      // or an empty slot must never block swapping)
+      if (cellSubject == null) return true;
+      final cell = _normClass(cellSubject);
+      if (cell.isEmpty || cell == 'free' || cell == 'break') continue;
+      if (c.subjectNames.isEmpty) return true;
+      // parallel cells hold several subjects ("A | B"): compare part by part. A lab and its theory course
+      // ("Deep Learning" / "Deep Learning Lab") are different subjects.
+      final parts = cellSubject.split('|').map((p) => p.trim()).where((p) => p.isNotEmpty).toList();
+      bool isLabName(String t) => RegExp(r'\b(lab|laboratory|practical|practicals)\b').hasMatch(t.toLowerCase());
+      if (c.subjectNames.any((sn) {
+        final n = _normClass(sn);
+        if (n.isEmpty) return false;
+        return parts.any((part) {
+          final pn = _normClass(part);
+          if (pn.isEmpty || isLabName(part) != isLabName(sn)) return false;
+          return pn.contains(n) || n.contains(pn);
+        });
+      })) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  String _cellSubject(String className, String key) {
+    final m = _generatedTimetable.containsKey(className) ? _generatedTimetable : _publishedTimetable;
+    final cell = m[className]?[key];
+    return (cell == null || cell.isEmpty) ? '' : cell[0];
+  }
+
+  /// Why a move/swap is not allowed (a locked slot is involved), or null when it is allowed.
+  String? lockedMoveError(String className, String sourceKey, String targetKey) {
+    if (isSlotLocked(className, sourceKey, cellSubject: _cellSubject(className, sourceKey))) {
+      return 'Locked: the subject at ${sourceKey.replaceAll('_', ' Period ')} is locked for $className and cannot be moved. Unlock it in the lock screen first.';
+    }
+    if (isSlotLocked(className, targetKey, cellSubject: _cellSubject(className, targetKey))) {
+      return 'Locked: ${targetKey.replaceAll('_', ' Period ')} is locked for $className, so nothing can be dropped there or swapped with it.';
+    }
+    return null;
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // Edit / delete / save one workload row (Workbench "Edit Subject", "Fill All Empty Slots")
+  // The row changes on screen AND in the database (hand-added temporary rows only on screen).
+  // ---------------------------------------------------------------------------------------------
+  int _indexOfAssignment(TeachingAssignment a) => _assignments.indexWhere((x) =>
+      x.facultyName == a.facultyName &&
+      x.subjectName == a.subjectName &&
+      x.className == a.className &&
+      x.type == a.type &&
+      x.batch == a.batch &&
+      x.weeklyHours == a.weeklyHours);
+
+  /// Replaces exactly one row. Returns an error text, or null when saved.
+  Future<String?> updateAssignment(TeachingAssignment original, TeachingAssignment updated) async {
+    final i = _indexOfAssignment(original);
+    if (i < 0) return 'That subject is no longer in the workload.';
+    if (!original.isManual) {
+      try {
+        final res = await ApiClient.postJson('/timetable/workload/save',
+            {'assignment': updated.toWorkloadJson(), 'original': original.toWorkloadJson()});
+        if (res.statusCode >= 300) return 'Could not save to the database (HTTP ${res.statusCode}).';
+      } catch (_) {
+        return 'Could not reach the server, nothing was changed.';
+      }
+    }
+    _assignments[i] = updated.copyWith(isManual: original.isManual);
+    notifyListeners();
+    return null;
+  }
+
+  /// Removes exactly one row (screen + database). Returns an error text, or null when removed.
+  Future<String?> deleteAssignmentRow(TeachingAssignment a) async {
+    final i = _indexOfAssignment(a);
+    if (i < 0) return 'That subject is no longer in the workload.';
+    if (!a.isManual) {
+      try {
+        final res = await ApiClient.postJson('/timetable/workload/delete', a.toWorkloadJson());
+        if (res.statusCode >= 300) return 'Could not delete from the database (HTTP ${res.statusCode}).';
+      } catch (_) {
+        return 'Could not reach the server, nothing was changed.';
+      }
+    }
+    _assignments.removeAt(i);
+    notifyListeners();
+    return null;
+  }
+
+  /// Adds a NEW permanent subject row (screen + database). Returns an error text, or null when saved.
+  Future<String?> saveNewAssignment(TeachingAssignment a) async {
+    try {
+      final res = await ApiClient.postJson('/timetable/workload/save', {'assignment': a.toWorkloadJson()});
+      if (res.statusCode >= 300) return 'Could not save to the database (HTTP ${res.statusCode}).';
+    } catch (_) {
+      return 'Could not reach the server, the subject was not saved.';
+    }
+    if (_indexOfAssignment(a) < 0) _assignments.add(a.copyWith(isManual: false));
+    notifyListeners();
+    return null;
+  }
+
+  /// Shows a timetable read from an uploaded PDF on the generated screen. After this it behaves exactly like a
+  /// generated timetable (drag/swap, Fill Empty Slots, locks, PDF export, Publish).
+  /// Returns the server answer: {ok, error, format, classes, warnings, unmatched, clashes, missing_classes, class_teachers}.
+  Future<Map<String, dynamic>> importTimetablePdf(List<int> bytes, String fileName) async {
+    final slots = _timeSlots.isNotEmpty ? _timeSlots : (_scheduleConfig?.buildTimeSlots() ?? <TimeSlot>[]);
+    final dayList = (_scheduleConfig?.dayNames != null && _scheduleConfig!.dayNames.isNotEmpty)
+        ? sortWeekdays(_scheduleConfig!.dayNames)
+        : ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+    final classes = <String>{..._assignments.map((a) => a.className), ..._generatedTimetable.keys}
+      ..removeWhere((c) => c.trim().isEmpty);
+    final ctx = <String, dynamic>{
+      'working_days': dayList,
+      'time_slots': slots.map((s) => {
+            'slot_number': s.lectureNumber,
+            'start_time': s.startTime,
+            'end_time': s.endTime,
+            'is_break': s.isBreak,
+            'label': s.label,
+          }).toList(),
+      'assignments': _assignments.map((a) => a.toWorkloadJson()).toList(),
+      'rooms': _roomModels.where((r) => r.isActive).map((r) => {'name': r.name, 'type': r.type}).toList(),
+      'classes': classes.toList(),
+    };
+    try {
+      final res = await _repository.importTimetablePdf(bytes, fileName, ctx);
+      if (res['ok'] != true) return res;
+      final raw = (res['timetable'] as Map?) ?? const {};
+      _generatedTimetable.clear();
+      for (final entry in raw.entries) {
+        final grid = <String, List<String>>{};
+        for (final slot in (entry.value as Map).entries) {
+          grid[slot.key.toString()] = (slot.value as List).map((e) => e.toString()).toList();
+        }
+        _generatedTimetable[entry.key.toString()] = grid;
+      }
+      _publishedTimetable.clear();
+      _publishedTimetable.addAll(_generatedTimetable);
+      isTimetableSaved = true;
+      _generationError = null;
+      _conflictingConstraints = [];
+      notifyListeners();
+      return res;
+    } catch (e) {
+      return {'ok': false, 'error': e is TimetableException ? e.toString() : 'Could not reach the server. Nothing was changed.'};
+    }
+  }
+
+  /// Fill the empty periods of one class with the chosen subjects (checked and laid out by the server:
+  /// alternate subjects, no teacher / room double booking, locked periods untouched).
+  /// subjects: [{subject, faculty, lectures}]. Returns {error, notes, filled}.
+  Future<Map<String, dynamic>> fillEmptySlots(String className, List<Map<String, dynamic>> subjects) async {
+    final Map<String, Map<String, List<String>>> tm =
+        _generatedTimetable.containsKey(className) ? _generatedTimetable : _publishedTimetable;
+    if (!tm.containsKey(className)) return {'error': 'No timetable for $className.', 'notes': <String>[], 'filled': 0};
+    final slots = _timeSlots.isNotEmpty ? _timeSlots : (_scheduleConfig?.buildTimeSlots() ?? <TimeSlot>[]);
+    final dayList = (_scheduleConfig?.dayNames != null && _scheduleConfig!.dayNames.isNotEmpty)
+        ? sortWeekdays(_scheduleConfig!.dayNames)
+        : ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+    try {
+      final res = await ApiClient.postJson('/timetable/fill-empty', {
+        'timetable': tm,
+        'class_name': className,
+        'subjects': subjects,
+        'working_days': dayList,
+        'time_slots': slots.map((s) => {
+              'slot_number': s.lectureNumber,
+              'start_time': s.startTime,
+              'end_time': s.endTime,
+              'is_break': s.isBreak,
+              'label': s.label,
+            }).toList(),
+        'locks': _constraints.where((c) {
+          final cat = c.category.toLowerCase();
+          return cat.contains('lock') || cat.contains('fixed');
+        }).map((c) => {
+              'subjectNames': c.subjectNames,
+              'classNames': c.classNames,
+              'days': c.days,
+              'slotNumbers': c.slotNumbers,
+            }).toList(),
+        'rooms': _roomModels.where((r) => r.isActive).map((r) => {'name': r.name, 'type': r.type}).toList(),
+      });
+      if (res.statusCode != 200) return {'error': 'Server error ${res.statusCode}.', 'notes': <String>[], 'filled': 0};
+      final body = jsonDecode(res.body) as Map<String, dynamic>;
+      if (body['ok'] != true) {
+        return {'error': (body['error'] ?? 'Could not fill the empty periods.').toString(), 'notes': <String>[], 'filled': 0};
+      }
+      for (final ch in (body['changed'] as List? ?? const [])) {
+        final m = ch as Map<String, dynamic>;
+        final cls = m['class'].toString();
+        final key = m['key'].toString();
+        final cell = ((m['cell'] as List?) ?? const []).map((e) => e.toString()).toList();
+        for (final target in [_generatedTimetable, _publishedTimetable]) {
+          if (target.containsKey(cls)) target[cls]![key] = List<String>.from(cell);
+        }
+      }
+      notifyListeners();
+      return {
+        'error': null,
+        'notes': ((body['notes'] as List?) ?? const []).map((e) => e.toString()).toList(),
+        'filled': body['filled'] ?? 0,
+      };
+    } catch (e) {
+      return {'error': 'Could not reach the server. Nothing was changed.', 'notes': <String>[], 'filled': 0};
+    }
+  }
+
+  /// Drag-and-drop with strict rules (checked by the server, see /timetable/move):
+  /// the whole block moves (a 2-period lab or continuous lecture never splits), combined/parallel lectures move
+  /// with their classes, the displaced lecture is swapped into the freed period, any other lecture that would
+  /// double-book a teacher or room is relocated automatically, and locked slots are never touched.
+  /// Returns {error: String?, conflicts: int, notes: List<String>}. On an error nothing has changed.
+  Future<Map<String, dynamic>> smartMove(String className, String sourceKey, String targetKey) async {
+    final Map<String, Map<String, List<String>>> tm =
+        _generatedTimetable.containsKey(className) ? _generatedTimetable : _publishedTimetable;
+    if (!tm.containsKey(className)) return {'error': null, 'conflicts': 0, 'notes': <String>[]};
+    final local = lockedMoveError(className, sourceKey, targetKey);
+    if (local != null) return {'error': local, 'conflicts': 0, 'notes': <String>[]};
+    final slots = _timeSlots.isNotEmpty ? _timeSlots : (_scheduleConfig?.buildTimeSlots() ?? <TimeSlot>[]);
+    final days = (_scheduleConfig?.dayNames != null && _scheduleConfig!.dayNames.isNotEmpty)
+        ? sortWeekdays(_scheduleConfig!.dayNames)
+        : ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+    try {
+      final res = await _repository.smartMove({
+        'timetable': tm,
+        'class_name': className,
+        'source_key': sourceKey,
+        'target_key': targetKey,
+        'working_days': days,
+        'time_slots': slots.map((s) => {
+              'slot_number': s.lectureNumber,
+              'start_time': s.startTime,
+              'end_time': s.endTime,
+              'is_break': s.isBreak,
+              'label': s.label,
+            }).toList(),
+        'locks': _constraints.where((c) {
+          final cat = c.category.toLowerCase();
+          return cat.contains('lock') || cat.contains('fixed');
+        }).map((c) => {
+              'subjectNames': c.subjectNames,
+              'classNames': c.classNames,
+              'days': c.days,
+              'slotNumbers': c.slotNumbers,
+            }).toList(),
+        'rooms': _roomModels.where((r) => r.isActive).map((r) => {'name': r.name, 'type': r.type}).toList(),
+      });
+      if (res['ok'] != true) {
+        return {'error': (res['error'] ?? 'This move is not possible.').toString(), 'conflicts': 0, 'notes': <String>[]};
+      }
+      final changed = (res['changed'] as List?) ?? const [];
+      for (final ch in changed) {
+        final m = ch as Map<String, dynamic>;
+        final cls = m['class'].toString();
+        final key = m['key'].toString();
+        final cell = ((m['cell'] as List?) ?? const []).map((e) => e.toString()).toList();
+        for (final target in [_generatedTimetable, _publishedTimetable]) {
+          if (target.containsKey(cls)) target[cls]![key] = List<String>.from(cell);
+        }
+      }
+      final notes = ((res['notes'] as List?) ?? const []).map((e) => e.toString()).toList();
+      final others = notes.length > 1 ? notes.length - 1 : 0;
+      notifyListeners();
+      return {'error': null, 'conflicts': others, 'notes': notes};
+    } catch (e) {
+      return {'error': 'Could not verify the move (server not reachable). Nothing was changed.', 'conflicts': 0, 'notes': <String>[]};
+    }
+  }
+
   // Pre-publish & Post-publish Drag & Drop Swap/Move Support
-  void moveOrSwapSlot(String className, String sourceKey, String targetKey) {
+  // Returns an error text (and changes nothing) when a locked slot is involved, otherwise null.
+  String? moveOrSwapSlot(String className, String sourceKey, String targetKey) {
+    final blocked = lockedMoveError(className, sourceKey, targetKey);
+    if (blocked != null) return blocked;
     final Map<String, Map<String, List<String>>> targetMap =
         _generatedTimetable.containsKey(className) ? _generatedTimetable : _publishedTimetable;
-    if (!targetMap.containsKey(className)) return;
+    if (!targetMap.containsKey(className)) return null;
 
     final grid = targetMap[className]!;
     final sourceCell = grid[sourceKey] ?? ['Free', '', '', ''];
@@ -910,6 +1229,7 @@ class TimetableProvider extends ChangeNotifier {
     _generatedTimetable[className] = grid;
     _publishedTimetable[className] = grid;
     notifyListeners();
+    return null;
   }
 
   // Intelligent Local Conflict Resolver: Only resolves the affected conflicting class/room, leaves everything else frozen!
@@ -941,6 +1261,10 @@ class TimetableProvider extends ChangeNotifier {
         if (otherCell != null && otherCell.isNotEmpty && otherCell[0] != 'Free' && otherCell[0] != 'Break') {
           final otherFac = otherCell.length > 1 ? otherCell[1].trim() : '';
           if (otherFac.isNotEmpty && otherFac.toLowerCase() == faculty.toLowerCase()) {
+            if (isSlotLocked(otherClass, targetKey, cellSubject: _cellSubject(otherClass, targetKey)) || isSlotLocked(otherClass, sourceKey, cellSubject: _cellSubject(otherClass, sourceKey))) {
+              resolutionNotes.add('FACULTY CONFLICT: $otherFac is also teaching "${otherCell[0]}" in $otherClass at $targetKey, which is a locked slot and was not moved. Change the faculty or the lock, then regenerate.');
+              continue;
+            }
             // Faculty clash at targetKey! Check if otherClass can take sourceKey (reciprocal swap)
             final otherSourceCell = otherGrid[sourceKey];
             if (otherSourceCell == null || otherSourceCell.isEmpty || otherSourceCell[0] == 'Free') {
@@ -972,11 +1296,38 @@ class TimetableProvider extends ChangeNotifier {
 
   // Quick Manual Assignment Creation
   void addManualAssignment(TeachingAssignment assignment) {
-    _assignments.add(assignment);
+    _assignments.add(_asManual(assignment));
     notifyListeners();
   }
 
   /// Public method to force-refresh assignments from backend (called by Step 4 workbench)
+  /// Start a NEW department: clears the published timetable, workload, locks, constraints, rooms/labs and
+  /// divisions of the previous one - on screen, in the saved copy on this device AND in the database - so
+  /// nothing of it can mix into the next generation. The schedule configuration (days, periods, breaks) is kept.
+  /// Returns an error text, or null when everything was cleared.
+  Future<String?> startNewDepartment({bool keepRooms = false}) async {
+    try {
+      final res = await ApiClient.postJson('/timetable/reset-workspace', {'keep_rooms': keepRooms});
+      if (res.statusCode >= 300) return 'The server could not clear the previous department (HTTP ${res.statusCode}).';
+    } catch (_) {
+      return 'Could not reach the server, nothing was cleared.';
+    }
+    _assignments.clear();
+    _constraints.clear();
+    _generatedTimetable.clear();
+    _publishedTimetable.clear();
+    _conflictingConstraints = [];
+    _generationError = null;
+    isTimetableSaved = false;
+    if (!keepRooms) _roomModels = [];
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.remove('enosis_cached_published_timetable');
+    } catch (_) {}
+    notifyListeners();
+    return null;
+  }
+
   Future<void> refreshAssignments() async {
     await _fetchAssignmentsFromBackend();
     notifyListeners();
@@ -1047,17 +1398,20 @@ class TimetableProvider extends ChangeNotifier {
     try {
       final payload = {
         'timetable': timetableSource,
-        'working_days': _scheduleConfig?.dayNames ?? days,
+        'working_days': sortWeekdays(_scheduleConfig?.dayNames ?? days),
         'schedule_config': _scheduleConfig?.toJson(),
-        'assignments': _assignments.map((a) => {
+        // manually added subjects are temporary: they are used to generate, never stored
+        'assignments': _assignments.where((a) => !a.isManual).map((a) => {
           'facultyName': a.facultyName,
           'subjectName': a.subjectName,
           'subjectCode': a.subjectCode,
           'className': a.className,
           'type': a.type,
-          'batch': a.batch,
+          'batch': (a.type.toLowerCase() != 'lab' && a.blockSize > 1) ? 'Block ${a.blockSize}' : a.batch,
           'weeklyHours': a.weeklyHours,
-          'joint_group_id': a.jointGroupId,
+          'joint_group_id': (a.type.toLowerCase() == 'lab' && a.parallelBatches) ? 'PARALLEL_BATCHES' : a.jointGroupId,
+        'block_size': a.blockSize,
+        'parallelBatches': a.parallelBatches,
         }).toList(),
       };
       final response = await ApiClient.postJson('/timetable/publish', payload, timeoutSeconds: 15);

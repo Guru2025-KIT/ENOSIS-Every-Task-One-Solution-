@@ -52,20 +52,18 @@ class _InteractiveSlotLockingWorkbenchScreenState
     for (final con in provider.constraints) {
       final cat = con.category.toLowerCase();
       if (cat.contains('locked') || cat.contains('fixed') || cat.contains('force') || con.id.startsWith('lock_')) {
-        final batch = con.batchNames.isNotEmpty ? con.batchNames.first.trim() : '';
         for (final day in con.days) {
           for (final slot in con.slotNumbers) {
             for (final cls in con.classNames) {
-              final key = '${cls}_${day}_$slot${batch.isNotEmpty ? "::$batch" : ""}';
+              final key = '${cls}_${day}_$slot';
               _lockedSlots[key] = {
                 'subject': con.subjectNames.isNotEmpty ? con.subjectNames.first : 'Locked Course',
                 'faculty': con.facultyNames.isNotEmpty ? con.facultyNames.first : '',
                 'className': cls,
-                'batch': batch,
                 'day': day,
                 'slot': slot,
                 'isLocked': true,
-                'type': batch.isNotEmpty ? 'Lab' : 'Theory',
+                'type': 'Theory',
                 'category': con.category,
               };
             }
@@ -111,24 +109,17 @@ class _InteractiveSlotLockingWorkbenchScreenState
               }
             }
 
-            final batchList = p['batchNames'] ?? p['batch_names'];
-            final String batch = (batchList is List && batchList.isNotEmpty)
-                ? batchList.first.toString().trim()
-                : (p['batch_name']?.toString().trim() ?? p['batch']?.toString().trim() ?? '');
-
             final slot = slotRaw is int ? slotRaw : int.tryParse(slotRaw?.toString() ?? '');
             if (cls.isNotEmpty && day.isNotEmpty && slot != null && subj.isNotEmpty) {
-              final cleanBatch = (batch == 'All' || batch == '-') ? '' : batch;
-              final key = '${cls}_${day}_$slot${cleanBatch.isNotEmpty ? "::$cleanBatch" : ""}';
+              final key = '${cls}_${day}_$slot';
               _lockedSlots[key] = {
                 'subject': subj,
                 'faculty': fac,
                 'className': cls,
-                'batch': cleanBatch,
                 'day': day,
                 'slot': slot,
                 'isLocked': true,
-                'type': cleanBatch.isNotEmpty ? 'Lab' : 'Theory',
+                'type': 'Theory',
                 'category': 'Fixed Slot | Locked ($subj)',
               };
             }
@@ -137,18 +128,39 @@ class _InteractiveSlotLockingWorkbenchScreenState
       }
     } catch (_) {}
 
+    _locksLoaded = true;
     _syncLockedSlotsToProvider();
     if (mounted) setState(() {});
   }
 
+  bool _locksLoaded = false;
+
+  /// Makes the database hold exactly the locks on screen (old / removed locks are deleted there).
+  Future<void> _persistLocks() async {
+    if (!_locksLoaded) return;
+    try {
+      await ApiClient.putJson('/timetable/locks', {
+        'locks': _lockedSlots.values
+            .map((v) => {
+                  'class_name': v['className'],
+                  'subject_name': v['subject'],
+                  'faculty_name': v['faculty'] ?? '',
+                  'day_name': v['day'],
+                  'slot_number': v['slot'],
+                })
+            .toList(),
+      });
+    } catch (_) {}
+  }
+
   void _syncLockedSlotsToProvider() {
+    _persistLocks();
     final provider = context.read<TimetableProvider>();
     // Clear old lock constraints first
     provider.clearLockConstraints();
 
     // Add current locked slots as constraints into provider
     _lockedSlots.forEach((key, val) {
-      final b = (val['batch'] ?? '').toString().trim();
       provider.addConstraint(
         TimetableConstraint(
           id: 'lock_$key',
@@ -158,7 +170,6 @@ class _InteractiveSlotLockingWorkbenchScreenState
               : [],
           subjectNames: [val['subject'].toString().trim()],
           classNames: [val['className'].toString().trim()],
-          batchNames: (b.isNotEmpty && b != 'All' && b != '-') ? [b] : [],
           days: [val['day'].toString().trim()],
           slotNumbers: [val['slot'] is int ? val['slot'] as int : int.parse(val['slot'].toString())],
         ),
@@ -171,32 +182,27 @@ class _InteractiveSlotLockingWorkbenchScreenState
     final subjectName = subjectData['subjectName'] ?? subjectData['subject'] ?? 'Subject';
     final facultyName = subjectData['facultyName'] ?? subjectData['faculty'] ?? '';
     final type = subjectData['type'] ?? 'Theory';
-    final rawBatch = (subjectData['batch'] ?? '').toString().trim();
-    final batch = (rawBatch == 'All' || rawBatch == '-') ? '' : rawBatch;
     final subjectCategory = provider.getSubjectCategory(subjectName);
 
     // Multi-class cohort sync for Institutional & Departmental subjects
     List<String> targetDivs = [div];
     if (subjectCategory == 'institutional' || subjectCategory == 'departmental') {
-      targetDivs = provider.getCohortSiblingClasses(div);
+      // every sibling division of the cohort that really has this subject (never a class that does not teach it)
+      final sub = subjectName.toString().trim().toLowerCase();
+      String norm(String c) => c.toLowerCase().replaceAll(RegExp(r'[^a-z0-9]'), '');
+      targetDivs = provider.getCohortSiblingClasses(div).where((d) =>
+          d == div ||
+          provider.assignments.any((a) => a.subjectName.trim().toLowerCase() == sub && norm(a.className) == norm(d))).toList();
       if (targetDivs.isEmpty) targetDivs = [div];
     }
 
     setState(() {
       for (final d in targetDivs) {
-        if (batch.isNotEmpty) {
-          // Locking a batch lab removes any whole-class lock on that slot, but preserves other batches
-          _lockedSlots.remove('${d}_${day}_$slot');
-        } else {
-          // Locking a whole-class theory replaces any prior locks on that slot
-          _lockedSlots.removeWhere((_, v) => v['className'] == d && v['day'] == day && v['slot'] == slot);
-        }
-        final key = '${d}_${day}_$slot${batch.isNotEmpty ? "::$batch" : ""}';
+        final key = '${d}_${day}_$slot';
         _lockedSlots[key] = {
           'subject': subjectName,
           'faculty': facultyName,
           'className': d,
-          'batch': batch,
           'day': day,
           'slot': slot,
           'isLocked': true,
@@ -224,28 +230,9 @@ class _InteractiveSlotLockingWorkbenchScreenState
     }
   }
 
-  Future<void> _syncLocksToBackend() async {
-    try {
-      final locksList = _lockedSlots.entries.map((entry) {
-        final val = entry.value;
-        final b = (val['batch'] ?? '').toString().trim();
-        return {
-          'class_name': val['className'],
-          'subject_name': val['subject'],
-          'faculty_name': val['faculty'],
-          'batch_name': (b != 'All' && b != '-') ? b : '',
-          'day_name': val['day'],
-          'slot_number': val['slot'],
-          'description': 'Locked ${val['subject']} on ${val['day']} Slot ${val['slot']} for ${val['className']}',
-        };
-      }).toList();
-      await ApiClient.putJson('/timetable/locks/sync', {'locks': locksList}).catchError((_) => http.Response('{}', 200));
-    } catch (_) {}
-  }
-
-  Future<void> _unlockSlot(String div, String day, int slot, {String? exactKey}) async {
+  void _unlockSlot(String div, String day, int slot) {
     final provider = context.read<TimetableProvider>();
-    final key = exactKey ?? '${div}_${day}_$slot';
+    final key = '${div}_${day}_$slot';
     final slotData = _lockedSlots[key];
     if (slotData == null) return;
 
@@ -256,23 +243,78 @@ class _InteractiveSlotLockingWorkbenchScreenState
       if (subjectCategory == 'institutional' || subjectCategory == 'departmental') {
         final siblingDivs = provider.getCohortSiblingClasses(div);
         for (final d in siblingDivs) {
-          _lockedSlots.removeWhere((_, v) => v['className'] == d && v['day'] == day && v['slot'] == slot);
+          _lockedSlots.remove('${d}_${day}_$slot');
         }
       } else {
         _lockedSlots.remove(key);
       }
-      _hasUnsavedChanges = false;
+      _hasUnsavedChanges = true;
     });
 
     _syncLockedSlotsToProvider();
-    await _syncLocksToBackend();
+  }
+
+  /// Removes EVERY lock: on screen, in the provider and in the database. The count goes back to 0.
+  Future<void> _clearAllLocks() async {
+    if (_lockedSlots.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('There are no locks to clear.'), backgroundColor: Color(0xFF0F172A)),
+      );
+      return;
+    }
+    final n = _lockedSlots.length;
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Clear all locks?'),
+        content: Text('This removes all $n locked slots from the screen and from the database. '
+            'The timetable generator will no longer keep them fixed.'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
+          ElevatedButton(
+            style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFFB91C1C), foregroundColor: Colors.white),
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Clear All Locks'),
+          ),
+        ],
+      ),
+    );
+    if (ok != true || !mounted) return;
+    setState(() {
+      _lockedSlots.clear();
+      _isSavingLocks = true;
+    });
+    final provider = context.read<TimetableProvider>();
+    provider.clearLockConstraints();
+    bool saved = true;
+    try {
+      final res = await ApiClient.putJson('/timetable/locks', {'locks': []});
+      saved = res.statusCode < 300;
+    } catch (_) {
+      saved = false;
+    }
+    if (!mounted) return;
+    setState(() {
+      _isSavingLocks = false;
+      _hasUnsavedChanges = !saved;
+    });
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(saved
+            ? 'All $n locks cleared (screen and database). Locked slots: 0.'
+            : 'Locks cleared on screen, but the server could not be reached. Press Save to retry.'),
+        backgroundColor: saved ? const Color(0xFF0F172A) : const Color(0xFFB91C1C),
+      ),
+    );
   }
 
   Future<void> _saveLockedSlots({bool showSuccessMessage = true}) async {
     setState(() => _isSavingLocks = true);
 
     _syncLockedSlotsToProvider();
-    await _syncLocksToBackend();
+
+    // The database is replaced by exactly these locks (no duplicates, no old locks).
+    await _persistLocks();
 
     setState(() {
       _isSavingLocks = false;
@@ -288,9 +330,7 @@ class _InteractiveSlotLockingWorkbenchScreenState
               const SizedBox(width: 12),
               Expanded(
                 child: Text(
-                  _lockedSlots.isEmpty
-                      ? 'All locks cleared & saved! Tap Auto-Generate to update the timetable.'
-                      : '${_lockedSlots.length} subject slot(s) locked & synced! Tap Auto-Generate to update the timetable.',
+                  '${_lockedSlots.length} subject slot(s) locked & confirmed! They will strictly apply during timetable generation.',
                   style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 13),
                 ),
               ),
@@ -585,6 +625,10 @@ class _InteractiveSlotLockingWorkbenchScreenState
     final facultyCtrl = TextEditingController();
     final hoursCtrl = TextEditingController(text: '3');
     String selectedType = 'Theory';
+    bool continuous = false; // theory lecture of several periods in a row
+    int blockLen = 2;
+    bool parallelLab = false; // Batch 1 and Batch 2 of this lab run at the same time in different labs
+    final faculty2Ctrl = TextEditingController();
     String selectedCategory = 'class'; // 'institutional', 'departmental', 'class'
     final Set<String> selectedDivs = _selectedDivision != null ? {_selectedDivision!} : (divisions.isNotEmpty ? {divisions.first} : {});
 
@@ -690,6 +734,77 @@ class _InteractiveSlotLockingWorkbenchScreenState
                           border: OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
                         ),
                       ),
+                      if (selectedType == 'Lab') ...[
+                        const SizedBox(height: 8),
+                        SwitchListTile(
+                          contentPadding: EdgeInsets.zero,
+                          dense: true,
+                          activeColor: const Color(0xFFF97316),
+                          title: const Text('Run all batches in parallel',
+                              style: TextStyle(color: Colors.white, fontSize: 12.5, fontWeight: FontWeight.bold)),
+                          subtitle: Text(
+                            parallelLab
+                                ? 'Every batch gets the SAME day and time, in different labs, with a different teacher each.'
+                                : 'Off: batches may be on different days / times.',
+                            style: const TextStyle(color: Colors.white54, fontSize: 11),
+                          ),
+                          value: parallelLab,
+                          onChanged: (v) => setDialogState(() => parallelLab = v),
+                        ),
+                        if (parallelLab) ...[
+                          const SizedBox(height: 6),
+                          TextField(
+                            controller: faculty2Ctrl,
+                            style: const TextStyle(color: Colors.white, fontSize: 13.5),
+                            decoration: InputDecoration(
+                              filled: true,
+                              fillColor: const Color(0xFF1E293B),
+                              isDense: true,
+                              labelText: 'Other batches\' faculty, separated by ; (Batch 2; Batch 3 ...). The field above is Batch 1.',
+                              labelStyle: const TextStyle(color: Color(0xFF94A3B8), fontSize: 12),
+                              floatingLabelStyle: const TextStyle(color: Color(0xFFFB923C), fontWeight: FontWeight.bold),
+                              border: OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
+                            ),
+                          ),
+                        ],
+                      ],
+                      if (selectedType == 'Theory') ...[
+                        const SizedBox(height: 8),
+                        SwitchListTile(
+                          contentPadding: EdgeInsets.zero,
+                          dense: true,
+                          activeColor: const Color(0xFFF97316),
+                          title: const Text('Continuous lecture (periods in a row)',
+                              style: TextStyle(color: Colors.white, fontSize: 12.5, fontWeight: FontWeight.bold)),
+                          subtitle: Text(
+                            continuous
+                                ? 'Every lecture is $blockLen periods back-to-back (e.g. 4 weekly hours = ${(int.tryParse(hoursCtrl.text) ?? 0) ~/ blockLen} blocks).'
+                                : 'Off: ordinary 1-hour lectures.',
+                            style: const TextStyle(color: Colors.white54, fontSize: 11),
+                          ),
+                          value: continuous,
+                          onChanged: (v) => setDialogState(() => continuous = v),
+                        ),
+                        if (continuous)
+                          Row(
+                            children: [
+                              const Text('Periods in a row:', style: TextStyle(color: Colors.white70, fontSize: 12)),
+                              const SizedBox(width: 10),
+                              for (final n in [2, 3, 4])
+                                Padding(
+                                  padding: const EdgeInsets.only(right: 6),
+                                  child: ChoiceChip(
+                                    label: Text('$n'),
+                                    selected: blockLen == n,
+                                    selectedColor: const Color(0xFFEA580C),
+                                    labelStyle: TextStyle(color: blockLen == n ? Colors.white : Colors.white70, fontWeight: FontWeight.bold),
+                                    backgroundColor: const Color(0xFF1E293B),
+                                    onSelected: (_) => setDialogState(() => blockLen = n),
+                                  ),
+                                ),
+                            ],
+                          ),
+                      ],
                       const SizedBox(height: 14),
                       const Text(
                         'Category:',
@@ -779,28 +894,48 @@ class _InteractiveSlotLockingWorkbenchScreenState
                     final fName = facultyCtrl.text.trim();
                     final hrs = int.tryParse(hoursCtrl.text.trim()) ?? (selectedType == 'Lab' ? 2 : 3);
                     final divs = selectedDivs.isNotEmpty ? selectedDivs.toList() : (divisions.isNotEmpty ? [divisions.first] : ['Class 1']);
+                    final isParallel = selectedType == 'Lab' && parallelLab;
+                    final others = faculty2Ctrl.text.split(RegExp(r'[;\n]')).map((e) => e.trim()).where((e) => e.isNotEmpty).toList();
+                    final batchFaculty = <String>[fName, ...others];
+                    final distinct = batchFaculty.map((e) => e.toLowerCase()).toSet();
+                    if (isParallel && (fName.isEmpty || others.isEmpty || distinct.length != batchFaculty.length)) {
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        const SnackBar(
+                          content: Text('Parallel batches need a different teacher for every batch (Batch 1, Batch 2, ...).'),
+                          backgroundColor: Color(0xFFB91C1C),
+                        ),
+                      );
+                      return;
+                    }
 
                     provider.setSubjectCategory(sName, selectedCategory);
 
                     for (final div in divs) {
-                      provider.addManualAssignment(
-                        TeachingAssignment(
-                          facultyName: fName,
-                          subjectName: sName,
-                          subjectCode: sName.toUpperCase(),
-                          className: div,
-                          weeklyHours: hrs,
-                          type: selectedType,
-                          batch: selectedType == 'Lab' ? 'Batch 1' : 'All',
-                        ),
-                      );
+                      final batchNames = isParallel
+                          ? [for (var bi = 1; bi <= batchFaculty.length; bi++) 'Batch $bi']
+                          : [selectedType == 'Lab' ? 'Batch 1' : 'All'];
+                      for (final b in batchNames) {
+                        provider.addManualAssignment(
+                          TeachingAssignment(
+                            facultyName: isParallel ? batchFaculty[batchNames.indexOf(b)] : fName,
+                            subjectName: sName,
+                            subjectCode: sName.toUpperCase(),
+                            className: div,
+                            weeklyHours: hrs,
+                            type: selectedType,
+                            batch: b,
+                            blockSize: (selectedType == 'Theory' && continuous) ? blockLen : 1,
+                            parallelBatches: isParallel,
+                          ),
+                        );
+                      }
                     }
 
                     Navigator.pop(context);
                     setState(() {});
                     ScaffoldMessenger.of(context).showSnackBar(
                       SnackBar(
-                        content: Text('Added "$sName" ($selectedType, $hrs hrs/wk) to ${divs.join(", ")}'),
+                        content: Text('Added "$sName" ($selectedType, $hrs hrs/wk${(selectedType == 'Theory' && continuous) ? ", $blockLen periods in a row" : ""}${isParallel ? ", all batches in parallel" : ""}) to ${divs.join(", ")}'),
                         backgroundColor: const Color(0xFF0F172A),
                       ),
                     );
@@ -812,6 +947,255 @@ class _InteractiveSlotLockingWorkbenchScreenState
           },
         );
       },
+    );
+  }
+
+  // ── Edit Subject: search -> pick -> edit / update / delete (screen + database) ──────────────
+  void _showEditSubjectsDialog() {
+    final provider = context.read<TimetableProvider>();
+    final searchCtrl = TextEditingController();
+    String query = '';
+    showDialog(
+      context: context,
+      builder: (dialogCtx) => StatefulBuilder(
+        builder: (dialogCtx, setD) {
+          final rows = provider.assignments.where((a) {
+            if (query.isEmpty) return true;
+            final q = query.toLowerCase();
+            return a.subjectName.toLowerCase().contains(q) ||
+                a.facultyName.toLowerCase().contains(q) ||
+                a.className.toLowerCase().contains(q) ||
+                a.subjectCode.toLowerCase().contains(q);
+          }).toList()
+            ..sort((x, y) => '${x.subjectName}${x.className}'.compareTo('${y.subjectName}${y.className}'));
+          return AlertDialog(
+            title: const Text('Edit Subject'),
+            content: SizedBox(
+              width: 520,
+              height: 440,
+              child: Column(
+                children: [
+                  TextField(
+                    controller: searchCtrl,
+                    decoration: const InputDecoration(
+                      prefixIcon: Icon(Icons.search),
+                      hintText: 'Search subject, faculty or class',
+                      isDense: true,
+                      border: OutlineInputBorder(),
+                    ),
+                    onChanged: (v) => setD(() => query = v.trim()),
+                  ),
+                  const SizedBox(height: 8),
+                  Align(
+                    alignment: Alignment.centerLeft,
+                    child: Text('${rows.length} subject row(s)', style: const TextStyle(fontSize: 12, color: Colors.black54)),
+                  ),
+                  Expanded(
+                    child: rows.isEmpty
+                        ? const Center(child: Text('No subjects match your search.'))
+                        : ListView.separated(
+                            itemCount: rows.length,
+                            separatorBuilder: (_, __) => const Divider(height: 1),
+                            itemBuilder: (_, i) {
+                              final a = rows[i];
+                              return ListTile(
+                                dense: true,
+                                title: Text('${a.subjectName}  (${a.type}${a.type.toLowerCase() == 'lab' ? ' · ${a.batch}' : ''})',
+                                    style: const TextStyle(fontWeight: FontWeight.w600)),
+                                subtitle: Text('${a.className} · ${a.facultyName.isEmpty ? "no faculty" : a.facultyName} · ${a.weeklyHours} hrs/week'),
+                                trailing: const Icon(Icons.edit_outlined, size: 18),
+                                onTap: () async {
+                                  final changed = await _showEditOneSubjectDialog(a);
+                                  if (changed == true) setD(() {});
+                                },
+                              );
+                            },
+                          ),
+                  ),
+                ],
+              ),
+            ),
+            actions: [TextButton(onPressed: () => Navigator.pop(dialogCtx), child: const Text('Close'))],
+          );
+        },
+      ),
+    );
+  }
+
+  /// Edit form for ONE workload row. Returns true when something was saved or deleted.
+  Future<bool?> _showEditOneSubjectDialog(TeachingAssignment a) {
+    final provider = context.read<TimetableProvider>();
+    final nameCtrl = TextEditingController(text: a.subjectName);
+    final codeCtrl = TextEditingController(text: a.subjectCode);
+    final facCtrl = TextEditingController(text: a.facultyName);
+    final hoursCtrl = TextEditingController(text: '${a.weeklyHours}');
+    final batchCtrl = TextEditingController(text: a.batch);
+    String cls = a.className;
+    final classes = {...provider.divisions, a.className}.toList();
+    String type = a.type;
+    int blockLen = a.blockSize;
+    bool parallel = a.parallelBatches;
+    bool busy = false;
+    // Every batch row of this lab (same division + subject). The parallel switch belongs to the whole lab, so it is
+    // offered whenever the lab has TWO OR MORE batches and is saved on all of its batch rows.
+    List<TeachingAssignment> siblingRows() => provider.assignments
+        .where((x) => x.type.toLowerCase() == 'lab' && x.className == a.className && x.subjectName == a.subjectName)
+        .toList();
+    final batchRows = siblingRows().length;
+    return showDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setE) {
+          Future<void> save() async {
+            final name = nameCtrl.text.trim();
+            final hrs = int.tryParse(hoursCtrl.text.trim());
+            if (name.isEmpty || hrs == null || hrs <= 0) {
+              ScaffoldMessenger.of(ctx).showSnackBar(
+                const SnackBar(content: Text('Enter a subject name and a valid number of weekly hours.')),
+              );
+              return;
+            }
+            setE(() => busy = true);
+            final isLab = type.toLowerCase() == 'lab';
+            final updated = a.copyWith(
+              subjectName: name,
+              subjectCode: codeCtrl.text.trim().isEmpty ? name.toUpperCase() : codeCtrl.text.trim(),
+              facultyName: facCtrl.text.trim(),
+              className: cls,
+              type: type,
+              weeklyHours: hrs,
+              batch: isLab ? (batchCtrl.text.trim().isEmpty ? 'Batch 1' : batchCtrl.text.trim()) : 'All',
+              blockSize: isLab ? 1 : blockLen,
+              parallelBatches: isLab && parallel && batchRows >= 2,
+            );
+            final err = await provider.updateAssignment(a, updated);
+            if (!ctx.mounted) return;
+            if (err != null) {
+              setE(() => busy = false);
+              ScaffoldMessenger.of(ctx).showSnackBar(SnackBar(content: Text(err), backgroundColor: const Color(0xFFB91C1C)));
+              return;
+            }
+            // keep the other batches of the same lab in step with the switch (2 or more batches run together)
+            if (isLab && batchRows >= 2) {
+              for (final sib in siblingRows()) {
+                if (identical(sib, a) || sib.batch == updated.batch && sib.facultyName == updated.facultyName && sib.className == updated.className) continue;
+                if (sib.parallelBatches != parallel) {
+                  await provider.updateAssignment(sib, sib.copyWith(parallelBatches: parallel));
+                }
+              }
+            }
+            Navigator.pop(ctx, true);
+            if (mounted) {
+              setState(() {});
+              ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Updated "$name" (${updated.className}).')));
+            }
+          }
+
+          Future<void> remove() async {
+            final sure = await showDialog<bool>(
+              context: ctx,
+              builder: (c2) => AlertDialog(
+                title: const Text('Delete this subject?'),
+                content: Text('"${a.subjectName}" for ${a.className}${a.type.toLowerCase() == 'lab' ? ' (${a.batch})' : ''} '
+                    'will be removed from the workload and the database. Other subjects are not touched.'),
+                actions: [
+                  TextButton(onPressed: () => Navigator.pop(c2, false), child: const Text('Cancel')),
+                  ElevatedButton(
+                    style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFFB91C1C), foregroundColor: Colors.white),
+                    onPressed: () => Navigator.pop(c2, true),
+                    child: const Text('Delete'),
+                  ),
+                ],
+              ),
+            );
+            if (sure != true) return;
+            setE(() => busy = true);
+            final err = await provider.deleteAssignmentRow(a);
+            if (!ctx.mounted) return;
+            if (err != null) {
+              setE(() => busy = false);
+              ScaffoldMessenger.of(ctx).showSnackBar(SnackBar(content: Text(err), backgroundColor: const Color(0xFFB91C1C)));
+              return;
+            }
+            Navigator.pop(ctx, true);
+            if (mounted) {
+              setState(() {});
+              ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Deleted "${a.subjectName}" (${a.className}).')));
+            }
+          }
+
+          InputDecoration dec(String l) => InputDecoration(labelText: l, isDense: true, border: const OutlineInputBorder());
+          return AlertDialog(
+            title: const Text('Edit Subject'),
+            content: SizedBox(
+              width: 440,
+              child: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    TextField(controller: nameCtrl, decoration: dec('Subject name')),
+                    const SizedBox(height: 10),
+                    TextField(controller: codeCtrl, decoration: dec('Subject code')),
+                    const SizedBox(height: 10),
+                    TextField(controller: facCtrl, decoration: dec('Faculty')),
+                    const SizedBox(height: 10),
+                    DropdownButtonFormField<String>(
+                      value: cls,
+                      decoration: dec('Class / division'),
+                      items: classes.map((c) => DropdownMenuItem(value: c, child: Text(c))).toList(),
+                      onChanged: (v) => setE(() => cls = v ?? cls),
+                    ),
+                    const SizedBox(height: 10),
+                    DropdownButtonFormField<String>(
+                      value: type.toLowerCase() == 'lab' ? 'Lab' : 'Theory',
+                      decoration: dec('Type'),
+                      items: const [
+                        DropdownMenuItem(value: 'Theory', child: Text('Theory')),
+                        DropdownMenuItem(value: 'Lab', child: Text('Lab')),
+                      ],
+                      onChanged: (v) => setE(() => type = v ?? type),
+                    ),
+                    const SizedBox(height: 10),
+                    TextField(controller: hoursCtrl, keyboardType: TextInputType.number, decoration: dec('Weekly hours')),
+                    if (type.toLowerCase() == 'lab') ...[
+                      const SizedBox(height: 10),
+                      TextField(controller: batchCtrl, decoration: dec('Batch (e.g. Batch 1)')),
+                      SwitchListTile(
+                        contentPadding: EdgeInsets.zero,
+                        title: const Text('Run all batches in parallel'),
+                        subtitle: Text(
+                          batchRows >= 2
+                              ? 'All $batchRows batches of this lab run at the same time in different labs (needs a different teacher for each batch).'
+                              : 'Needs 2 or more batches: add the other batch rows of this lab first.',
+                          style: const TextStyle(fontSize: 11.5),
+                        ),
+                        value: parallel && batchRows >= 2,
+                        onChanged: batchRows >= 2 ? (v) => setE(() => parallel = v) : null,
+                      ),
+                    ] else ...[
+                      const SizedBox(height: 10),
+                      DropdownButtonFormField<int>(
+                        value: blockLen < 1 ? 1 : (blockLen > 4 ? 4 : blockLen),
+                        decoration: dec('Periods in a row (1 = ordinary lecture)'),
+                        items: [1, 2, 3, 4].map((n) => DropdownMenuItem(value: n, child: Text('$n'))).toList(),
+                        onChanged: (v) => setE(() => blockLen = v ?? 1),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: busy ? null : remove,
+                child: const Text('Delete', style: TextStyle(color: Color(0xFFB91C1C))),
+              ),
+              TextButton(onPressed: busy ? null : () => Navigator.pop(ctx, false), child: const Text('Cancel')),
+              ElevatedButton(onPressed: busy ? null : save, child: Text(busy ? 'Saving...' : 'Update')),
+            ],
+          );
+        },
+      ),
     );
   }
 
@@ -832,7 +1216,6 @@ class _InteractiveSlotLockingWorkbenchScreenState
 
     final nameCtrl = TextEditingController();
     final facultyCtrl = TextEditingController();
-    final batchCtrl = TextEditingController();
     String selectedType = 'Theory';
     String selectedCategory = 'class';
 
@@ -898,9 +1281,6 @@ class _InteractiveSlotLockingWorkbenchScreenState
                           if (match.facultyName.isNotEmpty && facultyCtrl.text.isEmpty) {
                             facultyCtrl.text = match.facultyName;
                           }
-                          if (match.batch.isNotEmpty && match.batch != '-' && match.batch != 'All' && batchCtrl.text.isEmpty) {
-                            batchCtrl.text = match.batch;
-                          }
                           setDialogState(() {
                             selectedCategory = provider.getSubjectCategory(val);
                             selectedType = match.type;
@@ -954,23 +1334,6 @@ class _InteractiveSlotLockingWorkbenchScreenState
                         },
                       ),
                       const SizedBox(height: 14),
-                      const Text('Batch (Optional, for Labs):', style: TextStyle(color: Colors.white70, fontSize: 12, fontWeight: FontWeight.bold)),
-                      const SizedBox(height: 6),
-                      TextField(
-                        controller: batchCtrl,
-                        style: const TextStyle(color: Colors.white, fontSize: 13.5),
-                        decoration: InputDecoration(
-                          hintText: 'e.g. a1,12 or batch3 (leave empty for Theory)',
-                          hintStyle: const TextStyle(color: Color(0xFF64748B), fontSize: 12),
-                          filled: true,
-                          fillColor: const Color(0xFF1E293B),
-                          contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-                          border: OutlineInputBorder(borderRadius: BorderRadius.circular(10), borderSide: const BorderSide(color: Color(0xFF334155))),
-                          enabledBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(10), borderSide: const BorderSide(color: Color(0xFF334155))),
-                          focusedBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(10), borderSide: const BorderSide(color: Color(0xFFEA580C))),
-                        ),
-                      ),
-                      const SizedBox(height: 14),
                       const Text('Category (Controls Cohort Auto-Sync):', style: TextStyle(color: Colors.white70, fontSize: 12, fontWeight: FontWeight.bold)),
                       const SizedBox(height: 6),
                       Wrap(
@@ -1018,13 +1381,11 @@ class _InteractiveSlotLockingWorkbenchScreenState
                     final sName = nameCtrl.text.trim();
                     if (sName.isEmpty) return;
                     final fName = facultyCtrl.text.trim();
-                    final bName = batchCtrl.text.trim();
                     provider.setSubjectCategory(sName, selectedCategory);
                     final subjectData = {
                       'subjectName': sName,
                       'facultyName': fName,
-                      'batch': bName,
-                      'type': bName.isNotEmpty ? 'Lab' : selectedType,
+                      'type': selectedType,
                       'category': selectedCategory,
                     };
                     Navigator.pop(context);
@@ -1073,6 +1434,9 @@ class _InteractiveSlotLockingWorkbenchScreenState
     final Map<String, Map<String, dynamic>> mdmMap = {};
     final Map<String, Map<String, dynamic>> classMap = {};
     final Map<String, Map<String, dynamic>> fallbackClassMap = {};
+    // subjects (lower-case name) that really belong to the selected class: only these are shown in the tray
+    final Set<String> oeForClass = {};
+    final Set<String> mdmForClass = {};
 
     for (final a in assignments) {
       final s = a.subjectName.trim();
@@ -1083,6 +1447,7 @@ class _InteractiveSlotLockingWorkbenchScreenState
 
       if (cat == 'institutional') {
         final key = s.toLowerCase();
+        if (a.className.isNotEmpty && isExactClassMatch) oeForClass.add(key);
         if (oeMap.containsKey(key)) {
           final curDivs = oeMap[key]!['divisions'] as List<String>;
           if (a.className.isNotEmpty && !curDivs.contains(a.className)) {
@@ -1100,6 +1465,7 @@ class _InteractiveSlotLockingWorkbenchScreenState
         }
       } else if (cat == 'departmental') {
         final key = s.toLowerCase();
+        if (a.className.isNotEmpty && isExactClassMatch) mdmForClass.add(key);
         if (mdmMap.containsKey(key)) {
           final curDivs = mdmMap[key]!['divisions'] as List<String>;
           if (a.className.isNotEmpty && !curDivs.contains(a.className)) {
@@ -1137,10 +1503,11 @@ class _InteractiveSlotLockingWorkbenchScreenState
       }
     }
 
-    final openElectivesList = oeMap.values.toList();
-    final mdmElectivesList = mdmMap.values.toList();
-    // If selected class has no direct matches, show fallback all core subjects so the tray is never empty
-    final classAssignmentsList = classMap.isNotEmpty ? classMap.values.toList() : fallbackClassMap.values.toList();
+    // class-wise filtering: a subject is listed only for a class it is actually assigned to
+    // (its 'divisions' still lists every class it spans, so locking keeps syncing across the cohort)
+    final openElectivesList = oeMap.entries.where((e) => oeForClass.contains(e.key)).map((e) => e.value).toList();
+    final mdmElectivesList = mdmMap.entries.where((e) => mdmForClass.contains(e.key)).map((e) => e.value).toList();
+    final classAssignmentsList = classMap.values.toList();
 
     return Scaffold(
       backgroundColor: const Color(0xFFF8FAFC),
@@ -1171,7 +1538,17 @@ class _InteractiveSlotLockingWorkbenchScreenState
               child: const Icon(Icons.save_rounded, color: Colors.white, size: 22),
             ),
             tooltip: 'Save Locked Slots',
-            onPressed: _isSavingLocks ? null : () => _saveLockedSlots(),
+            onPressed: _lockedSlots.isEmpty ? null : () => _saveLockedSlots(),
+          ),
+          IconButton(
+            icon: const Icon(Icons.lock_reset_rounded, color: Colors.white, size: 22),
+            tooltip: 'Clear All Locks',
+            onPressed: _lockedSlots.isEmpty ? null : _clearAllLocks,
+          ),
+          IconButton(
+            icon: const Icon(Icons.edit_note_rounded, color: Color(0xFFFB923C), size: 22),
+            tooltip: 'Edit Subject',
+            onPressed: _showEditSubjectsDialog,
           ),
           IconButton(
             icon: const Icon(Icons.category, color: Color(0xFFFB923C), size: 20),
@@ -1264,6 +1641,28 @@ class _InteractiveSlotLockingWorkbenchScreenState
                         ),
                         onPressed: _isSavingLocks ? null : () => _saveLockedSlots(),
                       ),
+                      OutlinedButton.icon(
+                        icon: const Icon(Icons.lock_open_rounded, size: 18),
+                        label: const Text('Clear All Locks', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13)),
+                        style: OutlinedButton.styleFrom(
+                          foregroundColor: const Color(0xFFFCA5A5),
+                          side: const BorderSide(color: Color(0xFFB91C1C)),
+                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+                        ),
+                        onPressed: _isSavingLocks || _lockedSlots.isEmpty ? null : _clearAllLocks,
+                      ),
+                      OutlinedButton.icon(
+                        icon: const Icon(Icons.edit_note_rounded, size: 20),
+                        label: const Text('Edit Subject', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13)),
+                        style: OutlinedButton.styleFrom(
+                          foregroundColor: Colors.white,
+                          side: const BorderSide(color: Color(0xFF64748B)),
+                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+                        ),
+                        onPressed: _showEditSubjectsDialog,
+                      ),
                       ElevatedButton.icon(
                         icon: const Icon(Icons.play_arrow_rounded, size: 20),
                         label: const Text('Auto-Generate', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13)),
@@ -1316,7 +1715,7 @@ class _InteractiveSlotLockingWorkbenchScreenState
 
             const SizedBox(height: 18),
 
-            // ── DIVISION SELECTOR ──────────────────────────────────────────
+            // ── DIVISION SELECTOR & HOME CLASSROOM BADGE ─────────────────────
             Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
@@ -1344,6 +1743,28 @@ class _InteractiveSlotLockingWorkbenchScreenState
                       }).toList(),
                       onChanged: (val) => setState(() => _selectedDivision = val),
                     ),
+                  ),
+                ),
+                const SizedBox(height: 10),
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFF0F172A),
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(color: const Color(0xFF334155)),
+                  ),
+                  child: Row(
+                    children: [
+                      const Icon(Icons.meeting_room, color: Color(0xFFF97316), size: 16),
+                      const SizedBox(width: 6),
+                      Flexible(
+                        child: Text(
+                          'Home Classroom: ${_selectedDivision != null ? provider.getHomeClassroomForDivision(_selectedDivision!) : "Assigned"}',
+                          style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 12),
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                    ],
                   ),
                 ),
               ],
@@ -1435,7 +1856,7 @@ class _InteractiveSlotLockingWorkbenchScreenState
                 onPressed: _showAddSubjectDialog,
               ),
               InkWell(
-                onTap: _isSavingLocks ? null : () => _saveLockedSlots(),
+                onTap: _lockedSlots.isEmpty ? null : () => _saveLockedSlots(),
                 borderRadius: BorderRadius.circular(6),
                 child: Container(
                   padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
@@ -1587,7 +2008,6 @@ class _InteractiveSlotLockingWorkbenchScreenState
         final facName = a['facultyName'] as String? ?? '';
         final hrs = a['weeklyHours'] as int? ?? 3;
         final type = a['type'] as String? ?? 'Theory';
-        final batch = (a['batch'] as String? ?? '').trim();
         final divs = (a['divisions'] is List) ? (a['divisions'] as List).join(', ') : '';
 
         final subjectData = {
@@ -1595,7 +2015,6 @@ class _InteractiveSlotLockingWorkbenchScreenState
           'facultyName': facName,
           'weeklyHours': hrs,
           'type': type,
-          'batch': batch,
           'category': category,
           'divisions': a['divisions'],
         };
@@ -1653,22 +2072,7 @@ class _InteractiveSlotLockingWorkbenchScreenState
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                   ),
-                  if (batch.isNotEmpty && batch != '-' && batch != 'All') ...[
-                    const SizedBox(height: 3),
-                    Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 1),
-                      decoration: BoxDecoration(
-                        color: borderColor.withValues(alpha: 0.15),
-                        borderRadius: BorderRadius.circular(4),
-                      ),
-                      child: Text(
-                        'Batch: $batch',
-                        style: TextStyle(fontSize: 9, fontWeight: FontWeight.bold, color: textColor),
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                      ),
-                    ),
-                  ] else if (divs.isNotEmpty) ...[
+                  if (divs.isNotEmpty) ...[
                     const SizedBox(height: 3),
                     Container(
                       padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 1),
@@ -1766,9 +2170,8 @@ class _InteractiveSlotLockingWorkbenchScreenState
                     ...timeSlots.map((ts) {
                       final slotNum = ts.lectureNumber;
                       final isBreak = ts.isBreak;
-                      final cellLocks = _lockedSlots.entries
-                          .where((e) => e.value['className'] == selectedDivision && e.value['day'] == day && e.value['slot'] == slotNum)
-                          .toList();
+                      final key = '${selectedDivision}_${day}_$slotNum';
+                      final lockedData = _lockedSlots[key];
 
                       if (isBreak) {
                         return DataCell(
@@ -1801,47 +2204,35 @@ class _InteractiveSlotLockingWorkbenchScreenState
                             _lockSlot(selectedDivision, day, slotNum, details.data);
                           },
                           builder: (context, candidateData, rejectedData) {
-                            if (cellLocks.isNotEmpty) {
-                              return Column(
-                                mainAxisAlignment: MainAxisAlignment.center,
-                                mainAxisSize: MainAxisSize.min,
-                                children: cellLocks.map((lockEntry) {
-                                  final ld = lockEntry.value;
-                                  final lb = (ld['batch'] ?? '').toString().trim();
-                                  final displayLabel = lb.isNotEmpty ? '${ld['subject']} ($lb)' : '${ld['subject']}';
-                                  return Padding(
-                                    padding: const EdgeInsets.symmetric(vertical: 1.5),
-                                    child: InkWell(
-                                      onTap: () => _unlockSlot(selectedDivision, day, slotNum, exactKey: lockEntry.key),
-                                      child: Container(
-                                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                                        decoration: BoxDecoration(
-                                          color: const Color(0xFFEEF2FF),
-                                          borderRadius: BorderRadius.circular(8),
-                                          border: Border.all(color: const Color(0xFF818CF8), width: 1.5),
-                                        ),
-                                        child: Row(
-                                          mainAxisSize: MainAxisSize.min,
-                                          children: [
-                                            const Icon(Icons.lock, color: Color(0xFF4F46E5), size: 13),
-                                            const SizedBox(width: 4),
-                                            Flexible(
-                                              child: Text(
-                                                displayLabel,
-                                                style: const TextStyle(
-                                                  fontWeight: FontWeight.w800,
-                                                  fontSize: 10.5,
-                                                  color: Color(0xFF3730A3),
-                                                ),
-                                                overflow: TextOverflow.ellipsis,
-                                              ),
-                                            ),
-                                          ],
+                            if (lockedData != null) {
+                              return InkWell(
+                                onTap: () => _unlockSlot(selectedDivision, day, slotNum),
+                                child: Container(
+                                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+                                  decoration: BoxDecoration(
+                                    color: const Color(0xFFEEF2FF),
+                                    borderRadius: BorderRadius.circular(8),
+                                    border: Border.all(color: const Color(0xFF818CF8), width: 1.5),
+                                  ),
+                                  child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      const Icon(Icons.lock, color: Color(0xFF4F46E5), size: 14),
+                                      const SizedBox(width: 4),
+                                      Flexible(
+                                        child: Text(
+                                          lockedData['subject'],
+                                          style: const TextStyle(
+                                            fontWeight: FontWeight.w800,
+                                            fontSize: 11,
+                                            color: Color(0xFF3730A3),
+                                          ),
+                                          overflow: TextOverflow.ellipsis,
                                         ),
                                       ),
-                                    ),
-                                  );
-                                }).toList(),
+                                    ],
+                                  ),
+                                ),
                               );
                             }
 
