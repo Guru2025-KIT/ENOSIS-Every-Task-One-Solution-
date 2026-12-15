@@ -1036,6 +1036,12 @@ class _InteractiveSlotLockingWorkbenchScreenState
     int blockLen = a.blockSize;
     bool parallel = a.parallelBatches;
     bool busy = false;
+    // Every batch row of this lab (same division + subject). The parallel switch belongs to the whole lab, so it is
+    // offered whenever the lab has TWO OR MORE batches and is saved on all of its batch rows.
+    List<TeachingAssignment> siblingRows() => provider.assignments
+        .where((x) => x.type.toLowerCase() == 'lab' && x.className == a.className && x.subjectName == a.subjectName)
+        .toList();
+    final batchRows = siblingRows().length;
     return showDialog<bool>(
       context: context,
       builder: (ctx) => StatefulBuilder(
@@ -1060,7 +1066,7 @@ class _InteractiveSlotLockingWorkbenchScreenState
               weeklyHours: hrs,
               batch: isLab ? (batchCtrl.text.trim().isEmpty ? 'Batch 1' : batchCtrl.text.trim()) : 'All',
               blockSize: isLab ? 1 : blockLen,
-              parallelBatches: isLab && parallel,
+              parallelBatches: isLab && parallel && batchRows >= 2,
             );
             final err = await provider.updateAssignment(a, updated);
             if (!ctx.mounted) return;
@@ -1068,6 +1074,15 @@ class _InteractiveSlotLockingWorkbenchScreenState
               setE(() => busy = false);
               ScaffoldMessenger.of(ctx).showSnackBar(SnackBar(content: Text(err), backgroundColor: const Color(0xFFB91C1C)));
               return;
+            }
+            // keep the other batches of the same lab in step with the switch (2 or more batches run together)
+            if (isLab && batchRows >= 2) {
+              for (final sib in siblingRows()) {
+                if (identical(sib, a) || sib.batch == updated.batch && sib.facultyName == updated.facultyName && sib.className == updated.className) continue;
+                if (sib.parallelBatches != parallel) {
+                  await provider.updateAssignment(sib, sib.copyWith(parallelBatches: parallel));
+                }
+              }
             }
             Navigator.pop(ctx, true);
             if (mounted) {
@@ -1147,9 +1162,15 @@ class _InteractiveSlotLockingWorkbenchScreenState
                       TextField(controller: batchCtrl, decoration: dec('Batch (e.g. Batch 1)')),
                       SwitchListTile(
                         contentPadding: EdgeInsets.zero,
-                        title: const Text('Run both batches in parallel'),
-                        value: parallel,
-                        onChanged: (v) => setE(() => parallel = v),
+                        title: const Text('Run all batches in parallel'),
+                        subtitle: Text(
+                          batchRows >= 2
+                              ? 'All $batchRows batches of this lab run at the same time in different labs (needs a different teacher for each batch).'
+                              : 'Needs 2 or more batches: add the other batch rows of this lab first.',
+                          style: const TextStyle(fontSize: 11.5),
+                        ),
+                        value: parallel && batchRows >= 2,
+                        onChanged: batchRows >= 2 ? (v) => setE(() => parallel = v) : null,
                       ),
                     ] else ...[
                       const SizedBox(height: 10),

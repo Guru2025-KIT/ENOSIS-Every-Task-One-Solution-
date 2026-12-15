@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:typed_data';
 import 'package:flutter/foundation.dart';
 import 'package:file_picker/file_picker.dart';
+import '../../utils/timetable_views.dart';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import 'package:universal_html/html.dart' as html;
@@ -25,6 +26,9 @@ class GenerateTimetableScreen extends StatefulWidget {
 
 class _GenerateTimetableScreenState extends State<GenerateTimetableScreen> with TickerProviderStateMixin {
   String? _selectedDivision;
+  // which view the PDF / Excel download is for: class | faculty | lab | room
+  String _exportView = 'class';
+  String? _exportTarget;
   bool _isSaving = false;
   bool _isExporting = false;
   bool _isSolvingInteractive = false;
@@ -158,19 +162,38 @@ class _GenerateTimetableScreenState extends State<GenerateTimetableScreen> with 
     }
   }
 
+  static const _viewNames = {'class': 'Class', 'faculty': 'Faculty', 'lab': 'Lab', 'room': 'Classroom'};
+
+  /// The grids of the chosen download view (class grids as they are; faculty / lab / classroom derived from them).
+  Map<String, Map<String, List<String>>> _gridsForExport(TimetableProvider provider) {
+    final classGrids = Map<String, Map<String, List<String>>>.from(provider.generatedTimetable);
+    if (_exportView == 'class') return classGrids;
+    return buildTimetableViews(classGrids).byKind(_exportView);
+  }
+
   Future<void> _downloadTimetable(String format, {bool downloadAll = false}) async {
     final provider = context.read<TimetableProvider>();
-    final targetClass = _selectedDivision ?? (provider.generatedTimetable.keys.isNotEmpty ? provider.generatedTimetable.keys.first : 'All');
+    final view = _exportView;
+    final grids = _gridsForExport(provider);
+    if (grids.isEmpty) {
+      _toast('There is nothing to download for the ${_viewNames[view]!.toLowerCase()} view yet.');
+      return;
+    }
+    final sortedKeys = grids.keys.toList()..sort();
+    final targetClass = view == 'class'
+        ? (_selectedDivision != null && grids.containsKey(_selectedDivision) ? _selectedDivision! : sortedKeys.first)
+        : (_exportTarget != null && grids.containsKey(_exportTarget) ? _exportTarget! : sortedKeys.first);
+    final viewType = view == 'lab' ? 'room' : view; // the server knows class | faculty | room
     ExportOptions? pdfOptions;
     if (format == 'pdf') {
       // Preview + edit heading / class teachers / HOD signature BEFORE the PDF is produced.
       final cfg = provider.scheduleConfig;
       pdfOptions = await showTimetableExportDialog(
         context,
-        grids: Map<String, Map<String, List<String>>>.from(provider.generatedTimetable),
+        grids: grids,
         days: provider.days,
         slots: provider.timeSlots,
-        viewType: 'class',
+        viewType: viewType,
         initialTarget: targetClass,
         allClasses: downloadAll,
         defaults: {
@@ -184,7 +207,7 @@ class _GenerateTimetableScreenState extends State<GenerateTimetableScreen> with 
     }
     if (!mounted) return;
     setState(() => _isExporting = true);
-    final viewTitle = downloadAll ? 'All Classes Master Timetable' : 'Generated Timetable - $targetClass';
+    final viewTitle = downloadAll ? 'All ${_viewNames[view]} Timetables' : '${_viewNames[view]} Timetable - $targetClass';
     final days = provider.days;
     final timeSlots = provider.timeSlots.map((s) => {
       'slot_number': s.lectureNumber,
@@ -194,22 +217,22 @@ class _GenerateTimetableScreenState extends State<GenerateTimetableScreen> with 
       'is_break': s.isBreak,
       'label': s.isBreak ? (s.label.isNotEmpty ? s.label : 'Break') : 'Slot ${s.lectureNumber}'
     }).toList();
-    final Map<String, dynamic>? gridData = provider.generatedTimetable.containsKey(targetClass)
-        ? Map<String, dynamic>.from(provider.generatedTimetable[targetClass]!)
+    final Map<String, dynamic>? gridData = grids.containsKey(targetClass)
+        ? Map<String, dynamic>.from(grids[targetClass]!)
         : null;
-    final Map<String, dynamic>? multiGrid = downloadAll ? Map<String, dynamic>.from(provider.generatedTimetable) : null;
+    final Map<String, dynamic>? multiGrid = downloadAll ? Map<String, dynamic>.from(grids) : null;
 
     try {
       final List<int> bytes = format == 'pdf'
           ? await provider.exportPdf(
               viewTitle: viewTitle,
-              viewType: 'class',
+              viewType: viewType,
               target: downloadAll ? 'ALL' : targetClass,
               days: days,
               timeSlots: timeSlots,
               gridData: downloadAll ? null : gridData,
               allClasses: downloadAll,
-              multiGridData: Map<String, dynamic>.from(provider.generatedTimetable),
+              multiGridData: Map<String, dynamic>.from(grids),
               header: pdfOptions?.header,
               classTeachers: pdfOptions?.classTeachers,
               signatures: pdfOptions?.signatures,
@@ -217,7 +240,7 @@ class _GenerateTimetableScreenState extends State<GenerateTimetableScreen> with 
             )
           : await provider.exportExcel(
               viewTitle: viewTitle,
-              viewType: 'class',
+              viewType: viewType,
               target: downloadAll ? 'ALL' : targetClass,
               days: days,
               timeSlots: timeSlots,
@@ -246,7 +269,7 @@ class _GenerateTimetableScreenState extends State<GenerateTimetableScreen> with 
         if (mounted) {
           ScaffoldMessenger.of(context).showSnackBar(
             SnackBar(
-              content: Text('${downloadAll ? "All classes" : targetClass} ${format.toUpperCase()} downloaded successfully! Check your Downloads folder.'),
+              content: Text('${downloadAll ? "All ${_viewNames[view]!.toLowerCase()} timetables" : targetClass} ${format.toUpperCase()} downloaded successfully! Check your Downloads folder.'),
               backgroundColor: const Color(0xFF10B981),
             ),
           );
@@ -670,11 +693,12 @@ class _GenerateTimetableScreenState extends State<GenerateTimetableScreen> with 
                                 ),
                                 onPressed: selectedClass == null ? null : () => _showFillEmptyDialog(selectedClass),
                               ),
+                              _buildExportViewPicker(generated),
                               ElevatedButton.icon(
                                 icon: _isExporting
                                     ? const SizedBox(width: 14, height: 14, child: CircularProgressIndicator(color: Colors.white, strokeWidth: 2))
                                     : const Icon(Icons.picture_as_pdf, size: 16),
-                                label: const Text('PDF (Class)', style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold)),
+                                label: Text('PDF (${_viewNames[_exportView]})', style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold)),
                                 style: ElevatedButton.styleFrom(
                                   backgroundColor: const Color(0xFFDC2626),
                                   foregroundColor: Colors.white,
@@ -687,7 +711,7 @@ class _GenerateTimetableScreenState extends State<GenerateTimetableScreen> with 
                                 icon: _isExporting
                                     ? const SizedBox(width: 14, height: 14, child: CircularProgressIndicator(color: Colors.white, strokeWidth: 2))
                                     : const Icon(Icons.table_view, size: 16),
-                                label: const Text('Excel (Class)', style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold)),
+                                label: Text('Excel (${_viewNames[_exportView]})', style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold)),
                                 style: ElevatedButton.styleFrom(
                                   backgroundColor: const Color(0xFF059669),
                                   foregroundColor: Colors.white,
@@ -697,7 +721,7 @@ class _GenerateTimetableScreenState extends State<GenerateTimetableScreen> with 
                                 onPressed: _isExporting ? null : () => _downloadTimetable('excel', downloadAll: false),
                               ),
                               PopupMenuButton<String>(
-                                tooltip: 'Download All Classes',
+                                tooltip: 'Download every page of the chosen view',
                                 color: Colors.white,
                                 shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
                                 onSelected: (val) {
@@ -708,23 +732,23 @@ class _GenerateTimetableScreenState extends State<GenerateTimetableScreen> with 
                                   }
                                 },
                                 itemBuilder: (ctx) => [
-                                  const PopupMenuItem(
+                                  PopupMenuItem(
                                     value: 'all_pdf',
                                     child: Row(
                                       children: [
-                                        Icon(Icons.picture_as_pdf, color: Color(0xFFDC2626), size: 18),
-                                        SizedBox(width: 8),
-                                        Text('All Classes (PDF Booklet)', style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold)),
+                                        const Icon(Icons.picture_as_pdf, color: Color(0xFFDC2626), size: 18),
+                                        const SizedBox(width: 8),
+                                        Text('All ${_viewNames[_exportView]} (PDF Booklet)', style: const TextStyle(fontSize: 12, fontWeight: FontWeight.bold)),
                                       ],
                                     ),
                                   ),
-                                  const PopupMenuItem(
+                                  PopupMenuItem(
                                     value: 'all_excel',
                                     child: Row(
                                       children: [
-                                        Icon(Icons.table_view, color: Color(0xFF059669), size: 18),
-                                        SizedBox(width: 8),
-                                        Text('All Classes (Excel Sheets)', style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold)),
+                                        const Icon(Icons.table_view, color: Color(0xFF059669), size: 18),
+                                        const SizedBox(width: 8),
+                                        Text('All ${_viewNames[_exportView]} (Excel Sheets)', style: const TextStyle(fontSize: 12, fontWeight: FontWeight.bold)),
                                       ],
                                     ),
                                   ),
@@ -779,6 +803,55 @@ class _GenerateTimetableScreenState extends State<GenerateTimetableScreen> with 
   }
 
   // ─── PERFECT CUSTOM RESPONSIVE GRID (FITS HORIZONTALLY, SCROLLS VERTICALLY, ZERO OVERFLOW) ───
+
+  // ── Which view to download: Class / Faculty / Lab / Classroom (+ which one) ───────────────────
+  Widget _buildExportViewPicker(Map<String, Map<String, List<String>>> generated) {
+    final views = buildTimetableViews(generated);
+    final targets = _exportView == 'class' ? <String>[] : (views.byKind(_exportView).keys.toList()..sort());
+    final target = targets.contains(_exportTarget) ? _exportTarget : (targets.isNotEmpty ? targets.first : null);
+    Widget box(Widget child) => Container(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 0),
+          decoration: BoxDecoration(
+            color: Colors.white,
+            borderRadius: BorderRadius.circular(8),
+            border: Border.all(color: const Color(0xFFCBD5E1)),
+          ),
+          child: DropdownButtonHideUnderline(child: child),
+        );
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        box(DropdownButton<String>(
+          value: _exportView,
+          dropdownColor: Colors.white,
+          style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: Color(0xFF0F172A)),
+          items: [
+            for (final e in _viewNames.entries)
+              DropdownMenuItem(value: e.key, child: Text('Download: ${e.value} view')),
+          ],
+          onChanged: (v) => setState(() {
+            _exportView = v ?? 'class';
+            _exportTarget = null;
+          }),
+        )),
+        if (targets.isNotEmpty) ...[
+          const SizedBox(width: 6),
+          box(DropdownButton<String>(
+            value: target,
+            dropdownColor: Colors.white,
+            style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: Color(0xFF0F172A)),
+            items: [for (final t in targets) DropdownMenuItem(value: t, child: Text(t))],
+            onChanged: (v) => setState(() => _exportTarget = v),
+          )),
+        ],
+        if (_exportView != 'class' && targets.isEmpty)
+          const Padding(
+            padding: EdgeInsets.only(left: 8),
+            child: Text('none in this timetable', style: TextStyle(fontSize: 11, color: Color(0xFF64748B))),
+          ),
+      ],
+    );
+  }
 
   // ── Calm, specific explanation when a timetable cannot be generated ─────────────────────────
   // The server only lists conflicts it has PROVEN (e.g. the smallest set of locks that cannot be kept together).
