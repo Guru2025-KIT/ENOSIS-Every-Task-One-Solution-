@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import '../../../../core/theme/app_colors.dart';
 import '../../../../core/theme/app_typography.dart';
 import '../../../../core/utils/responsive.dart';
@@ -30,69 +31,106 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
 
   // Year, Semester & Course Selection State
   late bool _hasStartedMapping;
-  String _selectedYear = 'S.Y. B.Tech';
-  String _selectedSemester = 'Semester IV';
-  late KitCourseInfo _selectedCourse;
-  List<KitCourseInfo> _facultyAssignedCourses = kitAimlCourses;
+  String _selectedSemester = '';
+  KitCourseInfo _selectedCourse = const KitCourseInfo(
+      code: '', name: 'No subject selected', year: '', semester: '');
+  List<KitCourseInfo> _facultyAssignedCourses = [];
+  CourseCatalog? _catalog;
+  Map<String, double> _progressByCode = {};
   bool _isLoadingCourses = true;
+  bool _isOpening = false;
+  // Setup (rules) form, validation and manual-entry state
+  Map<String, TextEditingController>? _sc;
+  Map<String, bool> _sOn = {};
+  String? _setupError;
+  int _lastTabIndex = 0;
+  bool _reverting = false;
+  bool _alertOpen = false;
+  int _marksEpoch = 0; // bumps whenever marks change from outside the text boxes
+  final Map<String, String> _surveyErrors = {};
+  final Set<String> _cellErrors = {};
 
+  static const List<String> _romanOrder = [
+    'I', 'II', 'III', 'IV', 'V', 'VI', 'VII', 'VIII'
+  ];
+
+  static int _semesterNo(String sem) {
+    final last = sem.trim().split(' ').last.toUpperCase();
+    final idx = _romanOrder.indexOf(last);
+    if (idx >= 0) return idx + 1;
+    return int.tryParse(last) ?? 99;
+  }
+
+  /// Semesters that really have subjects (from the workload), in order.
   List<String> get _availableSemesters {
-    switch (_selectedYear) {
-      case 'F.Y. B.Tech':
-        return ['Semester I', 'Semester II'];
-      case 'S.Y. B.Tech':
-        return ['Semester III', 'Semester IV'];
-      case 'T.Y. B.Tech':
-        return ['Semester V', 'Semester VI'];
-      case 'Final Year B.Tech':
-        return ['Semester VII', 'Semester VIII'];
-      default:
-        return ['Semester IV'];
-    }
+    final sems = _facultyAssignedCourses.map((c) => c.semester).toSet().toList();
+    sems.sort((a, b) => _semesterNo(a).compareTo(_semesterNo(b)));
+    return sems;
   }
 
-  List<KitCourseInfo> get _availableCourses {
-    final list = _facultyAssignedCourses
-        .where((c) => c.semester == _selectedSemester)
-        .toList();
-    if (list.isEmpty) {
-      return _facultyAssignedCourses;
-    }
-    return list;
+  List<KitCourseInfo> get _availableCourses => _facultyAssignedCourses
+      .where((c) => c.semester == _selectedSemester)
+      .toList();
+
+  String get _departmentLine {
+    final d = _repository.master.department.trim();
+    return d.isNotEmpty ? d : _repository.defaultDepartment.trim();
   }
 
-  void _onYearChanged(String newYear) {
+  /// Picks a subject on the course-selection page (nothing is opened yet).
+  void _onPortalSemester(String sem) {
     setState(() {
-      _selectedYear = newYear;
-      final sems = _availableSemesters;
-      _selectedSemester = sems.first;
-      final courses = _availableCourses;
-      if (courses.isNotEmpty) {
-        _selectedCourse = courses.first;
-        _repository.selectCourse(_selectedCourse);
+      _selectedSemester = sem;
+      if (_selectedCourse.semester != sem) {
+        final list = _availableCourses;
+        _selectedCourse = list.isNotEmpty
+            ? list.first
+            : const KitCourseInfo(
+                code: '', name: 'No subject selected', year: '', semester: '');
       }
-      _recalculate();
     });
+  }
+
+  void _onPortalCourse(KitCourseInfo c) => setState(() => _selectedCourse = c);
+
+  /// Opens [course]: saves the previous one, loads what was saved earlier for this one.
+  Future<void> _switchToCourse(KitCourseInfo course) async {
+    setState(() {
+      _selectedCourse = course;
+      _selectedSemester = course.semester;
+      _repository.selectCourse(course);
+      _refreshReport();
+    });
+    _sc = null;
+    _surveyErrors.clear();
+    _cellErrors.clear();
+    final loaded = await _repository.loadSaved();
+    if (!mounted) return;
+    _sc = null;
+    _marksEpoch++;
+    if (loaded) {
+      setState(_refreshReport);
+      _toast('Opened your saved work for ${course.code}.');
+    }
+    _loadProgress();
   }
 
   void _onSemesterChanged(String newSem) {
-    setState(() {
-      _selectedSemester = newSem;
-      final courses = _availableCourses;
-      if (courses.isNotEmpty) {
-        _selectedCourse = courses.first;
-        _repository.selectCourse(_selectedCourse);
-      }
-      _recalculate();
-    });
+    final list =
+        _facultyAssignedCourses.where((c) => c.semester == newSem).toList();
+    if (list.isEmpty) return;
+    _switchToCourse(list.first);
   }
 
-  void _onCourseChanged(KitCourseInfo newCourse) {
-    setState(() {
-      _selectedCourse = newCourse;
-      _repository.selectCourse(_selectedCourse);
-      _recalculate();
-    });
+  void _onCourseChanged(KitCourseInfo newCourse) => _switchToCourse(newCourse);
+
+  void _toast(String msg, {bool error = false}) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+      content: Text(msg),
+      backgroundColor: error ? AppColors.error : AppColors.success,
+      behavior: SnackBarBehavior.floating,
+    ));
   }
 
   static const List<String> _stepNames = [
@@ -115,50 +153,99 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
   @override
   void initState() {
     super.initState();
-    _hasStartedMapping = widget.initialMappingStarted;
     _tabController = TabController(length: 8, vsync: this);
-    _tabController.addListener(() {
-      if (mounted) setState(() {});
-    });
+    _tabController.addListener(_onTabChanged);
     _repository.ensureInitialized();
-    _selectedCourse = kitAimlCourses.firstWhere(
-      (c) => c.code == 'UAMPC0403',
-      orElse: () => kitAimlCourses.first,
-    );
-    _repository.selectCourse(_selectedCourse);
-    _recalculate();
-    _loadAssignedCourses();
+    final active = _repository.activeCourse;
+    _hasStartedMapping = widget.initialMappingStarted && active != null;
+    if (active != null) {
+      _selectedCourse = active;
+      _selectedSemester = active.semester;
+    }
+    _cachedReport = _repository.calculateLocalReport();
+    _loadCatalog();
   }
 
-  Future<void> _loadAssignedCourses() async {
-    try {
-      final assigned = await _repository.fetchAssignedCourses();
-      if (mounted && assigned.isNotEmpty) {
-        setState(() {
-          _facultyAssignedCourses = assigned;
-          _selectedCourse = assigned.first;
-          _selectedYear = _selectedCourse.year;
-          _selectedSemester = _selectedCourse.semester;
-          _isLoadingCourses = false;
-          _repository.selectCourse(_selectedCourse);
-          _recalculate();
-        });
-      }
-    } catch (_) {
-      if (mounted) setState(() => _isLoadingCourses = false);
+  void _resetTabs() {
+    _reverting = true;
+    _lastTabIndex = 0;
+    if (_tabController.index != 0) _tabController.index = 0;
+    WidgetsBinding.instance.addPostFrameCallback((_) => _reverting = false);
+  }
+
+  void _onTabChanged() {
+    if (!mounted) return;
+    if (_reverting) {
+      setState(() {});
+      return;
     }
+    final idx = _tabController.index;
+    if (idx > _lastTabIndex && _hasStartedMapping && _repository.setupLocked) {
+      for (int step = _lastTabIndex; step < idx; step++) {
+        final problem = _stepProblem(step);
+        if (problem != null) {
+          _reverting = true;
+          _tabController.index = step;
+          _lastTabIndex = step;
+          WidgetsBinding.instance
+              .addPostFrameCallback((_) => _reverting = false);
+          setState(() {});
+          _showAlert(problem.$1, problem.$2);
+          return;
+        }
+      }
+    }
+    _lastTabIndex = idx;
+    setState(() {});
+  }
+
+  Future<void> _loadCatalog() async {
+    final catalog = await _repository.fetchCourseCatalog();
+    if (!mounted) return;
+    setState(() {
+      _catalog = catalog;
+      _facultyAssignedCourses = catalog.courses;
+      _isLoadingCourses = false;
+      final sems = _availableSemesters;
+      if (!sems.contains(_selectedSemester)) {
+        _selectedSemester = sems.isNotEmpty ? sems.first : '';
+      }
+      if (_selectedCourse.code.isEmpty) {
+        final list = _availableCourses;
+        if (list.isNotEmpty) _selectedCourse = list.first;
+      }
+    });
+    _loadProgress();
+  }
+
+  Future<void> _loadProgress() async {
+    final list = await _repository.fetchCourseProgress();
+    if (!mounted) return;
+    setState(() {
+      _progressByCode = {for (final p in list) p.courseCode: p.progress};
+    });
   }
 
   @override
   void dispose() {
+    _repository.saveNow(); // flush anything not yet saved
+    _tabController.removeListener(_onTabChanged);
     _tabController.dispose();
     super.dispose();
   }
 
-  void _recalculate() {
+  /// Recalculate the report only (nothing changed that needs saving).
+  void _refreshReport() {
     setState(() {
+      _repository.syncRosterWithExams();
       _cachedReport = _repository.calculateLocalReport();
     });
+  }
+
+  /// Recalculate after the faculty changed something, and save it.
+  void _recalculate() {
+    _refreshReport();
+    _repository.scheduleSave();
   }
 
   void _resetToSample() {
@@ -200,123 +287,127 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
 
   // ─── FILE PICKER & EXTRACTION HANDLERS ──────────────────────────────────────
 
+  Future<void> _showUploadErrors(String fileName, List<String> problems) {
+    return showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Row(children: [
+          Icon(Icons.error_outline, color: AppColors.error),
+          SizedBox(width: 8),
+          Expanded(child: Text('This file cannot be used')),
+        ]),
+        content: SizedBox(
+          width: 460,
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(fileName,
+                    style: const TextStyle(
+                        fontWeight: FontWeight.w600,
+                        color: AppColors.textSecondary,
+                        fontSize: 12)),
+                const SizedBox(height: 10),
+                for (final p in problems)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 6),
+                    child: Row(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        const Text('• '),
+                        Expanded(child: Text(p)),
+                      ],
+                    ),
+                  ),
+                const SizedBox(height: 8),
+                const Text(
+                    'Nothing was imported. Fix the file (or download the template from this page) and upload again.',
+                    style: TextStyle(
+                        fontSize: 12.5, color: AppColors.textSecondary)),
+              ],
+            ),
+          ),
+        ),
+        actions: [
+          ElevatedButton(
+              onPressed: () => Navigator.pop(ctx), child: const Text('OK')),
+        ],
+      ),
+    );
+  }
+
   Future<void> _handleUploadIseMarks(IseExamData exam) async {
+    if (_repository.roster.isEmpty) {
+      await _showAlert('Add students first',
+          'Add the students in Roll Call before uploading marks, so the marks can be matched to roll numbers.');
+      return;
+    }
     setState(() => _isProcessing = true);
     try {
       final result = await CopoSpreadsheetService.pickAndParseMarksSheet();
-      if (result == null || result.rows.isEmpty) {
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(
-                content: Text('No spreadsheet selected or file was empty.')),
-          );
-        }
+      if (result == null) return; // cancelled
+      final problems = CopoSpreadsheetService.checkSingleMarks(
+          result, _repository.roster, exam.maxMarks, _examLabel(exam.examType));
+      if (problems.isNotEmpty) {
+        if (mounted) await _showUploadErrors(result.fileName, problems);
         return;
       }
-
       int matched = 0;
       for (final parsed in result.rows) {
-        final existingIdx = exam.scores.indexWhere(
-          (s) =>
-              s.rollNo.trim().toLowerCase() ==
-              parsed.rollNo.trim().toLowerCase(),
-        );
-
-        if (existingIdx != -1) {
-          exam.scores[existingIdx].marks = parsed.singleMark;
-          matched++;
-        } else {
-          // Add new student score if not already present
-          exam.scores.add(
-              StudentIseScore(rollNo: parsed.rollNo, marks: parsed.singleMark));
+        final idx = exam.scores.indexWhere((s) =>
+            s.rollNo.trim().toLowerCase() == parsed.rollNo.trim().toLowerCase());
+        if (idx != -1) {
+          exam.scores[idx].marks = parsed.singleMark;
           matched++;
         }
       }
-
+      _cellErrors.removeWhere((k) => k.startsWith('${exam.examType}|'));
+      _marksEpoch++;
       _recalculate();
-
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(
-                'Successfully extracted marks for $matched students from ${result.fileName}!'),
-            backgroundColor: AppColors.success,
-            behavior: SnackBarBehavior.floating,
-          ),
-        );
-      }
+      final blanks = exam.scores.where((s) => s.marks == null).length;
+      _toast(blanks == 0
+          ? 'Marks of $matched students added to ${_examLabel(exam.examType)}.'
+          : 'Marks of $matched students added. $blanks student(s) have no marks yet (treated as absent).');
     } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-              content: Text('Extraction error: $e'),
-              backgroundColor: AppColors.error),
-        );
-      }
+      _toast('Could not read the file: $e', error: true);
     } finally {
       if (mounted) setState(() => _isProcessing = false);
     }
   }
 
   Future<void> _handleUploadQuestionWiseMarks(QuestionWiseExamData exam) async {
+    if (_repository.roster.isEmpty) {
+      await _showAlert('Add students first',
+          'Add the students in Roll Call before uploading marks, so the marks can be matched to roll numbers.');
+      return;
+    }
     setState(() => _isProcessing = true);
     try {
       final result = await CopoSpreadsheetService.pickAndParseMarksSheet();
-      if (result == null || result.rows.isEmpty) {
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(
-                content: Text('No spreadsheet selected or file was empty.')),
-          );
-        }
+      if (result == null) return;
+      final problems = CopoSpreadsheetService.checkQuestionMarks(
+          result, exam.questions, _repository.roster, _examLabel(exam.examType));
+      if (problems.isNotEmpty) {
+        if (mounted) await _showUploadErrors(result.fileName, problems);
         return;
       }
-
       int matched = 0;
       for (final parsed in result.rows) {
-        final existingIdx = exam.studentScores.indexWhere(
-          (s) =>
-              s.rollNo.trim().toLowerCase() ==
-              parsed.rollNo.trim().toLowerCase(),
-        );
-
-        if (existingIdx != -1) {
-          for (final q in exam.questions) {
-            if (parsed.questionMarks.containsKey(q.questionId)) {
-              exam.studentScores[existingIdx].scores[q.questionId] =
-                  parsed.questionMarks[q.questionId];
-            }
+        final sc = _scoreFor(exam, parsed.rollNo);
+        for (final q in exam.questions) {
+          if (parsed.questionMarks.containsKey(q.questionId)) {
+            sc.scores[q.questionId] = parsed.questionMarks[q.questionId];
           }
-          matched++;
-        } else {
-          exam.studentScores.add(StudentQuestionScore(
-            rollNo: parsed.rollNo,
-            scores: parsed.questionMarks,
-          ));
-          matched++;
         }
+        matched++;
       }
-
+      _cellErrors.removeWhere((k) => k.startsWith('${exam.examType}|'));
+      _marksEpoch++;
       _recalculate();
-
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(
-                'Extracted question marks for $matched students from ${result.fileName}!'),
-            backgroundColor: AppColors.success,
-            behavior: SnackBarBehavior.floating,
-          ),
-        );
-      }
+      _toast('Question marks of $matched students added to ${_examLabel(exam.examType)}.');
     } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-              content: Text('Extraction error: $e'),
-              backgroundColor: AppColors.error),
-        );
-      }
+      _toast('Could not read the file: $e', error: true);
     } finally {
       if (mounted) setState(() => _isProcessing = false);
     }
@@ -326,533 +417,380 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
     setState(() => _isProcessing = true);
     try {
       final result = await CopoSpreadsheetService.pickAndParseMarksSheet();
-      if (result == null || result.rows.isEmpty) return;
-
-      final List<StudentRosterItem> newRoster = [];
+      if (result == null) return;
+      final problems = CopoSpreadsheetService.checkRoster(result);
+      if (problems.isNotEmpty) {
+        if (mounted) await _showUploadErrors(result.fileName, problems);
+        return;
+      }
+      final newRoster = <StudentRosterItem>[];
       for (int i = 0; i < result.rows.length; i++) {
         final row = result.rows[i];
         newRoster.add(StudentRosterItem(
           srNo: i + 1,
           rollNo: row.rollNo,
-          name: row.name.isNotEmpty ? row.name : 'Student ${row.rollNo}',
-          prn: 'PRN${row.rollNo}',
+          name: row.name,
+          prn: row.prn,
         ));
       }
-
       setState(() {
         _repository.roster = newRoster;
+        _marksEpoch++;
         _recalculate();
       });
-
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content:
-                Text('Imported ${newRoster.length} students into Roll Call!'),
-            backgroundColor: AppColors.success,
-            behavior: SnackBarBehavior.floating,
-          ),
-        );
-      }
+      _toast('Imported ${newRoster.length} students into Roll Call.');
     } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-              content: Text('Roster import error: $e'),
-              backgroundColor: AppColors.error),
-        );
-      }
+      _toast('Roster import error: $e', error: true);
     } finally {
       if (mounted) setState(() => _isProcessing = false);
     }
   }
 
+  // ─── VALIDATION: what must be done before the next step ─────────────────────
+
+  static String _examLabel(String e) =>
+      e == 'ISE1' ? 'ISE 1' : (e == 'ISE2' ? 'ISE 2' : e);
+
+  Future<void> _showAlert(String title, String message) async {
+    if (!mounted || _alertOpen) return;
+    _alertOpen = true;
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Row(children: [
+          const Icon(Icons.warning_amber_rounded, color: AppColors.warning),
+          const SizedBox(width: 8),
+          Expanded(child: Text(title)),
+        ]),
+        content: SizedBox(width: 420, child: Text(message)),
+        actions: [
+          ElevatedButton(
+              onPressed: () => Navigator.pop(ctx), child: const Text('OK')),
+        ],
+      ),
+    );
+    _alertOpen = false;
+  }
+
+  /// Returns (title, message) when [step] is not complete, otherwise null.
+  (String, String)? _stepProblem(int step) {
+    final r = _repository;
+    switch (step) {
+      case 0:
+        if (!r.matrix.any((row) => row.any((v) => v > 0))) {
+          return (
+            'Fill the CO-PO matrix',
+            'Enter at least one CO-PO/PSO correlation (1, 2 or 3) before moving on.'
+          );
+        }
+        return null;
+      case 1:
+        if (r.roster.isEmpty) {
+          return (
+            'Add the students',
+            'Add the students of this class in Roll Call (type them or upload the list) before entering marks.'
+          );
+        }
+        return null;
+      case 2:
+        return _iseProblem(r.ise1);
+      case 3:
+        return _questionProblem(r.mse);
+      case 4:
+        return _iseProblem(r.ise2);
+      case 5:
+        return _questionProblem(r.ese);
+      case 6:
+        return _surveyProblem();
+    }
+    return null;
+  }
+
+  (String, String)? _iseProblem(IseExamData e) {
+    final r = _repository;
+    if (!r.isExamConducted(e.examType)) return null;
+    final label = _examLabel(e.examType);
+    if (e.mappedCos.isEmpty) {
+      return (
+        'Map the CO',
+        'Map the CO: choose which Course Outcome(s) $label tests before you continue.'
+      );
+    }
+    if (_cellErrors.any((k) => k.startsWith('${e.examType}|'))) {
+      return (
+        'Check the marks',
+        'Some marks of $label are not valid (marked in red). Correct them first.'
+      );
+    }
+    if (!e.scores.any((s) => s.marks != null)) {
+      return (
+        'Marks of $label are missing',
+        'No marks have been added for $label. Type the marks next to each student or upload the sheet.\n\nIf $label was not conducted, open Rules and use "Reset setup" to switch it off.'
+      );
+    }
+    return null;
+  }
+
+  (String, String)? _questionProblem(QuestionWiseExamData e) {
+    final r = _repository;
+    if (!r.isExamConducted(e.examType)) return null;
+    final label = _examLabel(e.examType);
+    if (e.questions.isEmpty) {
+      return ('Add questions', 'Add the questions of $label and map each one to a CO.');
+    }
+    final unmapped =
+        e.questions.where((q) => q.coTag.isEmpty).map((q) => q.questionId).toList();
+    if (unmapped.isNotEmpty) {
+      return (
+        'Map the CO',
+        'Map the CO for ${unmapped.join(', ')} of $label before you continue. Every question must belong to a Course Outcome.'
+      );
+    }
+    if (_cellErrors.any((k) => k.startsWith('${e.examType}|'))) {
+      return (
+        'Check the marks',
+        'Some marks of $label are not valid (marked in red). Correct them first.'
+      );
+    }
+    final noMarks = e.questions.where((q) {
+      return !e.studentScores
+          .any((s) => s.scores[q.questionId] != null);
+    }).map((q) => q.questionId).toList();
+    if (noMarks.length == e.questions.length) {
+      return (
+        'Marks of $label are missing',
+        'No marks have been added for $label. Type the marks next to each student or upload the sheet.\n\nIf $label was not conducted, open Rules and use "Reset setup" to switch it off.'
+      );
+    }
+    if (noMarks.isNotEmpty) {
+      return (
+        'Marks missing for ${noMarks.join(', ')}',
+        'No student has marks for ${noMarks.join(', ')} in $label. Add the marks, or remove the question if it was not asked.'
+      );
+    }
+    return null;
+  }
+
+  (String, String)? _surveyProblem() {
+    final r = _repository;
+    if (r.config.indirectWeightPercent <= 0) return null;
+    if (_surveyErrors.isNotEmpty) {
+      return (
+        'Check the survey numbers',
+        'Some survey numbers (in red) are more than the number of students. Correct them first.'
+      );
+    }
+    final empty = r.surveyResponses
+        .where((x) => x.stronglyAgree3 + x.agree2 + x.neutral1 == 0)
+        .map((x) => x.coId)
+        .toList();
+    if (empty.isNotEmpty) {
+      return (
+        'Exit survey is incomplete',
+        'Enter the exit-survey numbers for ${empty.join(', ')}.\n\nIf you did not take a survey, open Rules and use "Reset setup" to set the Indirect weight to 0%.'
+      );
+    }
+    return null;
+  }
+
   // ─── FACULTY COURSE SELECTION PORTAL (STEP 1: YEAR -> STEP 2: SEMESTER -> STEP 3: COURSE) ───
 
   Widget _buildCourseSelectionPortal() {
-    final availableCourses = _availableCourses;
-    final availableSemesters = _availableSemesters;
+    final semesters = _availableSemesters;
+    final courses = _availableCourses;
+    final catalog = _catalog;
+    final dept = _repository.defaultDepartment.trim();
     final isMobile = Responsive.isMobile(context);
 
     return Scaffold(
       backgroundColor: AppColors.background,
       appBar: AppBar(
-        title: Row(
+        backgroundColor: AppColors.primary,
+        foregroundColor: Colors.white,
+        elevation: 1,
+        title: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Container(
-              padding: const EdgeInsets.all(6),
-              decoration: BoxDecoration(
-                color: AppColors.secondary,
-                borderRadius: BorderRadius.circular(8),
-              ),
-              child: const Icon(Icons.school, color: Colors.white, size: 20),
-            ),
-            const SizedBox(width: 12),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    "KIT's College of Engineering (Autonomous), Kolhapur",
-                    style: AppTypography.h3.copyWith(
-                      color: Colors.white,
-                      fontWeight: FontWeight.bold,
-                      fontSize: 15,
-                    ),
-                    overflow: TextOverflow.ellipsis,
-                  ),
-                  Text(
-                    'Dept of CSE (Artificial Intelligence & Machine Learning) · NEP Syllabus Framework',
-                    style: AppTypography.caption.copyWith(
+            Text('CO-PO Attainment',
+                style: AppTypography.h3.copyWith(
+                    color: Colors.white,
+                    fontWeight: FontWeight.bold,
+                    fontSize: 16)),
+            if (dept.isNotEmpty)
+              Text(dept,
+                  style: AppTypography.caption.copyWith(
                       color: Colors.white.withValues(alpha: 0.85),
-                      fontSize: 11.5,
-                    ),
-                    overflow: TextOverflow.ellipsis,
-                  ),
-                ],
-              ),
-            ),
+                      fontSize: 11.5),
+                  overflow: TextOverflow.ellipsis),
           ],
         ),
-        backgroundColor: AppColors.primary,
-        elevation: 1,
         actions: [
           TextButton.icon(
             style: TextButton.styleFrom(foregroundColor: Colors.white),
-            icon: const Icon(Icons.playlist_add_check, size: 18),
-            label: const Text('Load Demo Roster'),
-            onPressed: _resetToSample,
+            icon: const Icon(Icons.add, size: 18),
+            label: Text(isMobile ? 'Add' : 'Add subject'),
+            onPressed: _showAddSubjectDialog,
           ),
-          const SizedBox(width: 12),
+          IconButton(
+            tooltip: 'Reload subjects from the workload',
+            icon: const Icon(Icons.refresh, size: 20),
+            onPressed: () {
+              setState(() => _isLoadingCourses = true);
+              _loadCatalog();
+            },
+          ),
+          PopupMenuButton<String>(
+            tooltip: 'More',
+            icon: const Icon(Icons.more_vert, size: 20),
+            onSelected: (v) {
+              if (v == 'demo') {
+                _resetToSample();
+                setState(() {
+                  _selectedCourse = const KitCourseInfo(
+                      code: 'CS201',
+                      name: 'Data Structures & Algorithms (demo)',
+                      year: 'S.Y. B.Tech',
+                      semester: 'Semester IV');
+                  _hasStartedMapping = true;
+                });
+              }
+            },
+            itemBuilder: (_) => const [
+              PopupMenuItem(
+                  value: 'demo', child: Text('Try with demo marks (not saved)')),
+            ],
+          ),
+          const SizedBox(width: 4),
         ],
       ),
       body: SafeArea(
-        child: SingleChildScrollView(
-          padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 24),
-          child: Center(
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 1120),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  // Hero Header
-                  _buildSelectionFlowHero(),
-                  const SizedBox(height: 24),
-
-                  // Step 1: Year Selection
-                  _buildYearSelectionStep(isMobile),
-                  const SizedBox(height: 24),
-
-                  // Step 2: Semester Selection
-                  _buildSemesterSelectionStep(availableSemesters),
-                  const SizedBox(height: 24),
-
-                  // Step 3: Course Selection
-                  _buildCourseSelectionStep(availableCourses, isMobile),
-                  const SizedBox(height: 28),
-
-                  // Selected Course Card & Start Action
-                  _buildStartMappingCard(),
-                  const SizedBox(height: 40),
-                ],
-              ),
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-
-  Widget _buildSelectionFlowHero() {
-    return Container(
-      width: double.infinity,
-      padding: const EdgeInsets.all(22),
-      decoration: BoxDecoration(
-        gradient: const LinearGradient(
-          colors: [Color(0xFF0F1F44), Color(0xFF1E3A6E)],
-          begin: Alignment.topLeft,
-          end: Alignment.bottomRight,
-        ),
-        borderRadius: BorderRadius.circular(16),
-        boxShadow: [
-          BoxShadow(
-            color: const Color(0xFF0F1F44).withValues(alpha: 0.2),
-            blurRadius: 12,
-            offset: const Offset(0, 4),
-          ),
-        ],
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            children: [
-              Container(
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-                decoration: BoxDecoration(
-                  color: AppColors.secondary,
-                  borderRadius: BorderRadius.circular(20),
-                ),
-                child: const Text(
-                  'FACULTY OBE WORKFLOW',
-                  style: TextStyle(
-                    color: Colors.white,
-                    fontWeight: FontWeight.w800,
-                    fontSize: 10.5,
-                    letterSpacing: 0.6,
-                  ),
-                ),
-              ),
-              const SizedBox(width: 12),
-              Text(
-                'NEP 2020 Framework',
-                style: TextStyle(
-                  color: Colors.white.withValues(alpha: 0.85),
-                  fontSize: 12,
-                  fontWeight: FontWeight.w500,
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 12),
-          const Text(
-            'Select Year and Course to Begin CO-PO Mapping',
-            style: TextStyle(
-              color: Colors.white,
-              fontSize: 22,
-              fontWeight: FontWeight.bold,
-            ),
-          ),
-          const SizedBox(height: 6),
-          Text(
-            'Select your Academic Year, corresponding Semester, and Course from the autonomous KITCoEK CSE (AIML) syllabus. Once confirmed, the system launches the 5×14 correlation matrix, roll call, and attainment engine.',
-            style: TextStyle(
-              color: Colors.white.withValues(alpha: 0.85),
-              fontSize: 13.5,
-              height: 1.4,
-            ),
-          ),
-          const SizedBox(height: 16),
-          // Flow breadcrumb pills
-          Wrap(
-            spacing: 8,
-            runSpacing: 8,
-            crossAxisAlignment: WrapCrossAlignment.center,
-            children: [
-              _buildWorkflowStepBadge('1', 'Year: $_selectedYear', true),
-              const Icon(Icons.chevron_right, color: Colors.white60, size: 18),
-              _buildWorkflowStepBadge(
-                  '2', 'Semester: $_selectedSemester', true),
-              const Icon(Icons.chevron_right, color: Colors.white60, size: 18),
-              _buildWorkflowStepBadge(
-                  '3', 'Course: ${_selectedCourse.code}', true),
-            ],
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildWorkflowStepBadge(String num, String text, bool active) {
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-      decoration: BoxDecoration(
-        color: Colors.white.withValues(alpha: 0.15),
-        borderRadius: BorderRadius.circular(8),
-        border: Border.all(color: Colors.white.withValues(alpha: 0.3)),
-      ),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          CircleAvatar(
-            radius: 9,
-            backgroundColor: AppColors.secondary,
-            child: Text(
-              num,
-              style: const TextStyle(
-                  color: Colors.white,
-                  fontSize: 10,
-                  fontWeight: FontWeight.bold),
-            ),
-          ),
-          const SizedBox(width: 6),
-          Text(
-            text,
-            style: const TextStyle(
-                color: Colors.white, fontSize: 12, fontWeight: FontWeight.w600),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildYearSelectionStep(bool isMobile) {
-    final years = [
-      (
-        'F.Y. B.Tech',
-        'First Year',
-        'Circuit Branches Foundation',
-        'Sem I · Sem II',
-        Icons.filter_1_rounded,
-      ),
-      (
-        'S.Y. B.Tech',
-        'Second Year',
-        'AIML Core Fundamentals',
-        'Sem III · Sem IV',
-        Icons.filter_2_rounded,
-      ),
-      (
-        'T.Y. B.Tech',
-        'Third Year',
-        'Advanced ML, Vision & NLP',
-        'Sem V · Sem VI',
-        Icons.filter_3_rounded,
-      ),
-      (
-        'Final Year B.Tech',
-        'Fourth Year',
-        'GenAI, IoT & Industry Capstone',
-        'Sem VII · Sem VIII',
-        Icons.filter_4_rounded,
-      ),
-    ];
-
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Row(
-          children: [
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-              decoration: BoxDecoration(
-                color: AppColors.primary,
-                borderRadius: BorderRadius.circular(6),
-              ),
-              child: const Text('STEP 1',
-                  style: TextStyle(
-                      color: Colors.white,
-                      fontWeight: FontWeight.bold,
-                      fontSize: 11)),
-            ),
-            const SizedBox(width: 10),
-            const Text(
-              'Select Academic Year',
-              style: TextStyle(
-                  fontSize: 16,
-                  fontWeight: FontWeight.bold,
-                  color: AppColors.textPrimary),
-            ),
-            const SizedBox(width: 8),
-            const Text('(Mandatory)',
-                style: TextStyle(
-                    color: AppColors.secondary,
-                    fontSize: 12,
-                    fontWeight: FontWeight.bold)),
-          ],
-        ),
-        const SizedBox(height: 12),
-        LayoutBuilder(
-          builder: (context, constraints) {
-            final cardWidth = constraints.maxWidth > 800
-                ? (constraints.maxWidth - 36) / 4
-                : (constraints.maxWidth - 12) / 2;
-
-            return Wrap(
-              spacing: 12,
-              runSpacing: 12,
-              children: years.map((y) {
-                final isSelected = _selectedYear == y.$1;
-                return SizedBox(
-                  width: cardWidth,
-                  child: InkWell(
-                    onTap: () => _onYearChanged(y.$1),
-                    borderRadius: BorderRadius.circular(12),
-                    child: AnimatedContainer(
-                      duration: const Duration(milliseconds: 200),
-                      padding: const EdgeInsets.all(16),
-                      decoration: BoxDecoration(
-                        color: isSelected
-                            ? AppColors.primary.withValues(alpha: 0.05)
-                            : AppColors.surface,
-                        borderRadius: BorderRadius.circular(12),
-                        border: Border.all(
-                          color:
-                              isSelected ? AppColors.primary : AppColors.border,
-                          width: isSelected ? 2 : 1,
+        child: _isLoadingCourses
+            ? const Center(child: CircularProgressIndicator())
+            : SingleChildScrollView(
+                padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 24),
+                child: Center(
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: 1000),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text('Choose a subject',
+                            style: AppTypography.h2
+                                .copyWith(fontWeight: FontWeight.bold)),
+                        const SizedBox(height: 6),
+                        Text(
+                          catalog != null && catalog.isAdmin
+                              ? 'All subjects in the workload, grouped by semester.'
+                              : 'Your subjects from the workload sheet, grouped by semester. Your work is saved automatically and opens again where you left it.',
+                          style: AppTypography.bodySecondary,
                         ),
-                        boxShadow: [
-                          if (isSelected)
-                            BoxShadow(
-                              color: AppColors.primary.withValues(alpha: 0.12),
-                              blurRadius: 10,
-                              offset: const Offset(0, 4),
-                            )
-                          else
-                            BoxShadow(
-                              color: Colors.black.withValues(alpha: 0.02),
-                              blurRadius: 4,
-                              offset: const Offset(0, 2),
-                            ),
+                        const SizedBox(height: 16),
+                        if (catalog != null && catalog.offline)
+                          _buildNotice(
+                            icon: Icons.cloud_off_outlined,
+                            text:
+                                'Could not reach the server, so this is the built-in subject list and nothing can be saved right now. Check your connection and press reload.',
+                          ),
+                        if (courses.isEmpty && semesters.isEmpty)
+                          _buildEmptyCourses()
+                        else ...[
+                          _buildSemesterChips(semesters),
+                          const SizedBox(height: 20),
+                          _buildSubjectCards(courses),
+                          const SizedBox(height: 24),
+                          _buildStartMappingCard(),
                         ],
-                      ),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Row(
-                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                            children: [
-                              Container(
-                                padding: const EdgeInsets.all(8),
-                                decoration: BoxDecoration(
-                                  color: isSelected
-                                      ? AppColors.primary
-                                      : AppColors.surfaceVariant,
-                                  borderRadius: BorderRadius.circular(8),
-                                ),
-                                child: Icon(
-                                  y.$5,
-                                  color: isSelected
-                                      ? Colors.white
-                                      : AppColors.primary,
-                                  size: 20,
-                                ),
-                              ),
-                              if (isSelected)
-                                Container(
-                                  padding: const EdgeInsets.symmetric(
-                                      horizontal: 7, vertical: 2),
-                                  decoration: BoxDecoration(
-                                    color: AppColors.primary,
-                                    borderRadius: BorderRadius.circular(10),
-                                  ),
-                                  child: const Row(
-                                    mainAxisSize: MainAxisSize.min,
-                                    children: [
-                                      Icon(Icons.check,
-                                          color: Colors.white, size: 12),
-                                      SizedBox(width: 3),
-                                      Text('Active',
-                                          style: TextStyle(
-                                              color: Colors.white,
-                                              fontSize: 10,
-                                              fontWeight: FontWeight.bold)),
-                                    ],
-                                  ),
-                                ),
-                            ],
-                          ),
-                          const SizedBox(height: 12),
-                          Text(
-                            y.$1,
-                            style: TextStyle(
-                              fontWeight: FontWeight.bold,
-                              fontSize: 15,
-                              color: isSelected
-                                  ? AppColors.primary
-                                  : AppColors.textPrimary,
-                            ),
-                          ),
-                          const SizedBox(height: 2),
-                          Text(
-                            y.$3,
-                            style: const TextStyle(
-                                fontSize: 11.5, color: AppColors.textSecondary),
-                            maxLines: 2,
-                            overflow: TextOverflow.ellipsis,
-                          ),
-                          const SizedBox(height: 10),
-                          Container(
-                            padding: const EdgeInsets.symmetric(
-                                horizontal: 6, vertical: 2),
-                            decoration: BoxDecoration(
-                              color: AppColors.surfaceVariant,
-                              borderRadius: BorderRadius.circular(4),
-                            ),
-                            child: Text(
-                              y.$4,
-                              style: const TextStyle(
-                                  fontSize: 10.5,
-                                  fontWeight: FontWeight.w600,
-                                  color: AppColors.textPrimary),
-                            ),
-                          ),
-                        ],
-                      ),
+                        const SizedBox(height: 40),
+                      ],
                     ),
                   ),
-                );
-              }).toList(),
-            );
-          },
-        ),
-        const SizedBox(height: 12),
-        Container(
-          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-          decoration: BoxDecoration(
-            color: AppColors.primarySoft,
-            borderRadius: BorderRadius.circular(8),
-            border: Border.all(color: AppColors.primary.withValues(alpha: 0.2)),
-          ),
-          child: Row(
-            children: [
-              const Icon(Icons.check_circle,
-                  color: AppColors.primary, size: 16),
-              const SizedBox(width: 8),
-              Expanded(
-                child: Text(
-                  'Year Selected: $_selectedYear · Next: Choose Semester in Step 2 below',
-                  style: const TextStyle(
-                      fontWeight: FontWeight.w600,
-                      fontSize: 12,
-                      color: AppColors.primary),
                 ),
               ),
-            ],
-          ),
-        ),
-      ],
+      ),
     );
   }
 
-  Widget _buildSemesterSelectionStep(List<String> semesters) {
+  Widget _buildNotice({required IconData icon, required String text}) {
+    return Container(
+      width: double.infinity,
+      margin: const EdgeInsets.only(bottom: 16),
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: AppColors.warningLight,
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(color: AppColors.warning.withValues(alpha: 0.5)),
+      ),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Icon(icon, size: 18, color: AppColors.textSecondary),
+          const SizedBox(width: 10),
+          Expanded(
+              child: Text(text,
+                  style: const TextStyle(
+                      fontSize: 12.5, color: AppColors.textPrimary))),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildEmptyCourses() {
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(28),
+      decoration: BoxDecoration(
+        color: AppColors.surface,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: AppColors.border),
+      ),
+      child: Column(
+        children: [
+          const Icon(Icons.menu_book_outlined,
+              size: 40, color: AppColors.textTertiary),
+          const SizedBox(height: 12),
+          Text('No subjects in your workload yet',
+              style: AppTypography.h3.copyWith(fontWeight: FontWeight.bold)),
+          const SizedBox(height: 6),
+          const Text(
+            'Subjects appear here once the workload sheet is uploaded and assigned to you. You can also add a subject yourself and start right away.',
+            textAlign: TextAlign.center,
+            style: TextStyle(color: AppColors.textSecondary, fontSize: 13),
+          ),
+          const SizedBox(height: 16),
+          ElevatedButton.icon(
+            style: ElevatedButton.styleFrom(
+                backgroundColor: AppColors.secondary,
+                foregroundColor: Colors.white),
+            icon: const Icon(Icons.add, size: 18),
+            label: const Text('Add a subject'),
+            onPressed: _showAddSubjectDialog,
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildSemesterChips(List<String> semesters) {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Row(
-          children: [
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-              decoration: BoxDecoration(
-                color: AppColors.primary,
-                borderRadius: BorderRadius.circular(6),
-              ),
-              child: const Text('STEP 2',
-                  style: TextStyle(
-                      color: Colors.white,
-                      fontWeight: FontWeight.bold,
-                      fontSize: 11)),
-            ),
-            const SizedBox(width: 10),
-            Text(
-              'Select Semester for $_selectedYear',
-              style: const TextStyle(
-                  fontSize: 16,
-                  fontWeight: FontWeight.bold,
-                  color: AppColors.textPrimary),
-            ),
-          ],
-        ),
-        const SizedBox(height: 12),
+        const Text('Semester',
+            style: TextStyle(
+                fontSize: 13,
+                fontWeight: FontWeight.bold,
+                color: AppColors.textPrimary)),
+        const SizedBox(height: 8),
         Wrap(
-          spacing: 12,
+          spacing: 10,
           runSpacing: 8,
           children: semesters.map((sem) {
             final isSelected = _selectedSemester == sem;
+            final inSem =
+                _facultyAssignedCourses.where((c) => c.semester == sem).toList();
+            final yearName = inSem.isNotEmpty ? inSem.first.year : '';
             return ChoiceChip(
               label: Text(
-                sem,
+                '$sem${yearName.isNotEmpty ? ' · $yearName' : ''} (${inSem.length})',
                 style: TextStyle(
                   fontWeight: isSelected ? FontWeight.bold : FontWeight.w500,
                   color: isSelected ? Colors.white : AppColors.textPrimary,
@@ -862,200 +800,136 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
               selectedColor: AppColors.primary,
               backgroundColor: AppColors.surface,
               side: BorderSide(
-                color: isSelected ? AppColors.primary : AppColors.border,
-                width: isSelected ? 1.5 : 1,
-              ),
-              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-              onSelected: (selected) {
-                if (selected) _onSemesterChanged(sem);
-              },
+                  color: isSelected ? AppColors.primary : AppColors.border),
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+              onSelected: (_) => _onPortalSemester(sem),
             );
           }).toList(),
-        ),
-        const SizedBox(height: 12),
-        Container(
-          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-          decoration: BoxDecoration(
-            color: AppColors.secondary.withValues(alpha: 0.1),
-            borderRadius: BorderRadius.circular(8),
-            border:
-                Border.all(color: AppColors.secondary.withValues(alpha: 0.3)),
-          ),
-          child: Row(
-            children: [
-              const Icon(Icons.check_circle,
-                  color: AppColors.secondary, size: 16),
-              const SizedBox(width: 8),
-              Expanded(
-                child: Text(
-                  'Semester Selected: $_selectedSemester · Next: Pick Course in Step 3 below',
-                  style: const TextStyle(
-                      fontWeight: FontWeight.w600,
-                      fontSize: 12,
-                      color: AppColors.secondary),
-                ),
-              ),
-            ],
-          ),
         ),
       ],
     );
   }
 
-  Widget _buildCourseSelectionStep(List<KitCourseInfo> courses, bool isMobile) {
+  Widget _buildSubjectCards(List<KitCourseInfo> courses) {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Row(
-          children: [
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-              decoration: BoxDecoration(
-                color: AppColors.primary,
-                borderRadius: BorderRadius.circular(6),
-              ),
-              child: const Text('STEP 3',
-                  style: TextStyle(
-                      color: Colors.white,
-                      fontWeight: FontWeight.bold,
-                      fontSize: 11)),
-            ),
-            const SizedBox(width: 10),
-            Text(
-              'Select Course (${courses.length} subjects available in $_selectedSemester)',
-              style: const TextStyle(
-                  fontSize: 16,
-                  fontWeight: FontWeight.bold,
-                  color: AppColors.textPrimary),
-            ),
-          ],
+        Text(
+          'Subjects in $_selectedSemester (${courses.length})',
+          style: const TextStyle(
+              fontSize: 13,
+              fontWeight: FontWeight.bold,
+              color: AppColors.textPrimary),
         ),
-        const SizedBox(height: 12),
+        const SizedBox(height: 8),
         LayoutBuilder(
           builder: (context, constraints) {
-            final cardWidth = constraints.maxWidth > 750
+            final cardWidth = constraints.maxWidth > 700
                 ? (constraints.maxWidth - 12) / 2
                 : constraints.maxWidth;
-
             return Wrap(
               spacing: 12,
               runSpacing: 12,
               children: courses.map((course) {
-                final isSelected = _selectedCourse.code == course.code;
+                final isSelected = _selectedCourse.code == course.code &&
+                    _selectedCourse.semester == course.semester;
+                final progress = _progressByCode[course.code];
                 return SizedBox(
                   width: cardWidth,
                   child: InkWell(
-                    onTap: () => _onCourseChanged(course),
-                    borderRadius: BorderRadius.circular(12),
-                    child: AnimatedContainer(
-                      duration: const Duration(milliseconds: 180),
-                      padding: const EdgeInsets.all(16),
+                    onTap: () => _onPortalCourse(course),
+                    borderRadius: BorderRadius.circular(10),
+                    child: Container(
+                      padding: const EdgeInsets.all(14),
                       decoration: BoxDecoration(
                         color: isSelected
                             ? AppColors.secondary.withValues(alpha: 0.06)
                             : AppColors.surface,
-                        borderRadius: BorderRadius.circular(12),
+                        borderRadius: BorderRadius.circular(10),
                         border: Border.all(
-                          color: isSelected
-                              ? AppColors.secondary
-                              : AppColors.border,
+                          color:
+                              isSelected ? AppColors.secondary : AppColors.border,
                           width: isSelected ? 2 : 1,
                         ),
-                        boxShadow: [
-                          if (isSelected)
-                            BoxShadow(
-                              color:
-                                  AppColors.secondary.withValues(alpha: 0.15),
-                              blurRadius: 8,
-                              offset: const Offset(0, 3),
-                            )
-                          else
-                            BoxShadow(
-                              color: Colors.black.withValues(alpha: 0.02),
-                              blurRadius: 4,
-                              offset: const Offset(0, 1),
-                            ),
-                        ],
                       ),
-                      child: Row(
+                      child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          Radio<String>(
-                            value: course.code,
-                            groupValue: _selectedCourse.code,
-                            activeColor: AppColors.secondary,
-                            onChanged: (_) => _onCourseChanged(course),
-                          ),
-                          const SizedBox(width: 6),
-                          Expanded(
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Wrap(
-                                  spacing: 8,
-                                  runSpacing: 4,
-                                  crossAxisAlignment: WrapCrossAlignment.center,
-                                  children: [
-                                    Container(
-                                      padding: const EdgeInsets.symmetric(
-                                          horizontal: 7, vertical: 2),
-                                      decoration: BoxDecoration(
-                                        color: isSelected
-                                            ? AppColors.secondary
-                                            : AppColors.primarySoft,
-                                        borderRadius: BorderRadius.circular(4),
-                                      ),
-                                      child: Text(
-                                        course.code,
-                                        style: TextStyle(
-                                          color: isSelected
-                                              ? Colors.white
-                                              : AppColors.primary,
-                                          fontWeight: FontWeight.bold,
-                                          fontSize: 11,
-                                        ),
-                                      ),
-                                    ),
-                                    Container(
-                                      padding: const EdgeInsets.symmetric(
-                                          horizontal: 6, vertical: 2),
-                                      decoration: BoxDecoration(
-                                        color: AppColors.surfaceVariant,
-                                        borderRadius: BorderRadius.circular(4),
-                                      ),
-                                      child: Text(
-                                        '${course.category} · ${course.credits} Credits',
-                                        style: const TextStyle(
-                                          color: AppColors.textSecondary,
-                                          fontSize: 10.5,
-                                          fontWeight: FontWeight.w600,
-                                        ),
-                                      ),
-                                    ),
-                                  ],
+                          Row(
+                            children: [
+                              Container(
+                                padding: const EdgeInsets.symmetric(
+                                    horizontal: 7, vertical: 2),
+                                decoration: BoxDecoration(
+                                  color: isSelected
+                                      ? AppColors.secondary
+                                      : AppColors.primarySoft,
+                                  borderRadius: BorderRadius.circular(4),
                                 ),
-                                const SizedBox(height: 8),
-                                Text(
-                                  course.name,
-                                  style: TextStyle(
-                                    fontWeight: FontWeight.bold,
-                                    fontSize: 14.5,
-                                    color: isSelected
-                                        ? AppColors.primary
-                                        : AppColors.textPrimary,
-                                  ),
-                                ),
-                                const SizedBox(height: 6),
-                                Text(
-                                  '5 Defined Course Outcomes (CO1-CO5) · OBE Matrix Ready',
-                                  style: TextStyle(
-                                    fontSize: 11,
-                                    color: Colors.grey.shade600,
-                                  ),
-                                ),
+                                child: Text(course.code,
+                                    style: TextStyle(
+                                      color: isSelected
+                                          ? Colors.white
+                                          : AppColors.primary,
+                                      fontWeight: FontWeight.bold,
+                                      fontSize: 11,
+                                    )),
+                              ),
+                              if (course.isCustom) ...[
+                                const SizedBox(width: 8),
+                                const Text('Added by you',
+                                    style: TextStyle(
+                                        fontSize: 11,
+                                        color: AppColors.textSecondary)),
                               ],
-                            ),
+                              const Spacer(),
+                              if (course.isCustom && course.id != null)
+                                IconButton(
+                                  tooltip: 'Remove this subject',
+                                  visualDensity: VisualDensity.compact,
+                                  icon: const Icon(Icons.delete_outline,
+                                      size: 18, color: AppColors.textSecondary),
+                                  onPressed: () => _confirmDeleteCustom(course),
+                                ),
+                            ],
                           ),
+                          const SizedBox(height: 8),
+                          Text(course.name,
+                              style: TextStyle(
+                                fontWeight: FontWeight.bold,
+                                fontSize: 14.5,
+                                color: isSelected
+                                    ? AppColors.primary
+                                    : AppColors.textPrimary,
+                              )),
+                          const SizedBox(height: 4),
+                          Text(
+                            [
+                              if (course.divisions.isNotEmpty)
+                                'Classes: ${course.divisions.join(', ')}',
+                              '${course.cos.length} course outcomes',
+                            ].join(' · '),
+                            style: const TextStyle(
+                                fontSize: 11.5, color: AppColors.textSecondary),
+                          ),
+                          if (progress != null) ...[
+                            const SizedBox(height: 8),
+                            ClipRRect(
+                              borderRadius: BorderRadius.circular(3),
+                              child: LinearProgressIndicator(
+                                value: progress.clamp(0.0, 1.0),
+                                minHeight: 5,
+                                backgroundColor: AppColors.surfaceVariant,
+                                color: AppColors.success,
+                              ),
+                            ),
+                            const SizedBox(height: 4),
+                            Text(
+                              'Saved work · ${(progress * 100).round()}% filled in',
+                              style: const TextStyle(
+                                  fontSize: 11, color: AppColors.textSecondary),
+                            ),
+                          ],
                         ],
                       ),
                     ),
@@ -1069,118 +943,507 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
     );
   }
 
+  Future<void> _confirmDeleteCustom(KitCourseInfo course) async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Remove this subject?'),
+        content: Text(
+            '${course.name} will be removed from your list. Marks you already saved for it stay on the server.'),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('Cancel')),
+          TextButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('Remove')),
+        ],
+      ),
+    );
+    if (ok != true || course.id == null) return;
+    final err = await _repository.deleteCustomCourse(course.id!);
+    if (!mounted) return;
+    if (err != null) {
+      _toast(err, error: true);
+      return;
+    }
+    setState(() {
+      _facultyAssignedCourses =
+          _facultyAssignedCourses.where((c) => c.id != course.id).toList();
+      if (_selectedCourse.id == course.id) {
+        final list = _availableCourses;
+        _selectedCourse = list.isNotEmpty
+            ? list.first
+            : const KitCourseInfo(
+                code: '', name: 'No subject selected', year: '', semester: '');
+      }
+    });
+  }
+
   Widget _buildStartMappingCard() {
+    final c = _selectedCourse;
+    final hasCourse = c.code.isNotEmpty;
     return Container(
       width: double.infinity,
       padding: const EdgeInsets.all(20),
       decoration: BoxDecoration(
         color: AppColors.surface,
-        borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: AppColors.border, width: 1.5),
-        boxShadow: [
-          BoxShadow(
-            color: Colors.black.withValues(alpha: 0.04),
-            blurRadius: 10,
-            offset: const Offset(0, 4),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: AppColors.border),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(hasCourse ? '${c.code} · ${c.name}' : 'Pick a subject above',
+              style: AppTypography.h3.copyWith(fontWeight: FontWeight.bold)),
+          if (hasCourse) ...[
+            const SizedBox(height: 2),
+            Text('${c.year} · ${c.semester}',
+                style: const TextStyle(
+                    color: AppColors.textSecondary, fontSize: 12.5)),
+            const SizedBox(height: 12),
+            const Text('Course outcomes',
+                style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12.5)),
+            const SizedBox(height: 6),
+            ...c.cos.map((co) => Padding(
+                  padding: const EdgeInsets.only(bottom: 4),
+                  child: Text(co,
+                      style: const TextStyle(
+                          fontSize: 12, color: AppColors.textSecondary)),
+                )),
+            const SizedBox(height: 4),
+            const Text(
+              'You can add, remove or reword course outcomes in Step 1.',
+              style: TextStyle(fontSize: 11.5, color: AppColors.textTertiary),
+            ),
+          ],
+          const SizedBox(height: 16),
+          SizedBox(
+            width: double.infinity,
+            height: 48,
+            child: ElevatedButton.icon(
+              style: ElevatedButton.styleFrom(
+                backgroundColor: AppColors.secondary,
+                foregroundColor: Colors.white,
+                shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(10)),
+              ),
+              icon: _isOpening
+                  ? const SizedBox(
+                      width: 16,
+                      height: 16,
+                      child: CircularProgressIndicator(
+                          strokeWidth: 2, color: Colors.white))
+                  : const Icon(Icons.arrow_forward_rounded, size: 20),
+              label: Text(
+                hasCourse ? 'Open ${c.code}' : 'Open',
+                style:
+                    const TextStyle(fontSize: 15, fontWeight: FontWeight.bold),
+              ),
+              onPressed: (!hasCourse || _isOpening)
+                  ? null
+                  : () async {
+                      setState(() => _isOpening = true);
+                      await _switchToCourse(_selectedCourse);
+                      if (!mounted) return;
+                      setState(() {
+                        _isOpening = false;
+                        _hasStartedMapping = true;
+                        _tabController.index = 0;
+                      });
+                    },
+            ),
           ),
         ],
+      ),
+    );
+  }
+
+  // ─── ADD A SUBJECT (not in the workload) ────────────────────────────────────
+
+  Future<void> _showAddSubjectDialog() async {
+    const years = ['F.Y. B.Tech', 'S.Y. B.Tech', 'T.Y. B.Tech', 'Final Year B.Tech'];
+    const categories = [
+      'Program Core', 'Basic Sciences', 'Engineering Science',
+      'Elective', 'Lab', 'Project'
+    ];
+    final nameCtl = TextEditingController();
+    final codeCtl = TextEditingController();
+    final coCtls = <TextEditingController>[
+      for (int i = 0; i < 5; i++) TextEditingController()
+    ];
+    int year = 2;
+    int sem = 3;
+    String category = 'Program Core';
+    int credits = 3;
+    String? error;
+    bool saving = false;
+
+    final added = await showDialog<KitCourseInfo>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDlg) {
+          return AlertDialog(
+            title: const Text('Add a subject'),
+            content: SizedBox(
+              width: 540,
+              child: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Text(
+                      'Use this for a subject that is not in your workload sheet. It is added to your own list only.',
+                      style: TextStyle(
+                          fontSize: 12.5, color: AppColors.textSecondary),
+                    ),
+                    const SizedBox(height: 14),
+                    TextField(
+                      controller: nameCtl,
+                      decoration: const InputDecoration(
+                          labelText: 'Subject name',
+                          border: OutlineInputBorder()),
+                    ),
+                    const SizedBox(height: 12),
+                    TextField(
+                      controller: codeCtl,
+                      decoration: const InputDecoration(
+                          labelText: 'Course code (optional)',
+                          border: OutlineInputBorder()),
+                    ),
+                    const SizedBox(height: 12),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: DropdownButtonFormField<int>(
+                            value: year,
+                            decoration: const InputDecoration(
+                                labelText: 'Year', border: OutlineInputBorder()),
+                            items: [
+                              for (int i = 1; i <= 4; i++)
+                                DropdownMenuItem(
+                                    value: i, child: Text(years[i - 1])),
+                            ],
+                            onChanged: (v) {
+                              if (v == null) return;
+                              setDlg(() {
+                                year = v;
+                                sem = v * 2 - 1;
+                              });
+                            },
+                          ),
+                        ),
+                        const SizedBox(width: 12),
+                        Expanded(
+                          child: DropdownButtonFormField<int>(
+                            value: sem,
+                            decoration: const InputDecoration(
+                                labelText: 'Semester',
+                                border: OutlineInputBorder()),
+                            items: [
+                              for (final n in [year * 2 - 1, year * 2])
+                                DropdownMenuItem(
+                                    value: n,
+                                    child: Text('Semester ${_romanOrder[n - 1]}')),
+                            ],
+                            onChanged: (v) {
+                              if (v != null) setDlg(() => sem = v);
+                            },
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 12),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: DropdownButtonFormField<String>(
+                            value: category,
+                            decoration: const InputDecoration(
+                                labelText: 'Category',
+                                border: OutlineInputBorder()),
+                            items: categories
+                                .map((c) =>
+                                    DropdownMenuItem(value: c, child: Text(c)))
+                                .toList(),
+                            onChanged: (v) {
+                              if (v != null) setDlg(() => category = v);
+                            },
+                          ),
+                        ),
+                        const SizedBox(width: 12),
+                        Expanded(
+                          child: DropdownButtonFormField<int>(
+                            value: credits,
+                            decoration: const InputDecoration(
+                                labelText: 'Credits',
+                                border: OutlineInputBorder()),
+                            items: [
+                              for (int i = 0; i <= 6; i++)
+                                DropdownMenuItem(value: i, child: Text('$i')),
+                            ],
+                            onChanged: (v) {
+                              if (v != null) setDlg(() => credits = v);
+                            },
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 18),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            'Course outcomes (${coCtls.length})',
+                            style: const TextStyle(
+                                fontWeight: FontWeight.bold, fontSize: 13),
+                          ),
+                        ),
+                        IconButton(
+                          tooltip: 'Remove last outcome',
+                          icon: const Icon(Icons.remove_circle_outline),
+                          onPressed: coCtls.length <= 1
+                              ? null
+                              : () => setDlg(() => coCtls.removeLast()),
+                        ),
+                        IconButton(
+                          tooltip: 'Add an outcome',
+                          icon: const Icon(Icons.add_circle_outline),
+                          onPressed: coCtls.length >= 10
+                              ? null
+                              : () => setDlg(
+                                  () => coCtls.add(TextEditingController())),
+                        ),
+                      ],
+                    ),
+                    for (int i = 0; i < coCtls.length; i++)
+                      Padding(
+                        padding: const EdgeInsets.only(bottom: 8),
+                        child: TextField(
+                          controller: coCtls[i],
+                          decoration: InputDecoration(
+                            labelText: 'CO${i + 1}',
+                            hintText: 'e.g. Apply the concept to solve problems',
+                            border: const OutlineInputBorder(),
+                            isDense: true,
+                          ),
+                        ),
+                      ),
+                    if (error != null)
+                      Padding(
+                        padding: const EdgeInsets.only(top: 6),
+                        child: Text(error!,
+                            style: const TextStyle(
+                                color: AppColors.error, fontSize: 12.5)),
+                      ),
+                  ],
+                ),
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: saving ? null : () => Navigator.pop(ctx),
+                child: const Text('Cancel'),
+              ),
+              ElevatedButton(
+                style: ElevatedButton.styleFrom(
+                    backgroundColor: AppColors.secondary,
+                    foregroundColor: Colors.white),
+                onPressed: saving
+                    ? null
+                    : () async {
+                        final name = nameCtl.text.trim();
+                        final cos = <String>[];
+                        for (int i = 0; i < coCtls.length; i++) {
+                          final t = coCtls[i].text.trim();
+                          if (t.isNotEmpty) cos.add('CO${cos.length + 1}: $t');
+                        }
+                        if (name.length < 2) {
+                          setDlg(() => error = 'Enter the subject name.');
+                          return;
+                        }
+                        if (cos.isEmpty) {
+                          setDlg(() =>
+                              error = 'Write at least one course outcome.');
+                          return;
+                        }
+                        setDlg(() {
+                          error = null;
+                          saving = true;
+                        });
+                        final (course, err) = await _repository.addCustomCourse(
+                          name: name,
+                          code: codeCtl.text,
+                          year: year,
+                          semesterNumber: sem,
+                          category: category,
+                          credits: credits,
+                          coDescriptions: cos,
+                        );
+                        if (!ctx.mounted) return;
+                        if (course == null) {
+                          setDlg(() {
+                            error = err;
+                            saving = false;
+                          });
+                          return;
+                        }
+                        Navigator.pop(ctx, course);
+                      },
+                child: Text(saving ? 'Adding…' : 'Add subject'),
+              ),
+            ],
+          );
+        },
+      ),
+    );
+
+    if (added != null && mounted) {
+      setState(() {
+        _facultyAssignedCourses = [..._facultyAssignedCourses, added];
+        _selectedSemester = added.semester;
+        _selectedCourse = added;
+      });
+      _toast('${added.name} added. Press Open to start.');
+    }
+  }
+
+  // ─── EXAM WEIGHTS (asked when the report is calculated) ─────────────────────
+
+  String _weightsSummary(CopoAttainmentReport report) {
+    final w = report.examWeightsUsed;
+    final total = w.values.fold<double>(0.0, (a, b) => a + b);
+    if (total <= 0) return 'no exam is switched on';
+    final parts = <String>[];
+    for (final e in const ['ISE1', 'ISE2', 'MSE', 'ESE']) {
+      final v = w[e] ?? 0.0;
+      if (v > 0) {
+        parts.add('${e.replaceFirst('ISE', 'ISE ')} ${(v / total * 100).round()}%');
+      }
+    }
+    return parts.join(' · ');
+  }
+
+  // (exam weights are now part of the one-time course setup below)
+
+  String _fmtNum(double v) =>
+      v == v.roundToDouble() ? v.toInt().toString() : v.toString();
+
+  Widget _buildSaveStatusChip() {
+    return ValueListenableBuilder<String>(
+      valueListenable: _repository.saveStatus,
+      builder: (context, status, _) {
+        if (status.isEmpty) return const SizedBox.shrink();
+        final bad = status.startsWith('Not saved') ||
+            status.startsWith('Offline') ||
+            status.startsWith('Sign in');
+        return InkWell(
+          onTap: bad ? () => _repository.saveNow() : null,
+          borderRadius: BorderRadius.circular(6),
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+            decoration: BoxDecoration(
+              color: bad ? AppColors.warningLight : AppColors.successLight,
+              borderRadius: BorderRadius.circular(6),
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(
+                  bad ? Icons.cloud_off_outlined : Icons.cloud_done_outlined,
+                  size: 14,
+                  color: bad ? AppColors.textSecondary : AppColors.success,
+                ),
+                const SizedBox(width: 5),
+                Text(bad ? '$status · tap to retry' : status,
+                    style: const TextStyle(
+                        fontSize: 11, fontWeight: FontWeight.w600)),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  DataColumn _examHeaderCol(String exam) {
+    final r = _repository;
+    final String sub;
+    if (!r.isExamConducted(exam)) {
+      sub = 'not conducted';
+    } else {
+      sub = 'weight ${_fmtNum(r.examWeights[exam] ?? 0)}%';
+    }
+    return DataColumn(
+      label: Column(
+        mainAxisAlignment: MainAxisAlignment.center,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(_examLabel(exam),
+              style: const TextStyle(fontWeight: FontWeight.bold)),
+          Text(sub,
+              style: const TextStyle(
+                  fontSize: 10.5, color: AppColors.textSecondary)),
+        ],
+      ),
+    );
+  }
+
+  String _examCell(String exam, double? level) {
+    if (!_repository.isExamConducted(exam)) return 'Not conducted';
+    return level == null ? '–' : level.toStringAsFixed(2);
+  }
+
+  Widget _buildReportNotes(CopoAttainmentReport report) {
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: report.warnings.isEmpty
+            ? AppColors.surface
+            : AppColors.warningLight,
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(
+            color: report.warnings.isEmpty
+                ? AppColors.border
+                : AppColors.warning.withValues(alpha: 0.5)),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Row(
             children: [
-              Container(
-                padding: const EdgeInsets.all(8),
-                decoration: BoxDecoration(
-                  color: AppColors.secondary.withValues(alpha: 0.12),
-                  borderRadius: BorderRadius.circular(8),
-                ),
-                child: const Icon(Icons.verified_outlined,
-                    color: AppColors.secondary, size: 22),
-              ),
-              const SizedBox(width: 12),
               Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    const Text(
-                      'Ready to Begin Course Mapping',
-                      style: TextStyle(
-                          fontWeight: FontWeight.bold,
-                          fontSize: 16,
-                          color: AppColors.textPrimary),
-                    ),
-                    Text(
-                      '${_selectedCourse.code} · ${_selectedCourse.name} (${_selectedCourse.year}, ${_selectedCourse.semester})',
-                      style: const TextStyle(
-                          color: AppColors.textSecondary, fontSize: 12.5),
-                    ),
-                  ],
-                ),
+                child: Text('Exam weights: ${_weightsSummary(report)}',
+                    style: const TextStyle(
+                        fontWeight: FontWeight.w600, fontSize: 12.5)),
+              ),
+              TextButton.icon(
+                icon: const Icon(Icons.balance_outlined, size: 16),
+                label: const Text('View rules'),
+                onPressed: _showAttainmentConfigDialog,
               ),
             ],
           ),
-          const SizedBox(height: 16),
-          const Divider(height: 1),
-          const SizedBox(height: 16),
-          const Text(
-            'Defined Course Outcomes (CO1 to CO5):',
-            style: TextStyle(
-                fontWeight: FontWeight.bold,
-                fontSize: 12.5,
-                color: AppColors.textPrimary),
-          ),
-          const SizedBox(height: 8),
-          ..._selectedCourse.cos.take(5).map((co) => Padding(
-                padding: const EdgeInsets.only(bottom: 6),
+          if (report.warnings.isNotEmpty) ...[
+            const SizedBox(height: 6),
+            const Text('Things to check',
+                style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12.5)),
+            const SizedBox(height: 4),
+            for (final w in report.warnings)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 3),
                 child: Row(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    const Icon(Icons.check_circle_outline,
-                        color: AppColors.success, size: 15),
-                    const SizedBox(width: 8),
+                    const Text('• ', style: TextStyle(fontSize: 12.5)),
                     Expanded(
-                      child: Text(
-                        co,
-                        style: const TextStyle(
-                            fontSize: 12, color: AppColors.textSecondary),
-                      ),
-                    ),
+                        child: Text(w, style: const TextStyle(fontSize: 12.5))),
                   ],
                 ),
-              )),
-          const SizedBox(height: 20),
-          // Giant Start Button
-          SizedBox(
-            width: double.infinity,
-            height: 52,
-            child: ElevatedButton.icon(
-              style: ElevatedButton.styleFrom(
-                backgroundColor: AppColors.secondary,
-                foregroundColor: Colors.white,
-                elevation: 3,
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(12),
-                ),
               ),
-              icon: const Icon(Icons.arrow_forward_rounded, size: 20),
-              label: Text(
-                'Start CO-PO Mapping for ${_selectedCourse.code}',
-                style: const TextStyle(
-                    fontSize: 15,
-                    fontWeight: FontWeight.bold,
-                    letterSpacing: 0.3),
-              ),
-              onPressed: () {
-                _repository.selectCourse(_selectedCourse);
-                _recalculate();
-                setState(() {
-                  _hasStartedMapping = true;
-                });
-              },
-            ),
-          ),
+          ],
         ],
       ),
     );
@@ -1190,6 +1453,9 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
   Widget build(BuildContext context) {
     if (!_hasStartedMapping) {
       return _buildCourseSelectionPortal();
+    }
+    if (!_repository.setupLocked) {
+      return _buildSetupGate();
     }
 
     final report = _cachedReport ?? _repository.calculateLocalReport();
@@ -1633,50 +1899,17 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
                   ),
                 ),
                 const SizedBox(width: 12),
-                const Text('1. Academic Year: ',
-                    style:
-                        TextStyle(fontWeight: FontWeight.bold, fontSize: 12)),
-                // Safe items and value for Year Dropdown
-                Builder(
-                  builder: (context) {
-                    const yearItems = [
-                      'F.Y. B.Tech',
-                      'S.Y. B.Tech',
-                      'T.Y. B.Tech',
-                      'Final Year B.Tech'
-                    ];
-                    final safeYear = yearItems.contains(_selectedYear)
-                        ? _selectedYear
-                        : yearItems[1];
-                    return DropdownButton<String>(
-                      value: safeYear,
-                      isDense: true,
-                      underline: const SizedBox(),
-                      style: const TextStyle(
-                          fontWeight: FontWeight.bold,
-                          color: AppColors.primary,
-                          fontSize: 12.5),
-                      items: yearItems
-                          .map(
-                              (y) => DropdownMenuItem(value: y, child: Text(y)))
-                          .toList(),
-                      onChanged: (y) {
-                        if (y != null) _onYearChanged(y);
-                      },
-                    );
-                  },
-                ),
-                const SizedBox(width: 18),
-                const Text('2. Semester: ',
+                const Text('Semester: ',
                     style:
                         TextStyle(fontWeight: FontWeight.bold, fontSize: 12)),
                 const SizedBox(width: 6),
                 Builder(
                   builder: (context) {
                     final sems = _availableSemesters;
+                    if (sems.isEmpty) return const SizedBox.shrink();
                     final safeSem = sems.contains(_selectedSemester)
                         ? _selectedSemester
-                        : (sems.isNotEmpty ? sems.first : 'Semester IV');
+                        : sems.first;
                     return DropdownButton<String>(
                       value: safeSem,
                       isDense: true,
@@ -1696,21 +1929,19 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
                   },
                 ),
                 const SizedBox(width: 18),
-                const Text('3. Course: ',
+                const Text('Subject: ',
                     style:
                         TextStyle(fontWeight: FontWeight.bold, fontSize: 12)),
                 const SizedBox(width: 6),
                 Builder(
                   builder: (context) {
-                    final courseList =
-                        courses.isNotEmpty ? courses : kitAimlCourses;
+                    final courseList = courses;
+                    if (courseList.isEmpty) return const SizedBox.shrink();
                     final courseCodes = courseList.map((c) => c.code).toSet();
                     final safeCourseCode =
                         courseCodes.contains(_selectedCourse.code)
                             ? _selectedCourse.code
-                            : (courseList.isNotEmpty
-                                ? courseList.first.code
-                                : 'UAMPC0403');
+                            : courseList.first.code;
                     return DropdownButton<String>(
                       value: safeCourseCode,
                       isDense: true,
@@ -1740,6 +1971,12 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
                     );
                   },
                 ),
+                const SizedBox(width: 18),
+                Text('Year: ${_repository.master.academicYear}',
+                    style: const TextStyle(
+                        fontSize: 12, color: AppColors.textSecondary)),
+                const SizedBox(width: 14),
+                _buildSaveStatusChip(),
               ],
             ),
           ),
@@ -1783,7 +2020,7 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
                     overflow: TextOverflow.ellipsis,
                   ),
                   Text(
-                    'KIT\'s College of Engineering (Autonomous), Kolhapur · Department of CSE (AI & ML) · ${_selectedCourse.semester}',
+                    [if (_departmentLine.isNotEmpty) _departmentLine, _selectedCourse.semester, if (_repository.master.academicYear.isNotEmpty) _repository.master.academicYear].join(' · '),
                     style: AppTypography.caption
                         .copyWith(color: AppColors.textSecondary, fontSize: 11),
                     maxLines: 1,
@@ -1936,13 +2173,13 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
                             Text(
-                              'Step 1: Course Outcomes (CO1 - CO5) Entry',
+                              'Step 1: Course Outcomes (CO1 - CO${_repository.coCount}) Entry',
                               style: AppTypography.h3
                                   .copyWith(fontWeight: FontWeight.bold),
                             ),
                             const SizedBox(height: 4),
                             Text(
-                              'Enter or customize the 5 Course Outcome (CO) statements for ${_repository.master.courseCode}',
+                              'Enter or edit the ${_repository.coCount} Course Outcome (CO) statements for ${_repository.master.courseCode}. Use the buttons below the list to add or remove outcomes.',
                               style: AppTypography.caption
                                   .copyWith(color: AppColors.textSecondary),
                             ),
@@ -1951,10 +2188,11 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
                       ),
                       ElevatedButton.icon(
                         onPressed: () {
+                          _repository.scheduleSave();
                           ScaffoldMessenger.of(context).showSnackBar(
                             const SnackBar(
                               content: Text(
-                                  'Course Outcomes (CO1 - CO5) confirmed! Now complete the CO-PO correlation matrix below.'),
+                                  'Course Outcomes confirmed! Now complete the CO-PO correlation matrix below.'),
                               backgroundColor: AppColors.success,
                               behavior: SnackBarBehavior.floating,
                             ),
@@ -1972,7 +2210,7 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
                   const SizedBox(height: 16),
                   const Divider(height: 1),
                   const SizedBox(height: 16),
-                  for (int i = 0; i < 5; i++) ...[
+                  for (int i = 0; i < _repository.coCount; i++) ...[
                     Padding(
                       padding: const EdgeInsets.only(bottom: 12),
                       child: Row(
@@ -1996,6 +2234,8 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
                           const SizedBox(width: 12),
                           Expanded(
                             child: TextFormField(
+                              key: ValueKey(
+                                  'co_${_repository.master.courseCode}_${_repository.coCount}_$i'),
                               initialValue:
                                   i < _repository.coDescriptions.length
                                       ? _repository.coDescriptions[i]
@@ -2012,6 +2252,7 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
                                   _repository.coDescriptions.add('');
                                 }
                                 _repository.coDescriptions[i] = val;
+                                _repository.scheduleSave();
                               },
                             ),
                           ),
@@ -2019,6 +2260,35 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
                       ),
                     ),
                   ],
+                  Row(
+                    children: [
+                      OutlinedButton.icon(
+                        onPressed: _repository.coCount >= 10
+                            ? null
+                            : () {
+                                setState(() {
+                                  _repository.addCo();
+                                });
+                                _recalculate();
+                              },
+                        icon: const Icon(Icons.add, size: 16),
+                        label: const Text('Add outcome'),
+                      ),
+                      const SizedBox(width: 10),
+                      OutlinedButton.icon(
+                        onPressed: _repository.coCount <= 1
+                            ? null
+                            : () {
+                                setState(() {
+                                  _repository.removeLastCo();
+                                });
+                                _recalculate();
+                              },
+                        icon: const Icon(Icons.remove, size: 16),
+                        label: Text('Remove CO${_repository.coCount}'),
+                      ),
+                    ],
+                  ),
                 ],
               ),
             ),
@@ -2060,7 +2330,8 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
                         onPressed: () {
                           setState(() {
                             _repository.matrix = List.generate(
-                                5, (_) => List.generate(14, (_) => 0));
+                                _repository.coCount,
+                                (_) => List.generate(14, (_) => 0));
                             _recalculate();
                           });
                         },
@@ -2122,8 +2393,8 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
               ),
           ],
         ),
-        // Rows CO1 to CO5
-        for (int r = 0; r < 5; r++)
+        // One row per course outcome
+        for (int r = 0; r < _repository.coCount; r++)
           TableRow(
             children: [
               Padding(
@@ -2193,10 +2464,11 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
 
   double _calculateColumnAvg(int col) {
     double sum = 0.0;
-    for (int r = 0; r < 5; r++) {
+    final n = _repository.coCount;
+    for (int r = 0; r < n; r++) {
       sum += _repository.matrix[r][col];
     }
-    return sum / 5.0;
+    return n > 0 ? sum / n : 0.0;
   }
 
   Color _getColorForMatrixVal(int val) {
@@ -2464,6 +2736,10 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
   // ─── TAB 3 & TAB 5: SINGLE IN-SEM EVALUATIONS (ISE 1 & ISE 2) ────────────────
   Widget _buildSingleIseTab(CopoAttainmentReport report, IseExamData exam,
       ExamKpiStats stats, int stepIndex) {
+    if (!_repository.isExamConducted(exam.examType)) {
+      return _buildNotConductedTab(exam.examType, stepIndex);
+    }
+    final pass = _repository.config.passingThresholdPercent;
     return SingleChildScrollView(
       padding: const EdgeInsets.all(20),
       child: Column(
@@ -2543,7 +2819,7 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
                   final chips = Wrap(
                     spacing: 8,
                     runSpacing: 6,
-                    children: ['CO1', 'CO2', 'CO3', 'CO4', 'CO5'].map((co) {
+                    children: _repository.coIds.map((co) {
                       final isSelected =
                           exam.mappedCos.contains(co) || exam.mappedCo == co;
                       return FilterChip(
@@ -2565,13 +2841,11 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
                                 exam.mappedCos.add(co);
                               }
                             } else {
-                              if (exam.mappedCos.length > 1) {
-                                exam.mappedCos.remove(co);
-                              }
+                              exam.mappedCos.remove(co);
                             }
-                            if (exam.mappedCos.isNotEmpty) {
-                              exam.mappedCo = exam.mappedCos.first;
-                            }
+                            exam.mappedCo = exam.mappedCos.isEmpty
+                                ? ''
+                                : exam.mappedCos.first;
                             _recalculate();
                           });
                         },
@@ -2592,9 +2866,7 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
                             Text('Mapped COs for ${exam.examType}:',
                                 style: const TextStyle(
                                     fontWeight: FontWeight.bold, fontSize: 13)),
-                            Text(
-                                'Max Marks: ${exam.maxMarks.toStringAsFixed(0)}',
-                                style: AppTypography.captionBold),
+                            _buildMaxMarksField(exam),
                           ],
                         ),
                         const SizedBox(height: 8),
@@ -2611,8 +2883,7 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
                         const SizedBox(width: 8),
                         Expanded(child: chips),
                         const SizedBox(width: 8),
-                        Text('Max Marks: ${exam.maxMarks.toStringAsFixed(0)}',
-                            style: AppTypography.captionBold),
+                        _buildMaxMarksField(exam),
                       ],
                     );
                   }
@@ -2622,6 +2893,8 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
           ),
           const SizedBox(height: 16),
 
+          if (exam.mappedCos.isEmpty)
+            _mapCoWarning('Map the CO: select the Course Outcome(s) tested by ${_examLabel(exam.examType)}. You cannot go to the next step until this is done.'),
           // KPI Stats Cards
           LayoutBuilder(
             builder: (context, kpiConstraints) {
@@ -2632,13 +2905,13 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
                   Icons.people_alt_outlined,
                   const Color(0xFF0284C7));
               final card2 = _buildKpiCard(
-                  'Scoring >= 50% (5 Marks)',
+                  'Scoring ≥ ${_fmtNum(pass)}% (${_fmtNum(pass * exam.maxMarks / 100)} Marks)',
                   '${stats.scoring50Count} (${stats.scoring50Percentage}%)',
                   Icons.check_circle_outline,
                   const Color(0xFF16A34A));
               final card3 = _buildKpiCard(
-                  'Scoring >= 55% (5.5 Marks)',
-                  '${stats.scoring55Count} (${stats.scoring55Percentage}%)',
+                  'Level 3 needs',
+                  '≥ ${_fmtNum(_repository.bandL3Min)}% of students',
                   Icons.trending_up,
                   const Color(0xFFD97706));
               final card4 = _buildKpiCard(
@@ -2700,7 +2973,7 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
                     runSpacing: 4,
                     children: [
                       Text(
-                        'Student Marks (Out of 10) - Pre-filled from Roll Call',
+                        'Student Marks (Out of ${_fmtNum(exam.maxMarks)}) - type or upload',
                         style: AppTypography.h3
                             .copyWith(fontWeight: FontWeight.bold),
                       ),
@@ -2711,6 +2984,12 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
                   ),
                 ),
                 const Divider(height: 1),
+                if (_repository.roster.isEmpty)
+                  const Padding(
+                    padding: EdgeInsets.all(16),
+                    child: Text('Add students in Roll Call first.',
+                        style: TextStyle(color: AppColors.error)),
+                  ),
                 ListView.separated(
                   shrinkWrap: true,
                   physics: const NeverScrollableScrollPhysics(),
@@ -2787,27 +3066,21 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
                                 ),
                                 const SizedBox(width: 10),
                                 SizedBox(
-                                  width: 80,
-                                  height: 36,
-                                  child: TextFormField(
+ width: 80,
+ child: TextFormField(
                                     key: ValueKey(
-                                        '${exam.examType}_${scoreItem.rollNo}'),
+                                        '${_marksEpoch}_${exam.examType}_${scoreItem.rollNo}'),
                                     initialValue:
-                                        scoreItem.marks?.toString() ?? '',
+                                        scoreItem.marks == null ? '' : _fmtNum(scoreItem.marks!),
                                     keyboardType:
                                         const TextInputType.numberWithOptions(
                                             decimal: true),
                                     textAlign: TextAlign.center,
-                                    decoration: const InputDecoration(
-                                      contentPadding: EdgeInsets.symmetric(
-                                          horizontal: 6, vertical: 6),
-                                      border: OutlineInputBorder(),
-                                      hintText: '0-10',
-                                    ),
-                                    onChanged: (val) {
-                                      scoreItem.marks = double.tryParse(val);
-                                      _recalculate();
-                                    },
+                                    decoration: InputDecoration(contentPadding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6), border: const OutlineInputBorder(), hintText: '0-${_fmtNum(exam.maxMarks)}', errorStyle: const TextStyle(fontSize: 10)),
+ autovalidateMode: AutovalidateMode.always,
+ validator: (v) => _markError(v, exam.maxMarks),
+                                    onChanged: (val) =>
+                                        _onIseMarkChanged(exam, scoreItem, val),
                                   ),
                                 ),
                               ],
@@ -2835,26 +3108,20 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
                                             fontSize: 11,
                                             fontFamily: 'monospace'))),
                                 SizedBox(
-                                  width: 100,
-                                  height: 36,
-                                  child: TextFormField(
+ width: 100,
+ child: TextFormField(
                                     key: ValueKey(
-                                        '${exam.examType}_${scoreItem.rollNo}'),
+                                        '${_marksEpoch}_${exam.examType}_${scoreItem.rollNo}'),
                                     initialValue:
-                                        scoreItem.marks?.toString() ?? '',
+                                        scoreItem.marks == null ? '' : _fmtNum(scoreItem.marks!),
                                     keyboardType:
                                         const TextInputType.numberWithOptions(
                                             decimal: true),
-                                    decoration: const InputDecoration(
-                                      contentPadding: EdgeInsets.symmetric(
-                                          horizontal: 8, vertical: 6),
-                                      border: OutlineInputBorder(),
-                                      hintText: '0-10',
-                                    ),
-                                    onChanged: (val) {
-                                      scoreItem.marks = double.tryParse(val);
-                                      _recalculate();
-                                    },
+                                    decoration: InputDecoration(contentPadding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6), border: const OutlineInputBorder(), hintText: '0-${_fmtNum(exam.maxMarks)}', errorStyle: const TextStyle(fontSize: 10)),
+ autovalidateMode: AutovalidateMode.always,
+ validator: (v) => _markError(v, exam.maxMarks),
+                                    onChanged: (val) =>
+                                        _onIseMarkChanged(exam, scoreItem, val),
                                   ),
                                 ),
                               ],
@@ -2909,28 +3176,19 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
                           DataCell(Text('${stats.attemptedPercentage}%')),
                         ]),
                         DataRow(cells: [
-                          const DataCell(Text('No. of Students score > 50%',
-                              style: TextStyle(fontWeight: FontWeight.w600))),
+                          DataCell(Text('No. of Students score ≥ ${_fmtNum(pass)}%',
+                              style: const TextStyle(fontWeight: FontWeight.w600))),
                           DataCell(Text('${stats.scoring50Count}')),
                         ]),
                         DataRow(cells: [
-                          const DataCell(Text('% of attainment (>50%)',
-                              style: TextStyle(fontWeight: FontWeight.w600))),
+                          DataCell(Text('% of students who passed',
+                              style: const TextStyle(fontWeight: FontWeight.w600))),
                           DataCell(Text('${stats.scoring50Percentage}%',
                               style: const TextStyle(
                                   fontWeight: FontWeight.bold,
                                   color: AppColors.primary))),
                         ]),
-                        DataRow(cells: [
-                          const DataCell(Text('No. of Students score > 55%',
-                              style: TextStyle(fontWeight: FontWeight.w600))),
-                          DataCell(Text('${stats.scoring55Count}')),
-                        ]),
-                        DataRow(cells: [
-                          const DataCell(Text('% of attainment (>55%)',
-                              style: TextStyle(fontWeight: FontWeight.w600))),
-                          DataCell(Text('${stats.scoring55Percentage}%')),
-                        ]),
+
                         DataRow(cells: [
                           const DataCell(Text('Attainment Level',
                               style: TextStyle(fontWeight: FontWeight.bold))),
@@ -2956,7 +3214,7 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
                               style: TextStyle(fontWeight: FontWeight.w600))),
                           DataCell(Text(exam.mappedCos.isNotEmpty
                               ? exam.mappedCos.join(', ')
-                              : exam.mappedCo)),
+                              : 'Not mapped')),
                         ]),
                       ],
                     ),
@@ -3023,6 +3281,10 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
     Map<String, double> coLevels,
     int stepIndex,
   ) {
+    if (!_repository.isExamConducted(exam.examType)) {
+      return _buildNotConductedTab(exam.examType, stepIndex);
+    }
+    final pass = _repository.config.passingThresholdPercent;
     return SingleChildScrollView(
       padding: const EdgeInsets.all(20),
       child: Column(
@@ -3113,7 +3375,7 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
                                   .copyWith(fontWeight: FontWeight.bold)),
                           const SizedBox(height: 4),
                           Text(
-                              'Type custom Questions, select Max Marks (1–10) & assign Course Outcome (CO)',
+                              'Add the questions, set max marks and map EVERY question to a Course Outcome (CO). Each CO is calculated separately from its own questions, then averaged.',
                               style: AppTypography.caption
                                   .copyWith(color: AppColors.textSecondary)),
                         ],
@@ -3156,7 +3418,9 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
                           color: AppColors.surfaceVariant,
                           borderRadius: BorderRadius.circular(8),
                           border: Border.all(
-                              color: AppColors.primary.withValues(alpha: 0.3)),
+                              color: q.coTag.isEmpty
+                                  ? AppColors.error
+                                  : AppColors.primary.withValues(alpha: 0.3)),
                         ),
                         child: Row(
                           mainAxisSize: MainAxisSize.min,
@@ -3168,14 +3432,19 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
                                     color: AppColors.primary)),
                             const SizedBox(width: 8),
                             DropdownButton<String>(
-                              value: q.coTag,
+                              value: q.coTag.isEmpty ? null : q.coTag,
+                              hint: const Text('Map CO',
+                                  style: TextStyle(
+                                      color: AppColors.error,
+                                      fontWeight: FontWeight.bold,
+                                      fontSize: 12)),
                               isDense: true,
                               underline: const SizedBox(),
                               style: const TextStyle(
                                   fontWeight: FontWeight.bold,
                                   color: AppColors.primary,
                                   fontSize: 12),
-                              items: ['CO1', 'CO2', 'CO3', 'CO4', 'CO5']
+                              items: _repository.coIds
                                   .map((co) => DropdownMenuItem(
                                       value: co, child: Text(co)))
                                   .toList(),
@@ -3224,6 +3493,9 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
                                 onTap: () {
                                   setState(() {
                                     exam.questions.remove(q);
+                                    _cellErrors.removeWhere((k) =>
+                                        k.endsWith('|${q.questionId}') &&
+                                        k.startsWith('${exam.examType}|'));
                                     _recalculate();
                                   });
                                 },
@@ -3240,6 +3512,10 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
               ),
             ),
           ),
+          const SizedBox(height: 12),
+          if (exam.questions.any((q) => q.coTag.isEmpty))
+            _mapCoWarning('Map the CO for ${exam.questions.where((q) => q.coTag.isEmpty).map((q) => q.questionId).join(', ')}. You cannot go to the next step until every question is mapped.'),
+          _buildQuestionMarksEntry(exam),
           const SizedBox(height: 18),
 
           // ─── QUESTION-WISE ATTAINMENT CALCULATION TABLE (SPREADSHEET REPLICA) ───
@@ -3251,12 +3527,12 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Text('Step 2: Question-wise Attainment Metrics Table',
+                  Text('Step 3: Question-wise Attainment Metrics Table',
                       style: AppTypography.h3
                           .copyWith(fontWeight: FontWeight.bold)),
                   const SizedBox(height: 4),
                   Text(
-                      'Calculates Attempted %, Scoring >50%, Scoring >55%, and Attainment Level per Question',
+                      'Calculates attempted %, % of students scoring at least the pass mark, and the Attainment Level per question',
                       style: AppTypography.caption
                           .copyWith(color: AppColors.textSecondary)),
                   const SizedBox(height: 16),
@@ -3265,17 +3541,15 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
                     child: DataTable(
                       headingRowColor:
                           WidgetStateProperty.all(AppColors.primarySoft),
-                      columns: const [
-                        DataColumn(label: Text('Metric / Question')),
-                        DataColumn(label: Text('Max Marks')),
-                        DataColumn(label: Text('Attempted Count')),
-                        DataColumn(label: Text('% Attempted')),
-                        DataColumn(label: Text('Count > 50%')),
-                        DataColumn(label: Text('% Attainment (>50%)')),
-                        DataColumn(label: Text('Count > 55%')),
-                        DataColumn(label: Text('% Attainment (>55%)')),
-                        DataColumn(label: Text('Attainment Level')),
-                        DataColumn(label: Text('Assigned CO')),
+                      columns: [
+                        const DataColumn(label: Text('Metric / Question')),
+                        const DataColumn(label: Text('Max Marks')),
+                        const DataColumn(label: Text('Attempted Count')),
+                        const DataColumn(label: Text('% Attempted')),
+                        DataColumn(label: Text('Count ≥ ${_fmtNum(pass)}%')),
+                        const DataColumn(label: Text('% of students passed')),
+                        const DataColumn(label: Text('Attainment Level')),
+                        const DataColumn(label: Text('Assigned CO')),
                       ],
                       rows: questionStats.map((q) {
                         return DataRow(cells: [
@@ -3289,8 +3563,6 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
                           DataCell(Text('${q.stats.scoring50Percentage}%',
                               style: const TextStyle(
                                   fontWeight: FontWeight.w600))),
-                          DataCell(Text('${q.stats.scoring55Count}')),
-                          DataCell(Text('${q.stats.scoring55Percentage}%')),
                           DataCell(
                             Container(
                               padding: const EdgeInsets.symmetric(
@@ -3308,7 +3580,7 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
                             ),
                           ),
                           DataCell(Chip(
-                              label: Text(q.coTag,
+                              label: Text(q.coTag.isEmpty ? 'Not mapped' : q.coTag,
                                   style: const TextStyle(
                                       fontWeight: FontWeight.bold,
                                       fontSize: 11)),
@@ -3339,12 +3611,11 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
                     crossAxisAlignment: WrapCrossAlignment.center,
                     children: [
                       Text(
-                          'Step 3: CO Average Attainment Summary for ${exam.examType}',
+                          'Step 4: CO Average Attainment Summary for ${exam.examType}',
                           style: AppTypography.h3
                               .copyWith(fontWeight: FontWeight.bold)),
-                      const Chip(
-                        label: Text(
-                            'Threshold Rules: 81-100% = L3 | 61-80% = L2 | 40-60% = L1'),
+                      Chip(
+                        label: Text(_bandSummary()),
                         backgroundColor: AppColors.primarySoft,
                       ),
                     ],
@@ -3366,7 +3637,7 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
                             label: Text('Average Attainment Level',
                                 style: TextStyle(fontWeight: FontWeight.bold))),
                       ],
-                      rows: ['CO1', 'CO2', 'CO3', 'CO4', 'CO5'].map((co) {
+                      rows: _repository.coIds.map((co) {
                         final qLevels = questionStats
                             .where((q) => q.coTag == co)
                             .map((q) =>
@@ -3415,7 +3686,8 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
   void _showAddQuestionDialog(QuestionWiseExamData exam) {
     final idController =
         TextEditingController(text: 'Q${exam.questions.length + 1}');
-    String selectedCo = 'CO1';
+    String? selectedCo;
+    String? dlgError;
     double maxMarks = 5.0;
 
     showDialog(
@@ -3445,16 +3717,22 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
                       Expanded(
                         child: DropdownButtonFormField<String>(
                           value: selectedCo,
-                          decoration: const InputDecoration(
+                          hint: const Text('Select CO'),
+                          decoration: InputDecoration(
                               labelText: 'Mapped CO',
-                              border: OutlineInputBorder()),
-                          items: ['CO1', 'CO2', 'CO3', 'CO4', 'CO5']
+                              errorText: dlgError,
+                              border: const OutlineInputBorder()),
+                          items: _repository.coIds
                               .map((co) =>
                                   DropdownMenuItem(value: co, child: Text(co)))
                               .toList(),
                           onChanged: (val) {
-                            if (val != null)
-                              setDlgState(() => selectedCo = val);
+                            if (val != null) {
+                              setDlgState(() {
+                                selectedCo = val;
+                                dlgError = null;
+                              });
+                            }
                           },
                         ),
                       ),
@@ -3488,12 +3766,20 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
                       foregroundColor: Colors.white),
                   onPressed: () {
                     final qId = idController.text.trim();
+                    if (selectedCo == null) {
+                      setDlgState(() => dlgError = 'Map the CO for this question');
+                      return;
+                    }
+                    if (exam.questions.any((x) => x.questionId == qId)) {
+                      setDlgState(() => dlgError = '$qId already exists');
+                      return;
+                    }
                     if (qId.isNotEmpty) {
                       setState(() {
                         exam.questions.add(QuestionConfig(
                           questionId: qId,
                           maxMarks: maxMarks,
-                          coTag: selectedCo,
+                          coTag: selectedCo ?? '',
                         ));
                         _recalculate();
                       });
@@ -3618,228 +3904,18 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
               style: AppTypography.h3.copyWith(fontWeight: FontWeight.bold)),
           const SizedBox(height: 4),
           Text(
-            'Weighted average scale 1.0 to 3.0: Strongly Agree = 3, Agree = 2, Neutral = 1. Used in 90/10 direct/indirect calculation.',
+            'Type how many students chose each option for every CO. Strongly Agree = 3, Agree = 2, Neutral = 1. For each CO the three numbers together cannot be more than the number of students (${_repository.roster.length}).',
             style:
                 AppTypography.caption.copyWith(color: AppColors.textSecondary),
           ),
           const SizedBox(height: 16),
-          for (final resp in _repository.surveyResponses)
-            Card(
-              margin: const EdgeInsets.only(bottom: 12),
-              shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(12)),
-              child: Padding(
-                padding: const EdgeInsets.all(16),
-                child: LayoutBuilder(
-                  builder: (context, cardConstraints) {
-                    final isNarrow = cardConstraints.maxWidth < 650;
-                    if (isNarrow) {
-                      return Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Wrap(
-                            alignment: WrapAlignment.spaceBetween,
-                            crossAxisAlignment: WrapCrossAlignment.center,
-                            spacing: 8,
-                            runSpacing: 6,
-                            children: [
-                              Container(
-                                padding: const EdgeInsets.symmetric(
-                                    horizontal: 14, vertical: 6),
-                                decoration: BoxDecoration(
-                                  color: AppColors.primary,
-                                  borderRadius: BorderRadius.circular(8),
-                                ),
-                                child: Text(
-                                  resp.coId,
-                                  style: const TextStyle(
-                                    color: Colors.white,
-                                    fontWeight: FontWeight.bold,
-                                    fontSize: 14,
-                                  ),
-                                ),
-                              ),
-                              Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  const Text('Indirect: ',
-                                      style: TextStyle(
-                                          color: AppColors.textSecondary,
-                                          fontSize: 12)),
-                                  Text(
-                                    _getSurveyScore(resp).toStringAsFixed(2),
-                                    style: AppTypography.h3.copyWith(
-                                      fontWeight: FontWeight.bold,
-                                      color: AppColors.primary,
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ],
-                          ),
-                          const SizedBox(height: 12),
-                          const Divider(height: 1),
-                          const SizedBox(height: 10),
-                          if (cardConstraints.maxWidth < 320)
-                            Wrap(
-                              spacing: 12,
-                              runSpacing: 10,
-                              children: [
-                                _buildSurveyCounter(
-                                  'Strongly Agree (3)',
-                                  resp.stronglyAgree3,
-                                  (v) {
-                                    setState(() {
-                                      resp.stronglyAgree3 = v;
-                                      _recalculate();
-                                    });
-                                  },
-                                ),
-                                _buildSurveyCounter(
-                                  'Agree (2)',
-                                  resp.agree2,
-                                  (v) {
-                                    setState(() {
-                                      resp.agree2 = v;
-                                      _recalculate();
-                                    });
-                                  },
-                                ),
-                                _buildSurveyCounter(
-                                  'Neutral (1)',
-                                  resp.neutral1,
-                                  (v) {
-                                    setState(() {
-                                      resp.neutral1 = v;
-                                      _recalculate();
-                                    });
-                                  },
-                                ),
-                              ],
-                            )
-                          else
-                            Row(
-                              children: [
-                                Expanded(
-                                  child: _buildSurveyCounter(
-                                    'Strongly Agree (3)',
-                                    resp.stronglyAgree3,
-                                    (v) {
-                                      setState(() {
-                                        resp.stronglyAgree3 = v;
-                                        _recalculate();
-                                      });
-                                    },
-                                  ),
-                                ),
-                                const SizedBox(width: 6),
-                                Expanded(
-                                  child: _buildSurveyCounter(
-                                    'Agree (2)',
-                                    resp.agree2,
-                                    (v) {
-                                      setState(() {
-                                        resp.agree2 = v;
-                                        _recalculate();
-                                      });
-                                    },
-                                  ),
-                                ),
-                                const SizedBox(width: 6),
-                                Expanded(
-                                  child: _buildSurveyCounter(
-                                    'Neutral (1)',
-                                    resp.neutral1,
-                                    (v) {
-                                      setState(() {
-                                        resp.neutral1 = v;
-                                        _recalculate();
-                                      });
-                                    },
-                                  ),
-                                ),
-                              ],
-                            ),
-                        ],
-                      );
-                    } else {
-                      return Row(
-                        children: [
-                          Container(
-                            width: 60,
-                            height: 44,
-                            alignment: Alignment.center,
-                            decoration: BoxDecoration(
-                              color: AppColors.primary,
-                              borderRadius: BorderRadius.circular(8),
-                            ),
-                            child: Text(
-                              resp.coId,
-                              style: const TextStyle(
-                                  color: Colors.white,
-                                  fontWeight: FontWeight.bold,
-                                  fontSize: 15),
-                            ),
-                          ),
-                          const SizedBox(width: 20),
-                          Expanded(
-                            child: Row(
-                              children: [
-                                Expanded(
-                                  child: _buildSurveyCounter(
-                                      'Strongly Agree (3)', resp.stronglyAgree3,
-                                      (v) {
-                                    setState(() {
-                                      resp.stronglyAgree3 = v;
-                                      _recalculate();
-                                    });
-                                  }),
-                                ),
-                                const SizedBox(width: 16),
-                                Expanded(
-                                  child: _buildSurveyCounter(
-                                      'Agree (2)', resp.agree2, (v) {
-                                    setState(() {
-                                      resp.agree2 = v;
-                                      _recalculate();
-                                    });
-                                  }),
-                                ),
-                                const SizedBox(width: 16),
-                                Expanded(
-                                  child: _buildSurveyCounter(
-                                      'Neutral (1)', resp.neutral1, (v) {
-                                    setState(() {
-                                      resp.neutral1 = v;
-                                      _recalculate();
-                                    });
-                                  }),
-                                ),
-                              ],
-                            ),
-                          ),
-                          const SizedBox(width: 20),
-                          Column(
-                            crossAxisAlignment: CrossAxisAlignment.end,
-                            children: [
-                              Text('Indirect Attainment',
-                                  style: AppTypography.caption.copyWith(
-                                      color: AppColors.textSecondary)),
-                              Text(
-                                _getSurveyScore(resp).toStringAsFixed(2),
-                                style: AppTypography.h3.copyWith(
-                                    fontWeight: FontWeight.bold,
-                                    color: AppColors.primary),
-                              ),
-                            ],
-                          ),
-                        ],
-                      );
-                    }
-                  },
-                ),
-              ),
-            ),
+          if (_repository.config.indirectWeightPercent <= 0)
+            _mapCoWarning('Indirect attainment is switched off in the setup (0%), so the exit survey is not used. You can continue to the report.')
+          else if (_repository.roster.isEmpty)
+            _mapCoWarning('Add students in Roll Call first. The survey totals are checked against the number of students.')
+          else
+            for (final resp in _repository.surveyResponses)
+              _buildSurveyCard(resp),
           const SizedBox(height: 24),
           _buildTabStepFooter(6),
           const SizedBox(height: 30),
@@ -3848,67 +3924,102 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
     );
   }
 
-  double _getSurveyScore(ExitSurveyCoData resp) {
-    final tot = resp.stronglyAgree3 + resp.agree2 + resp.neutral1;
-    if (tot == 0) return 2.50;
-    return ((resp.stronglyAgree3 * 3) +
-            (resp.agree2 * 2) +
-            (resp.neutral1 * 1)) /
-        tot;
-  }
-
-  Widget _buildSurveyCounter(
-      String label, int value, ValueChanged<int> onChanged) {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Text(
-          label,
-          maxLines: 1,
-          overflow: TextOverflow.ellipsis,
-          style: const TextStyle(
-              fontSize: 11,
-              fontWeight: FontWeight.w600,
-              color: AppColors.textSecondary),
-        ),
-        const SizedBox(height: 4),
-        Row(
-          mainAxisSize: MainAxisSize.min,
+  Widget _buildSurveyCard(ExitSurveyCoData resp) {
+    final n = _repository.roster.length;
+    final total = resp.stronglyAgree3 + resp.agree2 + resp.neutral1;
+    final score = _surveyScore(resp);
+    return Card(
+      margin: const EdgeInsets.only(bottom: 12),
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Wrap(
+          spacing: 14,
+          runSpacing: 12,
+          crossAxisAlignment: WrapCrossAlignment.center,
           children: [
-            InkWell(
-              onTap: value > 0 ? () => onChanged(value - 1) : null,
-              borderRadius: BorderRadius.circular(14),
-              child: Padding(
-                padding: const EdgeInsets.all(4),
-                child: Icon(
-                  Icons.remove_circle_outline,
-                  size: 18,
-                  color: value > 0 ? AppColors.textPrimary : AppColors.divider,
-                ),
-              ),
-            ),
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 4),
-              child: Text('$value',
-                  style: const TextStyle(
-                      fontWeight: FontWeight.bold, fontSize: 13)),
-            ),
-            InkWell(
-              onTap: () => onChanged(value + 1),
-              borderRadius: BorderRadius.circular(14),
-              child: Padding(
-                padding: const EdgeInsets.all(4),
-                child: Icon(
-                  Icons.add_circle_outline,
-                  size: 18,
+            Container(
+              width: 60,
+              height: 44,
+              alignment: Alignment.center,
+              decoration: BoxDecoration(
                   color: AppColors.primary,
-                ),
-              ),
+                  borderRadius: BorderRadius.circular(8)),
+              child: Text(resp.coId,
+                  style: const TextStyle(
+                      color: Colors.white,
+                      fontWeight: FontWeight.bold,
+                      fontSize: 15)),
+            ),
+            _surveyField(resp, 'sa', 'Strongly Agree (3)', resp.stronglyAgree3,
+                (v) => resp.stronglyAgree3 = v),
+            _surveyField(resp, 'a', 'Agree (2)', resp.agree2,
+                (v) => resp.agree2 = v),
+            _surveyField(resp, 'n', 'Neutral (1)', resp.neutral1,
+                (v) => resp.neutral1 = v),
+            Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text('Responses: $total / $n',
+                    style: TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                        color: total > n ? AppColors.error : AppColors.textSecondary)),
+                const SizedBox(height: 2),
+                Text(
+                    score == null
+                        ? 'Indirect: –'
+                        : 'Indirect: ${score.toStringAsFixed(2)}',
+                    style: AppTypography.h3.copyWith(
+                        fontWeight: FontWeight.bold, color: AppColors.primary)),
+              ],
             ),
           ],
         ),
-      ],
+      ),
     );
+  }
+
+  Widget _surveyField(ExitSurveyCoData resp, String id, String label,
+      int value, void Function(int) assign) {
+    final n = _repository.roster.length;
+    final key = '${resp.coId}_$id';
+    return SizedBox(
+      width: 140,
+      child: TextFormField(
+        key: ValueKey('sv_${key}_$_marksEpoch'),
+        initialValue: value == 0 ? '' : '$value',
+        keyboardType: TextInputType.number,
+        inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+        decoration: InputDecoration(
+          labelText: label,
+          isDense: true,
+          border: const OutlineInputBorder(),
+          errorText: _surveyErrors[key],
+          errorMaxLines: 2,
+        ),
+        onChanged: (text) {
+          final v = int.tryParse(text.trim()) ?? 0;
+          final others = (resp.stronglyAgree3 + resp.agree2 + resp.neutral1) - value;
+          if (others + v > n) {
+            setState(() => _surveyErrors[key] =
+                'Total ${others + v} is more than $n students');
+            return;
+          }
+          setState(() {
+            _surveyErrors.remove(key);
+            assign(v);
+          });
+          _recalculate();
+        },
+      ),
+    );
+  }
+
+  double? _surveyScore(ExitSurveyCoData resp) {
+    final tot = resp.stronglyAgree3 + resp.agree2 + resp.neutral1;
+    if (tot == 0) return null;
+    return ((resp.stronglyAgree3 * 3) + (resp.agree2 * 2) + (resp.neutral1 * 1)) / tot;
   }
 
   // ─── TAB 6: ATTAINMENT REPORT & PO MATRIX ───────────────────────────────────
@@ -3993,7 +4104,7 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
                             horizontal: 12, vertical: 8),
                       ),
                       icon: const Icon(Icons.tune_rounded, size: 16),
-                      label: const Text('Configure Calculation %',
+                      label: const Text('View locked rules',
                           style: TextStyle(
                               fontWeight: FontWeight.bold, fontSize: 12)),
                       onPressed: _showAttainmentConfigDialog,
@@ -4035,36 +4146,21 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
                         shape: RoundedRectangleBorder(
                             borderRadius: BorderRadius.circular(10)),
                       ),
-                      icon: const Icon(Icons.download_for_offline_outlined,
-                          size: 18),
+                      icon: const Icon(Icons.table_chart_outlined, size: 18),
                       label: const Text(
-                        'Download HTML Audit Report',
+                        'Download Excel (with charts)',
                         style: TextStyle(
                             fontWeight: FontWeight.bold, fontSize: 12.5),
                       ),
-                      onPressed: () {
-                        CopoPdfService.downloadReportHtml(
-                          report: report,
-                          config: _repository.config,
-                          course: _selectedCourse,
-                        );
-                        ScaffoldMessenger.of(context).showSnackBar(
-                          const SnackBar(
-                            content: Text(
-                                'Downloaded standalone HTML audit report file.'),
-                            backgroundColor: AppColors.success,
-                            behavior: SnackBarBehavior.floating,
-                          ),
-                        );
-                      },
+                      onPressed: _downloadExcelReport,
                     ),
                   ],
                 ),
               ],
             ),
           ),
-          const SizedBox(height: 20),
-
+          const SizedBox(height: 16),
+          _buildReportNotes(report),
           const SizedBox(height: 20),
 
           // ─── 1. DIRECT CO ATTAINMENT TABLE (EXCEL REPLICA SCREENSHOT 1) ───
@@ -4076,13 +4172,13 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Text('Direct CO Attainment Table',
+                  Text('Direct CO Attainment – summary of all exams',
                       style: AppTypography.h3.copyWith(
                           fontWeight: FontWeight.bold,
                           color: AppColors.primary)),
                   const SizedBox(height: 4),
                   Text(
-                      'Average of all in-semester & end-semester direct assessments for each Course Outcome',
+                      'Level of every conducted exam for each CO (“–” = the exam did not test that CO). Direct attainment is the weighted average using the exam weights from the setup.',
                       style: AppTypography.caption
                           .copyWith(color: AppColors.textSecondary)),
                   const SizedBox(height: 16),
@@ -4091,23 +4187,15 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
                     child: DataTable(
                       headingRowColor:
                           WidgetStateProperty.all(AppColors.primarySoft),
-                      columns: const [
-                        DataColumn(
+                      columns: [
+                        const DataColumn(
                             label: Text('Course Outcome',
                                 style: TextStyle(fontWeight: FontWeight.bold))),
-                        DataColumn(
-                            label: Text('ISE 1 Attainment',
-                                style: TextStyle(fontWeight: FontWeight.bold))),
-                        DataColumn(
-                            label: Text('ISE 2 Attainment',
-                                style: TextStyle(fontWeight: FontWeight.bold))),
-                        DataColumn(
-                            label: Text('MSE Attainment',
-                                style: TextStyle(fontWeight: FontWeight.bold))),
-                        DataColumn(
-                            label: Text('ESE Attainment',
-                                style: TextStyle(fontWeight: FontWeight.bold))),
-                        DataColumn(
+                        _examHeaderCol('ISE1'),
+                        _examHeaderCol('ISE2'),
+                        _examHeaderCol('MSE'),
+                        _examHeaderCol('ESE'),
+                        const DataColumn(
                             label: Text('Direct Attainment',
                                 style: TextStyle(fontWeight: FontWeight.bold))),
                       ],
@@ -4118,18 +4206,10 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
                                   fontWeight: FontWeight.bold,
                                   fontSize: 13,
                                   color: AppColors.primary))),
-                          DataCell(Text(co.ise1Level != null
-                              ? co.ise1Level!.toDouble().toStringAsFixed(2)
-                              : '-')),
-                          DataCell(Text(co.ise2Level != null
-                              ? co.ise2Level!.toDouble().toStringAsFixed(2)
-                              : '-')),
-                          DataCell(Text(co.mseLevel != null
-                              ? co.mseLevel!.toStringAsFixed(2)
-                              : '-')),
-                          DataCell(Text(co.eseLevel != null
-                              ? co.eseLevel!.toStringAsFixed(2)
-                              : '-')),
+                          DataCell(Text(_examCell('ISE1', co.ise1Level?.toDouble()))),
+                          DataCell(Text(_examCell('ISE2', co.ise2Level?.toDouble()))),
+                          DataCell(Text(_examCell('MSE', co.mseLevel))),
+                          DataCell(Text(_examCell('ESE', co.eseLevel))),
                           DataCell(
                             Container(
                               padding: const EdgeInsets.symmetric(
@@ -4141,7 +4221,9 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
                                 borderRadius: BorderRadius.circular(6),
                               ),
                               child: Text(
-                                co.directAttainment.toStringAsFixed(2),
+                                co.hasDirectData
+                                    ? co.directAttainment.toStringAsFixed(2)
+                                    : 'No data',
                                 style: const TextStyle(
                                     fontWeight: FontWeight.bold,
                                     fontSize: 13.5,
@@ -4149,6 +4231,60 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
                               ),
                             ),
                           ),
+                        ]);
+                      }).toList(),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(height: 20),
+
+          // ─── INDIRECT (COURSE EXIT SURVEY) ───
+          Card(
+            shape:
+                RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+            child: Padding(
+              padding: const EdgeInsets.all(18),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text('Indirect CO Attainment – Course Exit Survey',
+                      style: AppTypography.h3.copyWith(
+                          fontWeight: FontWeight.bold,
+                          color: AppColors.primary)),
+                  const SizedBox(height: 4),
+                  Text(
+                      _repository.config.indirectWeightPercent <= 0
+                          ? 'Indirect attainment is switched off in the setup (weight 0%).'
+                          : 'Indirect = (3 × Strongly Agree + 2 × Agree + 1 × Neutral) ÷ total responses.',
+                      style: AppTypography.caption
+                          .copyWith(color: AppColors.textSecondary)),
+                  const SizedBox(height: 14),
+                  SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    child: DataTable(
+                      headingRowColor:
+                          WidgetStateProperty.all(AppColors.primarySoft),
+                      columns: const [
+                        DataColumn(label: Text('Course Outcome', style: TextStyle(fontWeight: FontWeight.bold))),
+                        DataColumn(label: Text('Strongly Agree')),
+                        DataColumn(label: Text('Agree')),
+                        DataColumn(label: Text('Neutral')),
+                        DataColumn(label: Text('Responses')),
+                        DataColumn(label: Text('Indirect Attainment', style: TextStyle(fontWeight: FontWeight.bold))),
+                      ],
+                      rows: _repository.surveyResponses.map((x) {
+                        final tot = x.stronglyAgree3 + x.agree2 + x.neutral1;
+                        final sc = _surveyScore(x);
+                        return DataRow(cells: [
+                          DataCell(Text(x.coId, style: const TextStyle(fontWeight: FontWeight.bold, color: AppColors.primary))),
+                          DataCell(Text('${x.stronglyAgree3}')),
+                          DataCell(Text('${x.agree2}')),
+                          DataCell(Text('${x.neutral1}')),
+                          DataCell(Text('$tot')),
+                          DataCell(Text(sc == null ? '–' : sc.toStringAsFixed(2), style: const TextStyle(fontWeight: FontWeight.bold))),
                         ]);
                       }).toList(),
                     ),
@@ -4179,10 +4315,9 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
                               fontWeight: FontWeight.bold,
                               color: AppColors.primary)),
                       Tooltip(
-                        message:
-                            'Click to edit Target Benchmark & Calculation Rules',
+                        message: 'Rules were fixed at the start (tap to view)',
                         child: ActionChip(
-                          avatar: const Icon(Icons.edit_rounded,
+                          avatar: const Icon(Icons.lock_outline,
                               size: 14, color: AppColors.primary),
                           label: Text(
                               'Target: ${_repository.config.targetBenchmark.toStringAsFixed(2)} / 3.00'),
@@ -4246,8 +4381,9 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
                                   fontWeight: FontWeight.bold, fontSize: 13))),
                           DataCell(
                               Text(co.directAttainment.toStringAsFixed(2))),
-                          DataCell(
-                              Text(co.indirectAttainment.toStringAsFixed(2))),
+                          DataCell(Text(co.surveyCollected
+                              ? co.indirectAttainment.toStringAsFixed(2)
+                              : 'not collected')),
                           DataCell(Text(co.finalAttainment.toStringAsFixed(2),
                               style: const TextStyle(
                                   fontWeight: FontWeight.bold,
@@ -4395,7 +4531,7 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
                                     fontWeight: FontWeight.bold)))),
                       ],
                       rows: [
-                        ...List.generate(5, (rIdx) {
+                        ...List.generate(_repository.coCount, (rIdx) {
                           return DataRow(cells: [
                             DataCell(Text('CO${rIdx + 1}',
                                 style: const TextStyle(
@@ -5052,7 +5188,7 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
                         _buildFormulaCard(
                           title: '5. Direct Attainment per CO',
                           formula:
-                              '• Direct Attainment(CO) = Average of applicable [ISE 1, ISE 2, MSE Level, ESE Level]',
+                              '• Direct Attainment(CO) = Weighted average of the levels of the exams that tested the CO (weights are set in Exam weights; equal by default)\n• An exam with no marks entered is skipped, not counted as Level 0',
                           description:
                               'Aggregates all direct in-semester and end-semester assessments that tested that specific CO.',
                           color: const Color(0xFF0891B2),
@@ -5061,16 +5197,16 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
                         _buildFormulaCard(
                           title: '6. Final CO Attainment & Target Benchmark',
                           formula:
-                              '• Final CO Attainment = (0.90 × Direct Attainment) + (0.10 × Indirect Survey)\n• Status: ATTAINED if Final Attainment ≥ Target Level (e.g., 2.50), else NOT ATTAINED\n• Overall Course Attainment = ∑ Final CO Attainment (CO1..CO5) / 5',
+                              '• Final CO Attainment = (Direct weight × Direct) + (Indirect weight × Indirect Survey), weights from Rules\n• If no survey answers were entered for a CO, Final = Direct only\n• Status: ATTAINED if Final Attainment ≥ Target Level, else NOT ATTAINED\n• Overall Course Attainment = average of Final CO Attainment over the COs that have exam data',
                           description:
-                              'Applies standard 90% direct evaluation + 10% indirect survey weighting.',
+                              'Applies the direct / indirect split chosen in Rules (for example 80/20 or 90/10).',
                           color: const Color(0xFF2563EB),
                         ),
                         const SizedBox(height: 14),
                         _buildFormulaCard(
                           title: '7. Program Outcome (PO & PSO) Attainment',
                           formula:
-                              '• Correlation Sum = ∑ (Correlation_i) for i = 1..5\n• If Correlation Sum > 0:\n    PO Attainment = ∑ (Correlation_i × Final CO Attainment_i) / Correlation Sum\n• If Correlation Sum == 0:\n    Not Mapped (N/A)',
+                              '• Correlation Sum = ∑ (Correlation_i) over all COs of the course\n• If Correlation Sum > 0:\n    PO Attainment = ∑ (Correlation_i × Final CO Attainment_i) / Correlation Sum\n• If Correlation Sum == 0:\n    Not Mapped (N/A)',
                           description:
                               'Correlation weights (1: Low, 2: Medium, 3: High) from the master matrix weigh each CO’s final attainment to determine institutional PO attainment.',
                           color: const Color(0xFFBE185D),
@@ -5181,434 +5317,674 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
     );
   }
 
-  // ─── DYNAMIC ATTAINMENT CALCULATION RULES MODAL ────────────────────────────
+  // ─── COURSE SETUP (asked once, then locked) ─────────────────────────────────
 
-  void _showAttainmentConfigDialog() {
-    final currentCfg = _repository.config;
-    double passingCutoff = currentCfg.passingThresholdPercent;
-    double directWeight = currentCfg.directWeightPercent;
-    double indirectWeight = currentCfg.indirectWeightPercent;
-    double level3 = currentCfg.level3CutoffPercent;
-    double level2 = currentCfg.level2CutoffPercent;
-    double level1 = currentCfg.level1CutoffPercent;
-    double target = currentCfg.targetBenchmark;
+  double? _sNum(String key) => double.tryParse(_sc![key]!.text.trim());
 
-    showDialog(
-      context: context,
-      builder: (ctx) {
-        return StatefulBuilder(
-          builder: (context, setDialogState) {
-            return Dialog(
-              shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(16)),
-              child: ConstrainedBox(
-                constraints: const BoxConstraints(maxWidth: 640),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Container(
-                      padding: const EdgeInsets.symmetric(
-                          horizontal: 20, vertical: 16),
-                      decoration: const BoxDecoration(
-                        color: AppColors.primary,
-                        borderRadius:
-                            BorderRadius.vertical(top: Radius.circular(16)),
-                      ),
-                      child: Row(
-                        children: [
-                          Container(
-                            padding: const EdgeInsets.all(6),
-                            decoration: BoxDecoration(
-                              color: Colors.white.withValues(alpha: 0.15),
-                              borderRadius: BorderRadius.circular(8),
-                            ),
-                            child: const Icon(Icons.tune_rounded,
-                                color: Colors.white, size: 22),
-                          ),
-                          const SizedBox(width: 12),
-                          const Expanded(
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Text(
-                                  'Dynamic Attainment Rules & Calculation %',
-                                  style: TextStyle(
-                                      color: Colors.white,
-                                      fontSize: 16,
-                                      fontWeight: FontWeight.bold),
-                                ),
-                                Text(
-                                  'Faculty customizable passing cutoff, direct/indirect weighting & rubric cutoffs',
-                                  style: TextStyle(
-                                      color: Colors.white70, fontSize: 12),
-                                ),
-                              ],
-                            ),
-                          ),
-                          IconButton(
-                            icon: const Icon(Icons.close, color: Colors.white),
-                            onPressed: () => Navigator.of(ctx).pop(),
-                          ),
-                        ],
-                      ),
-                    ),
-                    Flexible(
-                      child: SingleChildScrollView(
-                        padding: const EdgeInsets.all(20),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            // 1. Student Passing Threshold
-                            _buildConfigSectionTitle(
-                                '1. Student Passing Cutoff (% of Max Marks)',
-                                'Students scoring ≥ this % are counted as benchmark achievers.'),
-                            const SizedBox(height: 8),
-                            Row(
-                              children: [40.0, 50.0, 55.0, 60.0].map((val) {
-                                final isSelected =
-                                    (passingCutoff - val).abs() < 0.5;
-                                return Padding(
-                                  padding: const EdgeInsets.only(right: 8),
-                                  child: ChoiceChip(
-                                    label: Text('${val.toInt()}% Cutoff'),
-                                    selected: isSelected,
-                                    selectedColor: AppColors.primarySoft,
-                                    labelStyle: TextStyle(
-                                      color: isSelected
-                                          ? AppColors.primary
-                                          : AppColors.textPrimary,
-                                      fontWeight: isSelected
-                                          ? FontWeight.bold
-                                          : FontWeight.normal,
-                                    ),
-                                    onSelected: (sel) {
-                                      if (sel)
-                                        setDialogState(
-                                            () => passingCutoff = val);
-                                    },
-                                  ),
-                                );
-                              }).toList(),
-                            ),
-                            Slider(
-                              value: passingCutoff,
-                              min: 30.0,
-                              max: 75.0,
-                              divisions: 9,
-                              label: '${passingCutoff.toInt()}%',
-                              activeColor: AppColors.primary,
-                              onChanged: (v) =>
-                                  setDialogState(() => passingCutoff = v),
-                            ),
-                            const SizedBox(height: 16),
+  void _initSetupForm() {
+    final r = _repository;
+    final had = r.bandL3Min > 0; // true when coming back through "Reset setup"
+    String pre(double v) => (had && v > 0) ? _fmtNum(v) : '';
+    final cfg = r.config;
+    _sOn = {for (final e in CopoRepository.examNames) e: r.isExamConducted(e)};
+    _sc = {
+      for (final e in CopoRepository.examNames)
+        'w_$e': TextEditingController(text: pre(r.examWeights[e] ?? 0)),
+      'pass': TextEditingController(text: pre(cfg.passingThresholdPercent)),
+      'l3': TextEditingController(text: pre(r.bandL3Min)),
+      'l2': TextEditingController(text: pre(r.bandL2Min)),
+      'l1': TextEditingController(text: pre(r.bandL1Min)),
+      'direct': TextEditingController(text: pre(cfg.directWeightPercent)),
+      'indirect': TextEditingController(text: had ? _fmtNum(cfg.indirectWeightPercent) : ''),
+      'target': TextEditingController(text: pre(cfg.targetBenchmark)),
+    };
+    _setupError = null;
+  }
 
-                            // 2. Internal vs External Assessment Split
-                            _buildConfigSectionTitle(
-                                '2. Direct Component Split (Internal vs. External Exam)',
-                                'Weightage given to In-Sem (ISE/MSE) vs. External (ESE) University exams.'),
-                            const SizedBox(height: 8),
-                            Row(
-                              children: [
-                                Expanded(
-                                  child: OutlinedButton(
-                                    style: OutlinedButton.styleFrom(
-                                      backgroundColor: (_repository.config
-                                                  .internalWeightPercent ==
-                                              20.0)
-                                          ? AppColors.primarySoft
-                                          : null,
-                                      side: BorderSide(
-                                          color: (_repository.config
-                                                      .internalWeightPercent ==
-                                                  20.0)
-                                              ? AppColors.primary
-                                              : AppColors.border),
-                                    ),
-                                    onPressed: () => setDialogState(() {}),
-                                    child: const Text(
-                                        '20% Internal : 80% External',
-                                        style: TextStyle(
-                                            fontSize: 11.5,
-                                            fontWeight: FontWeight.bold)),
-                                  ),
-                                ),
-                                const SizedBox(width: 8),
-                                Expanded(
-                                  child: OutlinedButton(
-                                    style: OutlinedButton.styleFrom(
-                                      backgroundColor: (_repository.config
-                                                  .internalWeightPercent ==
-                                              30.0)
-                                          ? AppColors.primarySoft
-                                          : null,
-                                      side: BorderSide(
-                                          color: (_repository.config
-                                                      .internalWeightPercent ==
-                                                  30.0)
-                                              ? AppColors.primary
-                                              : AppColors.border),
-                                    ),
-                                    onPressed: () => setDialogState(() {}),
-                                    child: const Text(
-                                        '30% Internal : 70% External',
-                                        style: TextStyle(
-                                            fontSize: 11.5,
-                                            fontWeight: FontWeight.bold)),
-                                  ),
-                                ),
-                              ],
-                            ),
-                            const SizedBox(height: 16),
-
-                            // 3. Direct vs Indirect Split
-                            _buildConfigSectionTitle(
-                                '3. Direct Assessment vs. Indirect Exit Survey Split',
-                                'Standard Autonomous institutes use 80:20 or 90:10.'),
-                            const SizedBox(height: 8),
-                            Row(
-                              children: [
-                                Expanded(
-                                  child: OutlinedButton(
-                                    style: OutlinedButton.styleFrom(
-                                      backgroundColor: directWeight == 80.0
-                                          ? AppColors.primarySoft
-                                          : null,
-                                      side: BorderSide(
-                                          color: directWeight == 80.0
-                                              ? AppColors.primary
-                                              : AppColors.border),
-                                    ),
-                                    onPressed: () => setDialogState(() {
-                                      directWeight = 80.0;
-                                      indirectWeight = 20.0;
-                                    }),
-                                    child: const Text('80% Direct : 20% Survey',
-                                        style: TextStyle(
-                                            fontSize: 12,
-                                            fontWeight: FontWeight.bold)),
-                                  ),
-                                ),
-                                const SizedBox(width: 8),
-                                Expanded(
-                                  child: OutlinedButton(
-                                    style: OutlinedButton.styleFrom(
-                                      backgroundColor: directWeight == 90.0
-                                          ? AppColors.primarySoft
-                                          : null,
-                                      side: BorderSide(
-                                          color: directWeight == 90.0
-                                              ? AppColors.primary
-                                              : AppColors.border),
-                                    ),
-                                    onPressed: () => setDialogState(() {
-                                      directWeight = 90.0;
-                                      indirectWeight = 10.0;
-                                    }),
-                                    child: const Text('90% Direct : 10% Survey',
-                                        style: TextStyle(
-                                            fontSize: 12,
-                                            fontWeight: FontWeight.bold)),
-                                  ),
-                                ),
-                              ],
-                            ),
-                            const SizedBox(height: 10),
-                            Text(
-                                'Active Split: Direct ${directWeight.toInt()}%  ·  Survey ${indirectWeight.toInt()}%',
-                                style: const TextStyle(
-                                    fontWeight: FontWeight.w600, fontSize: 12)),
-                            Slider(
-                              value: directWeight,
-                              min: 60.0,
-                              max: 100.0,
-                              divisions: 8,
-                              label: '${directWeight.toInt()}% Direct',
-                              activeColor: AppColors.secondary,
-                              onChanged: (v) => setDialogState(() {
-                                directWeight = v;
-                                indirectWeight = 100.0 - v;
-                              }),
-                            ),
-                            const SizedBox(height: 16),
-
-                            // 4. Target Attainment Benchmark
-                            _buildConfigSectionTitle(
-                                '4. NBA Target Attainment Benchmark',
-                                'Target performance score on a 1.00 to 3.00 scale (e.g., 2.25).'),
-                            const SizedBox(height: 8),
-                            Row(
-                              children:
-                                  [1.80, 2.00, 2.25, 2.50, 2.75].map((val) {
-                                final isSelected = (target - val).abs() < 0.05;
-                                return Padding(
-                                  padding: const EdgeInsets.only(right: 8),
-                                  child: ChoiceChip(
-                                    label: Text(
-                                        'Target ${val.toStringAsFixed(2)}'),
-                                    selected: isSelected,
-                                    selectedColor:
-                                        AppColors.success.withOpacity(0.2),
-                                    labelStyle: TextStyle(
-                                      color: isSelected
-                                          ? AppColors.success
-                                          : AppColors.textPrimary,
-                                      fontWeight: isSelected
-                                          ? FontWeight.bold
-                                          : FontWeight.normal,
-                                    ),
-                                    onSelected: (sel) {
-                                      if (sel)
-                                        setDialogState(() => target = val);
-                                    },
-                                  ),
-                                );
-                              }).toList(),
-                            ),
-                            const SizedBox(height: 4),
-                            Row(
-                              children: [
-                                Expanded(
-                                  child: Slider(
-                                    value: target,
-                                    min: 1.50,
-                                    max: 3.00,
-                                    divisions: 30,
-                                    label: target.toStringAsFixed(2),
-                                    activeColor: AppColors.success,
-                                    onChanged: (v) => setDialogState(() =>
-                                        target =
-                                            double.parse(v.toStringAsFixed(2))),
-                                  ),
-                                ),
-                                Container(
-                                  padding: const EdgeInsets.symmetric(
-                                      horizontal: 12, vertical: 6),
-                                  decoration: BoxDecoration(
-                                    color: AppColors.primarySoft,
-                                    borderRadius: BorderRadius.circular(8),
-                                  ),
-                                  child: Text(
-                                    '${target.toStringAsFixed(2)} / 3.00',
-                                    style: const TextStyle(
-                                        fontWeight: FontWeight.bold,
-                                        color: AppColors.primary),
-                                  ),
-                                ),
-                              ],
-                            ),
-                            const SizedBox(height: 16),
-
-                            // 5. Live Formula Summary Preview
-                            Container(
-                              padding: const EdgeInsets.all(12),
-                              decoration: BoxDecoration(
-                                color: const Color(0xFFF1F5F9),
-                                borderRadius: BorderRadius.circular(10),
-                                border: Border.all(color: AppColors.border),
-                              ),
-                              child: Row(
-                                children: [
-                                  const Icon(Icons.verified,
-                                      color: AppColors.secondary, size: 20),
-                                  const SizedBox(width: 10),
-                                  Expanded(
-                                    child: Text(
-                                      'Active Formula: Final CO = (${(directWeight / 100).toStringAsFixed(2)} × Direct) + (${(indirectWeight / 100).toStringAsFixed(2)} × Survey)\nPassing Benchmark: ${passingCutoff.toInt()}% of Max Marks · Target: ${target.toStringAsFixed(2)}',
-                                      style: const TextStyle(
-                                          fontSize: 11.5,
-                                          fontWeight: FontWeight.w600,
-                                          color: AppColors.textPrimary),
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                    Container(
-                      padding: const EdgeInsets.symmetric(
-                          horizontal: 20, vertical: 14),
-                      decoration: const BoxDecoration(
-                        border:
-                            Border(top: BorderSide(color: AppColors.border)),
-                      ),
-                      child: Row(
-                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                        children: [
-                          TextButton(
-                            onPressed: () {
-                              setDialogState(() {
-                                passingCutoff = 50.0;
-                                directWeight = 80.0;
-                                indirectWeight = 20.0;
-                                target = 2.25;
-                              });
-                            },
-                            child: const Text('Reset Defaults'),
-                          ),
-                          ElevatedButton.icon(
-                            style: ElevatedButton.styleFrom(
-                              backgroundColor: AppColors.secondary,
-                              foregroundColor: Colors.white,
-                              padding: const EdgeInsets.symmetric(
-                                  horizontal: 20, vertical: 12),
-                            ),
-                            icon: const Icon(Icons.check_circle_outline,
-                                size: 18),
-                            label: const Text('Apply & Recalculate Now',
-                                style: TextStyle(fontWeight: FontWeight.bold)),
-                            onPressed: () {
-                              final newConfig = AttainmentConfig(
-                                passingThresholdPercent: passingCutoff,
-                                directWeightPercent: directWeight,
-                                indirectWeightPercent: indirectWeight,
-                                level3CutoffPercent: level3,
-                                level2CutoffPercent: level2,
-                                level1CutoffPercent: level1,
-                                targetBenchmark: target,
-                              );
-                              _repository.updateConfig(newConfig);
-                              _recalculate();
-                              Navigator.of(ctx).pop();
-                              ScaffoldMessenger.of(context).showSnackBar(
-                                SnackBar(
-                                  content: Text(
-                                      'Attainment Rules Updated: Direct ${directWeight.toInt()}%, Survey ${indirectWeight.toInt()}%, Cutoff ${passingCutoff.toInt()}%. Recalculated!'),
-                                  backgroundColor: AppColors.success,
-                                  behavior: SnackBarBehavior.floating,
-                                ),
-                              );
-                            },
-                          ),
-                        ],
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            );
-          },
-        );
-      },
+  Widget _setupField(String key, String label,
+      {String suffix = '%', String? hint, double width = 150, bool enabled = true}) {
+    return SizedBox(
+      width: width,
+      child: TextField(
+        controller: _sc![key],
+        enabled: enabled,
+        keyboardType: const TextInputType.numberWithOptions(decimal: true),
+        inputFormatters: [FilteringTextInputFormatter.allow(RegExp(r'[0-9.]'))],
+        decoration: InputDecoration(
+          labelText: label,
+          hintText: hint,
+          suffixText: suffix,
+          isDense: true,
+          border: const OutlineInputBorder(),
+        ),
+        onChanged: (_) => setState(() => _setupError = null),
+      ),
     );
   }
 
-  Widget _buildConfigSectionTitle(String title, String subtitle) {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Text(title,
-            style: const TextStyle(
-                fontWeight: FontWeight.bold,
-                fontSize: 13.5,
-                color: AppColors.textPrimary)),
-        Text(subtitle,
-            style:
-                const TextStyle(fontSize: 11, color: AppColors.textSecondary)),
-      ],
+  Widget _setupCard(String number, String title, String subtitle, Widget child) {
+    return Card(
+      margin: const EdgeInsets.only(bottom: 14),
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+      child: Padding(
+        padding: const EdgeInsets.all(18),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text('$number. $title',
+                style: AppTypography.h3.copyWith(fontWeight: FontWeight.bold)),
+            const SizedBox(height: 4),
+            Text(subtitle,
+                style: const TextStyle(
+                    fontSize: 12.5, color: AppColors.textSecondary)),
+            const SizedBox(height: 14),
+            child,
+          ],
+        ),
+      ),
     );
+  }
+
+  Widget _buildSetupGate() {
+    if (_sc == null) _initSetupForm();
+    final names = CopoRepository.examNames;
+    double wsum = 0;
+    for (final e in names) {
+      if (_sOn[e] == true) wsum += _sNum('w_$e') ?? 0;
+    }
+    final l3 = _sNum('l3'), l2 = _sNum('l2'), l1 = _sNum('l1');
+    final pass = _sNum('pass');
+    String rng(double? a, double? b) =>
+        (a == null || b == null) ? '…' : '${_fmtNum(a)}% – ${_fmtNum(b)}%';
+    final passTxt = pass == null ? 'the pass mark' : '${_fmtNum(pass)}% of maximum marks';
+
+    return Scaffold(
+      backgroundColor: AppColors.background,
+      appBar: AppBar(
+        backgroundColor: AppColors.primary,
+        foregroundColor: Colors.white,
+        leading: IconButton(
+          icon: const Icon(Icons.arrow_back),
+          tooltip: 'Back to subjects',
+          onPressed: () => setState(() => _hasStartedMapping = false),
+        ),
+        title: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text('Set the rules for this course',
+                style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
+            Text('${_repository.master.courseCode} · ${_repository.master.courseName}',
+                style: const TextStyle(fontSize: 11, color: Colors.white70),
+                overflow: TextOverflow.ellipsis),
+          ],
+        ),
+      ),
+      body: SafeArea(
+        child: Center(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 780),
+            child: ListView(
+              padding: const EdgeInsets.all(20),
+              children: [
+                Container(
+                  padding: const EdgeInsets.all(14),
+                  margin: const EdgeInsets.only(bottom: 14),
+                  decoration: BoxDecoration(
+                    color: AppColors.primarySoft,
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  child: const Text(
+                    'Fill in every value below before any marks are entered. Once you confirm, the rules are locked for this course so the calculation stays consistent. (You can still unlock them later with "Reset setup" — your marks are kept.)',
+                    style: TextStyle(fontSize: 12.5, height: 1.35),
+                  ),
+                ),
+                _setupCard('1', 'Exams conducted and their weight',
+                    'Switch off an exam that was not conducted. The weights of the conducted exams must add up to 100%.',
+                    Column(children: [
+                      for (final e in names)
+                        Padding(
+                          padding: const EdgeInsets.only(bottom: 10),
+                          child: Row(children: [
+                            Switch(
+                              value: _sOn[e] == true,
+                              onChanged: (v) => setState(() {
+                                _sOn[e] = v;
+                                _setupError = null;
+                              }),
+                            ),
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(_examLabel(e),
+                                      style: const TextStyle(
+                                          fontWeight: FontWeight.w600)),
+                                  if (_sOn[e] != true)
+                                    const Text('Not conducted',
+                                        style: TextStyle(
+                                            fontSize: 11.5,
+                                            color: AppColors.textSecondary)),
+                                ],
+                              ),
+                            ),
+                            _setupField('w_$e', 'Weight',
+                                width: 120, enabled: _sOn[e] == true),
+                          ]),
+                        ),
+                      Align(
+                        alignment: Alignment.centerRight,
+                        child: Text(
+                          'Total: ${_fmtNum(wsum)}% (must be 100%)',
+                          style: TextStyle(
+                              fontWeight: FontWeight.bold,
+                              color: (wsum - 100).abs() < 0.01
+                                  ? AppColors.success
+                                  : AppColors.error),
+                        ),
+                      ),
+                    ])),
+                _setupCard('2', 'Pass mark (applies to ISE, MSE and ESE)',
+                    'A student is counted as "passed" in a question or exam when marks are at least this % of the maximum marks.',
+                    _setupField('pass', 'Pass mark', hint: 'e.g. 50', width: 200)),
+                _setupCard('3', 'Attainment levels (% of students who passed)',
+                    'Enter the % of students who must score at least the pass mark for each level. One set of levels is used for the whole course.',
+                    Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Wrap(spacing: 12, runSpacing: 12, children: [
+                          _setupField('l3', 'Level 3 starts at', hint: 'e.g. 81'),
+                          _setupField('l2', 'Level 2 starts at', hint: 'e.g. 61'),
+                          _setupField('l1', 'Level 1 starts at', hint: 'e.g. 40'),
+                        ]),
+                        const SizedBox(height: 12),
+                        Container(
+                          width: double.infinity,
+                          padding: const EdgeInsets.all(12),
+                          decoration: BoxDecoration(
+                            color: AppColors.surfaceVariant,
+                            borderRadius: BorderRadius.circular(8),
+                          ),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text('Level 3: ${rng(l3, l3 == null ? null : 100)} of students must score ≥ $passTxt'),
+                              Text('Level 2: ${rng(l2, l3 == null ? null : l3 - 1)}'),
+                              Text('Level 1: ${rng(l1, l2 == null ? null : l2 - 1)}'),
+                              Text('Level 0: ${l1 == null ? '…' : 'below ${_fmtNum(l1)}%'}'),
+                            ],
+                          ),
+                        ),
+                      ],
+                    )),
+                _setupCard('4', 'Direct and Indirect weights',
+                    'Final CO attainment = Direct × weight + Indirect (course exit survey) × weight. Use Indirect 0% and Direct 100% if no survey is taken.',
+                    Wrap(spacing: 12, runSpacing: 12, children: [
+                      _setupField('direct', 'Direct (exams)', hint: 'e.g. 80'),
+                      _setupField('indirect', 'Indirect (survey)', hint: 'e.g. 20'),
+                    ])),
+                _setupCard('5', 'Target attainment',
+                    'A CO is "attained" when its final attainment is at least this value (out of 3).',
+                    _setupField('target', 'Target', suffix: '/ 3', hint: 'e.g. 2.0', width: 200)),
+                Container(
+                  padding: const EdgeInsets.all(12),
+                  decoration: BoxDecoration(
+                    color: AppColors.warningLight,
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  child: const Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Icon(Icons.lock_outline, size: 18),
+                      SizedBox(width: 8),
+                      Expanded(
+                          child: Text(
+                              'After you confirm, these rules cannot be changed while you work. Please check them carefully.',
+                              style: TextStyle(fontSize: 12.5))),
+                    ],
+                  ),
+                ),
+                if (_setupError != null)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 10),
+                    child: Text(_setupError!,
+                        style: const TextStyle(
+                            color: AppColors.error, fontWeight: FontWeight.w600)),
+                  ),
+                const SizedBox(height: 14),
+                Align(
+                  alignment: Alignment.centerRight,
+                  child: ElevatedButton.icon(
+                    style: ElevatedButton.styleFrom(
+                      backgroundColor: AppColors.secondary,
+                      foregroundColor: Colors.white,
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 22, vertical: 14),
+                    ),
+                    icon: const Icon(Icons.lock_outline),
+                    label: const Text('Confirm and lock rules'),
+                    onPressed: _confirmSetup,
+                  ),
+                ),
+                const SizedBox(height: 30),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _confirmSetup() async {
+    final names = CopoRepository.examNames;
+    final weights = {for (final e in names) e: _sNum('w_$e')};
+    final msg = CopoRepository.validateSetup(
+      conducted: _sOn,
+      weights: weights,
+      passPct: _sNum('pass'),
+      l3Min: _sNum('l3'),
+      l2Min: _sNum('l2'),
+      l1Min: _sNum('l1'),
+      directPct: _sNum('direct'),
+      indirectPct: _sNum('indirect'),
+      target: _sNum('target'),
+    );
+    if (msg != null) {
+      setState(() => _setupError = msg);
+      await _showAlert('Complete the setup', msg);
+      return;
+    }
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Lock these rules?'),
+        content: const Text(
+            'They will stay fixed for this course while you enter marks and calculate attainment.'),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('Check again')),
+          ElevatedButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('Lock rules')),
+        ],
+      ),
+    );
+    if (ok != true || !mounted) return;
+    setState(() {
+      _repository.lockSetup(
+        conducted: _sOn,
+        weights: weights,
+        passPct: _sNum('pass')!,
+        l3Min: _sNum('l3')!,
+        l2Min: _sNum('l2')!,
+        l1Min: _sNum('l1')!,
+        directPct: _sNum('direct')!,
+        indirectPct: _sNum('indirect')!,
+        target: _sNum('target')!,
+      );
+      _sc = null;
+      _resetTabs();
+      _refreshReport();
+    });
+  }
+
+  String _bandSummary() {
+    final r = _repository;
+    if (r.bandL3Min <= 0) return 'Levels not set';
+    return 'L3: ${_fmtNum(r.bandL3Min)}–100% · L2: ${_fmtNum(r.bandL2Min)}–${_fmtNum(r.bandL3Min - 1)}% · L1: ${_fmtNum(r.bandL1Min)}–${_fmtNum(r.bandL2Min - 1)}%';
+  }
+
+  /// Read-only summary of the locked rules, with a warned "Reset setup".
+  Future<void> _showAttainmentConfigDialog() async {
+    final r = _repository;
+    final cfg = r.config;
+    Widget row(String a, String b) => Padding(
+          padding: const EdgeInsets.only(bottom: 8),
+          child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            SizedBox(
+                width: 130,
+                child: Text(a,
+                    style: const TextStyle(
+                        color: AppColors.textSecondary, fontSize: 12.5))),
+            Expanded(
+                child: Text(b,
+                    style: const TextStyle(
+                        fontWeight: FontWeight.w600, fontSize: 13))),
+          ]),
+        );
+    final reset = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Row(children: [
+          const Icon(Icons.lock_outline, size: 20),
+          const SizedBox(width: 8),
+          Expanded(child: Text('Rules for ${r.master.courseCode} (locked)')),
+        ]),
+        content: SizedBox(
+          width: 460,
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                for (final e in CopoRepository.examNames)
+                  row(_examLabel(e),
+                      r.isExamConducted(e) ? 'Weight ${_fmtNum(r.examWeights[e] ?? 0)}%' : 'Not conducted'),
+                const Divider(),
+                row('Pass mark', '≥ ${_fmtNum(cfg.passingThresholdPercent)}% of maximum marks'),
+                row('Levels (% of students)', _bandSummary()),
+                row('Direct / Indirect', '${_fmtNum(cfg.directWeightPercent)}% / ${_fmtNum(cfg.indirectWeightPercent)}%'),
+                row('Target', '${cfg.targetBenchmark.toStringAsFixed(2)} / 3'),
+              ],
+            ),
+          ),
+        ),
+        actions: [
+          TextButton(
+            style: TextButton.styleFrom(foregroundColor: AppColors.error),
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Reset setup…'),
+          ),
+          ElevatedButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('Close')),
+        ],
+      ),
+    );
+    if (reset == true && mounted) await _confirmResetSetup();
+  }
+
+  Future<void> _confirmResetSetup() async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Reset the setup?'),
+        content: const Text(
+            'This unlocks the rules and clears the calculated results. The marks and survey numbers you entered stay. You must confirm the setup again before the report is shown.'),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('Cancel')),
+          ElevatedButton(
+              style: ElevatedButton.styleFrom(
+                  backgroundColor: AppColors.error,
+                  foregroundColor: Colors.white),
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('Reset setup')),
+        ],
+      ),
+    );
+    if (ok != true || !mounted) return;
+    setState(() {
+      _repository.resetSetup();
+      _sc = null;
+      _resetTabs();
+    });
+  }
+
+  // ─── MANUAL MARK ENTRY HELPERS ──────────────────────────────────────────────
+
+  String? _markError(String? v, double max) {
+    final t = (v ?? '').trim();
+    if (t.isEmpty) return null;
+    final n = double.tryParse(t);
+    if (n == null) return 'Number only';
+    if (n < 0 || n > max) return '0–${_fmtNum(max)}';
+    return null;
+  }
+
+  void _onIseMarkChanged(IseExamData exam, StudentIseScore item, String val) {
+    final key = '${exam.examType}|${item.rollNo}';
+    final t = val.trim();
+    final n = double.tryParse(t);
+    if (t.isEmpty) {
+      _cellErrors.remove(key);
+      item.marks = null;
+    } else if (n == null || n < 0 || n > exam.maxMarks) {
+      _cellErrors.add(key);
+      item.marks = null;
+    } else {
+      _cellErrors.remove(key);
+      item.marks = n;
+    }
+    _recalculate();
+  }
+
+  StudentQuestionScore _scoreFor(QuestionWiseExamData exam, String roll) {
+    var i = exam.studentScores.indexWhere((s) => s.rollNo == roll);
+    if (i == -1) {
+      exam.studentScores.add(StudentQuestionScore(rollNo: roll, scores: {}));
+      i = exam.studentScores.length - 1;
+    }
+    return exam.studentScores[i];
+  }
+
+  void _onQuestionMarkChanged(
+      QuestionWiseExamData exam, QuestionConfig q, String roll, String val) {
+    final key = '${exam.examType}|$roll|${q.questionId}';
+    final t = val.trim();
+    final n = double.tryParse(t);
+    final sc = _scoreFor(exam, roll);
+    if (t.isEmpty) {
+      _cellErrors.remove(key);
+      sc.scores[q.questionId] = null;
+    } else if (n == null || n < 0 || n > q.maxMarks) {
+      _cellErrors.add(key);
+      sc.scores[q.questionId] = null;
+    } else {
+      _cellErrors.remove(key);
+      sc.scores[q.questionId] = n;
+    }
+    _recalculate();
+  }
+
+  Widget _buildMaxMarksField(IseExamData exam) {
+    return SizedBox(
+      width: 130,
+      child: TextFormField(
+        key: ValueKey('max_${exam.examType}_$_marksEpoch'),
+        initialValue: _fmtNum(exam.maxMarks),
+        keyboardType: const TextInputType.numberWithOptions(decimal: true),
+        inputFormatters: [FilteringTextInputFormatter.allow(RegExp(r'[0-9.]'))],
+        decoration: const InputDecoration(
+            labelText: 'Max marks', isDense: true, border: OutlineInputBorder()),
+        onChanged: (v) {
+          final n = double.tryParse(v.trim());
+          if (n != null && n > 0) {
+            exam.maxMarks = n;
+            _recalculate();
+          }
+        },
+      ),
+    );
+  }
+
+  Widget _mapCoWarning(String text) => Container(
+        width: double.infinity,
+        margin: const EdgeInsets.only(bottom: 12),
+        padding: const EdgeInsets.all(10),
+        decoration: BoxDecoration(
+          color: AppColors.warningLight,
+          borderRadius: BorderRadius.circular(8),
+        ),
+        child: Row(children: [
+          const Icon(Icons.warning_amber_rounded, size: 18),
+          const SizedBox(width: 8),
+          Expanded(
+              child: Text(text,
+                  style: const TextStyle(
+                      fontSize: 12.5, fontWeight: FontWeight.w600))),
+        ]),
+      );
+
+  Widget _buildNotConductedTab(String exam, int stepIndex) {
+    return SingleChildScrollView(
+      padding: const EdgeInsets.all(20),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Card(
+            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+            child: Padding(
+              padding: const EdgeInsets.all(22),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Icon(Icons.event_busy_outlined,
+                      size: 30, color: AppColors.textSecondary),
+                  const SizedBox(height: 10),
+                  Text('${_examLabel(exam)} was not conducted',
+                      style: AppTypography.h3.copyWith(fontWeight: FontWeight.bold)),
+                  const SizedBox(height: 6),
+                  const Text(
+                      'You marked this exam as "Not conducted" in the setup, so it is left out of the calculation. No marks are needed here. To change this, open Rules and use "Reset setup".',
+                      style: TextStyle(color: AppColors.textSecondary)),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(height: 24),
+          _buildTabStepFooter(stepIndex),
+          const SizedBox(height: 30),
+        ],
+      ),
+    );
+  }
+
+  /// Per-student, per-question marks table for MSE / ESE.
+  Widget _buildQuestionMarksEntry(QuestionWiseExamData exam) {
+    final roster = _repository.roster;
+    const rollW = 80.0, nameW = 190.0, qW = 92.0;
+    return Card(
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+      child: Padding(
+        padding: const EdgeInsets.all(18),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text('Step 2: Student marks',
+                style: AppTypography.h3.copyWith(fontWeight: FontWeight.bold)),
+            const SizedBox(height: 4),
+            Text(
+                'Type each student\'s marks for every question (leave blank if absent or not attempted), or upload the sheet above.',
+                style: AppTypography.caption
+                    .copyWith(color: AppColors.textSecondary)),
+            const SizedBox(height: 12),
+            if (roster.isEmpty)
+              const Text('Add students in Roll Call first.',
+                  style: TextStyle(color: AppColors.error))
+            else if (exam.questions.isEmpty)
+              const Text('Add questions above first.',
+                  style: TextStyle(color: AppColors.textSecondary))
+            else
+              SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                child: SizedBox(
+                  width: rollW + nameW + qW * exam.questions.length + 8,
+                  child: Column(
+                    children: [
+                      Container(
+                        color: AppColors.primarySoft,
+                        padding: const EdgeInsets.symmetric(vertical: 8),
+                        child: Row(children: [
+                          const SizedBox(
+                              width: rollW,
+                              child: Text('Roll No',
+                                  style: TextStyle(fontWeight: FontWeight.bold))),
+                          const SizedBox(
+                              width: nameW,
+                              child: Text('Student',
+                                  style: TextStyle(fontWeight: FontWeight.bold))),
+                          for (final q in exam.questions)
+                            SizedBox(
+                                width: qW,
+                                child: Text(
+                                    '${q.questionId} (${_fmtNum(q.maxMarks)})',
+                                    textAlign: TextAlign.center,
+                                    style: const TextStyle(
+                                        fontWeight: FontWeight.bold))),
+                        ]),
+                      ),
+                      for (final st in roster)
+                        Padding(
+                          padding: const EdgeInsets.symmetric(vertical: 3),
+                          child: Row(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              SizedBox(
+                                  width: rollW,
+                                  child: Padding(
+                                    padding: const EdgeInsets.only(top: 10),
+                                    child: Text(st.rollNo,
+                                        style: const TextStyle(
+                                            fontWeight: FontWeight.bold)),
+                                  )),
+                              SizedBox(
+                                  width: nameW,
+                                  child: Padding(
+                                    padding: const EdgeInsets.only(top: 10),
+                                    child: Text(st.name,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis),
+                                  )),
+                              for (final q in exam.questions)
+                                SizedBox(
+                                  width: qW,
+                                  child: Padding(
+                                    padding:
+                                        const EdgeInsets.symmetric(horizontal: 4),
+                                    child: TextFormField(
+                                      key: ValueKey(
+                                          '${_marksEpoch}_${exam.examType}_${st.rollNo}_${q.questionId}'),
+                                      initialValue: () {
+                                        final m = _scoreFor(exam, st.rollNo)
+                                            .scores[q.questionId];
+                                        return m == null ? '' : _fmtNum(m);
+                                      }(),
+                                      keyboardType:
+                                          const TextInputType.numberWithOptions(
+                                              decimal: true),
+                                      textAlign: TextAlign.center,
+                                      autovalidateMode: AutovalidateMode.always,
+                                      validator: (v) => _markError(v, q.maxMarks),
+                                      decoration: const InputDecoration(
+                                        isDense: true,
+                                        contentPadding: EdgeInsets.symmetric(
+                                            horizontal: 4, vertical: 9),
+                                        border: OutlineInputBorder(),
+                                        errorStyle: TextStyle(fontSize: 10),
+                                      ),
+                                      onChanged: (v) => _onQuestionMarkChanged(
+                                          exam, q, st.rollNo, v),
+                                    ),
+                                  ),
+                                ),
+                            ],
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Future<void> _downloadExcelReport() async {
+    _toast('Preparing the Excel report…');
+    final (bytes, error) = await _repository.exportExcelBytes();
+    if (!mounted) return;
+    if (bytes == null) {
+      _toast(error ?? 'Could not create the Excel report.', error: true);
+      return;
+    }
+    CopoSpreadsheetService.downloadBytes(
+        '${_repository.master.courseCode}_CO_PO_Attainment.xlsx',
+        bytes,
+        'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    _toast('Excel report downloaded (tables and charts).');
   }
 
   void _exportPdfReport(CopoAttainmentReport report) {

@@ -38,6 +38,12 @@ class CourseMaster(BaseModel):
     level3_cutoff_percent: float = 70.0
     level2_cutoff_percent: float = 60.0
     level1_cutoff_percent: float = 50.0
+    faculty_name: str = ""
+    # Dynamic course shape. Empty co_ids -> derived from the matrix rows (at least 1, default 5).
+    co_ids: List[str] = Field(default_factory=list)
+    # Relative weight of each exam inside Direct attainment, e.g. {"ISE1": 10, "ISE2": 10, "MSE": 30, "ESE": 50}.
+    # Missing exam = weight 1 (so an empty dict means "equal average"); weight 0 = exam ignored.
+    exam_weights: Dict[str, float] = Field(default_factory=dict)
 
 class CourseOutcome(BaseModel):
     co_id: str  # CO1, CO2, CO3, CO4, CO5
@@ -61,7 +67,7 @@ class StudentIseScore(BaseModel):
 class IseExamData(BaseModel):
     exam_type: str  # "ISE1" or "ISE2"
     max_marks: float = 10.0
-    mapped_co: str = "CO1"  # Default CO
+    mapped_co: str = ""  # empty = not mapped yet
     mapped_cos: List[str] = []
     scores: List[StudentIseScore] = []
 
@@ -92,6 +98,7 @@ class CopoCalculationRequest(BaseModel):
     master: CourseMaster
     matrix: CopoMatrix
     total_strength: int
+    roster: Optional[List[StudentRosterItem]] = None
     ise1: IseExamData
     ise2: IseExamData
     mse: QuestionWiseExamData
@@ -122,11 +129,15 @@ class CoAttainmentBreakdown(BaseModel):
     ise2_level: Optional[int] = None
     mse_level: Optional[float] = None
     ese_level: Optional[float] = None
-    direct_attainment: float  # Average of available levels (0.0 to 3.0)
-    indirect_attainment: float  # Weighted survey score (1.0 to 3.0)
-    final_attainment: float  # 0.9 * Direct + 0.1 * Indirect
+    direct_attainment: float  # Weighted average of the exam levels that test this CO (0.0 to 3.0)
+    indirect_attainment: float  # Weighted survey score (1.0 to 3.0); 0.0 when no survey was collected
+    final_attainment: float  # direct_weight * Direct + indirect_weight * Indirect (Direct only if no survey)
     is_attained: bool  # final_attainment >= target
-    remark: str  # "Attained" or "Not Attained"
+    remark: str  # "Attained", "Not Attained" or "No data"
+    survey_collected: bool = True
+    has_direct_data: bool = True
+    gap: float = 0.0  # final - target
+    exams_used: List[str] = []  # e.g. ["ISE1", "MSE"]
 
 class PoAttainmentItem(BaseModel):
     po_name: str  # "PO1" .. "PO12", "PSO1", "PSO2"
@@ -147,3 +158,8 @@ class CopoAttainmentReport(BaseModel):
     co_attainments: List[CoAttainmentBreakdown]
     overall_course_attainment: float
     po_attainments: List[PoAttainmentItem]
+    co_ids: List[str] = []
+    exam_weights_used: Dict[str, float] = {}
+    direct_weight_used: float = 0.0
+    indirect_weight_used: float = 0.0
+    warnings: List[str] = []

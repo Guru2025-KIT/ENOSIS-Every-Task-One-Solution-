@@ -241,3 +241,4 @@ def generate_timetable_pdf(
         view_type=view_type or "class",
         all_grids_for_combined=all_for_combined,
     )
+      

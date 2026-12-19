@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
@@ -17,8 +18,14 @@ class KitCourseInfo {
   final String category; // 'Program Core', 'Basic Science', 'Engineering Science', 'Elective', 'Lab', 'Project'
   final int credits;
   final List<String> cos;
+  final String? id; // server id, only for subjects the faculty added by hand
+  final List<String> divisions; // classes taking this subject (from the workload)
+  final bool isCustom;
 
   const KitCourseInfo({
+    this.id,
+    this.divisions = const [],
+    this.isCustom = false,
     required this.code,
     required this.name,
     required this.year,
@@ -497,6 +504,22 @@ const List<KitCourseInfo> kitAimlCourses = [
   ),
 ];
 
+class CourseCatalog {
+  final List<KitCourseInfo> courses;
+  final bool isAdmin;
+  final String term; // 'Odd' or 'Even'
+  final bool offline; // true when the server could not be reached
+  final String department;
+
+  const CourseCatalog({
+    required this.courses,
+    required this.isAdmin,
+    required this.term,
+    required this.offline,
+    this.department = '',
+  });
+}
+
 class CopoCourseProgress {
   final String courseCode;
   final String courseName;
@@ -615,7 +638,7 @@ class IseExamData {
     required this.mappedCo,
     List<String>? mappedCos,
     required this.scores,
-  }) : mappedCos = mappedCos ?? [mappedCo];
+  }) : mappedCos = mappedCos ?? (mappedCo.isEmpty ? <String>[] : [mappedCo]);
 
   Map<String, dynamic> toJson() => {
     'exam_type': examType,
@@ -744,8 +767,16 @@ class CoAttainmentBreakdown {
   final double finalAttainment;
   final bool isAttained;
   final String remark;
+  final bool surveyCollected; // false -> final attainment is the direct attainment only
+  final bool hasDirectData; // false -> no exam marks are mapped to this CO yet
+  final double gap; // final - target
+  final List<String> examsUsed;
 
   CoAttainmentBreakdown({
+    this.surveyCollected = true,
+    this.hasDirectData = true,
+    this.gap = 0.0,
+    this.examsUsed = const [],
     required this.coId,
     this.ise1Level,
     this.ise2Level,
@@ -786,8 +817,14 @@ class CopoAttainmentReport {
   final List<CoAttainmentBreakdown> coAttainments;
   final double overallCourseAttainment;
   final List<PoAttainmentItem> poAttainments;
+  final List<String> coIds;
+  final List<String> warnings;
+  final Map<String, double> examWeightsUsed; // exam -> relative weight actually applied
 
   CopoAttainmentReport({
+    this.coIds = const [],
+    this.warnings = const [],
+    this.examWeightsUsed = const {},
     required this.master,
     required this.matrix,
     required this.totalStrength,
@@ -878,6 +915,140 @@ class CopoRepository {
     master.level1CutoffPercent = newConfig.level1CutoffPercent;
   }
 
+  // ── Dynamic exam weights (relative). Empty map = every exam counts equally. 0 = exam ignored.
+  Map<String, double> examWeights = {};
+  bool weightsConfirmed = false; // faculty has been asked/confirmed the weights for this course
+
+  // ── Course setup (asked once, then locked) ────────────────────────────────
+  static const List<String> examNames = ['ISE1', 'MSE', 'ISE2', 'ESE'];
+  bool setupLocked = false;
+  Map<String, bool> examConducted = {for (final e in examNames) e: true};
+  /// Level bands as the faculty typed them (lower bounds, in % of students).
+  double bandL3Min = 0, bandL2Min = 0, bandL1Min = 0;
+
+  bool isExamConducted(String exam) => examConducted[exam] ?? true;
+
+  /// Returns a plain-language problem with the setup values, or null when they are valid.
+  static String? validateSetup({
+    required Map<String, bool> conducted,
+    required Map<String, double?> weights,
+    required double? passPct,
+    required double? l3Min,
+    required double? l2Min,
+    required double? l1Min,
+    required double? directPct,
+    required double? indirectPct,
+    required double? target,
+  }) {
+    final on = examNames.where((e) => conducted[e] == true).toList();
+    if (on.isEmpty) return 'Switch on at least one exam that was conducted.';
+    for (final e in on) {
+      final w = weights[e];
+      if (w == null) return 'Enter the weight (%) of $e.';
+      if (w <= 0) return 'The weight of $e must be more than 0.';
+    }
+    final wsum = on.fold<double>(0, (a, e) => a + (weights[e] ?? 0));
+    if ((wsum - 100).abs() > 0.01) {
+      return 'Exam weights must add up to 100% (now ${wsum.toStringAsFixed(wsum % 1 == 0 ? 0 : 1)}%).';
+    }
+    if (passPct == null) return 'Enter the pass mark (% of maximum marks).';
+    if (passPct <= 0 || passPct > 100) return 'Pass mark must be between 1 and 100.';
+    if (l3Min == null || l2Min == null || l1Min == null) {
+      return 'Enter the starting % of students for Level 3, Level 2 and Level 1.';
+    }
+    if (l1Min <= 0 || l3Min > 100) return 'Level ranges must be between 1 and 100.';
+    if (!(l3Min > l2Min && l2Min > l1Min)) {
+      return 'Level 3 must start higher than Level 2, and Level 2 higher than Level 1.';
+    }
+    if (directPct == null || indirectPct == null) {
+      return 'Enter the Direct and Indirect weights.';
+    }
+    if (directPct < 0 || indirectPct < 0 || (directPct + indirectPct - 100).abs() > 0.01) {
+      return 'Direct + Indirect must add up to 100%.';
+    }
+    if (target == null) return 'Enter the target attainment.';
+    if (target <= 0 || target > 3) return 'Target attainment must be between 0.1 and 3.';
+    return null;
+  }
+
+  /// Locks the rules for this course. Call [validateSetup] first.
+  void lockSetup({
+    required Map<String, bool> conducted,
+    required Map<String, double?> weights,
+    required double passPct,
+    required double l3Min,
+    required double l2Min,
+    required double l1Min,
+    required double directPct,
+    required double indirectPct,
+    required double target,
+  }) {
+    examConducted = {for (final e in examNames) e: conducted[e] == true};
+    examWeights = {
+      for (final e in examNames) e: examConducted[e]! ? (weights[e] ?? 0) : 0.0,
+    };
+    bandL3Min = l3Min;
+    bandL2Min = l2Min;
+    bandL1Min = l1Min;
+    updateConfig(AttainmentConfig(
+      passingThresholdPercent: passPct,
+      directWeightPercent: directPct,
+      indirectWeightPercent: indirectPct,
+      level3CutoffPercent: l3Min - 1,
+      level2CutoffPercent: l2Min - 1,
+      level1CutoffPercent: l1Min,
+      targetBenchmark: target,
+    ));
+    weightsConfirmed = true;
+    setupLocked = true;
+    scheduleSave();
+  }
+
+  /// Unlocks the setup. Marks stay; the report is blocked until the setup is confirmed again.
+  void resetSetup() {
+    setupLocked = false;
+    weightsConfirmed = false;
+    scheduleSave();
+  }
+
+  /// Fixed demo rules so the sample course opens without the setup page.
+  void lockDemoSetup() {
+    examConducted = {for (final e in examNames) e: true};
+    examWeights = {'ISE1': 20, 'MSE': 30, 'ISE2': 20, 'ESE': 30};
+    bandL3Min = 81;
+    bandL2Min = 61;
+    bandL1Min = 40;
+    updateConfig(const AttainmentConfig(
+      passingThresholdPercent: 50,
+      directWeightPercent: 80,
+      indirectWeightPercent: 20,
+      level3CutoffPercent: 80,
+      level2CutoffPercent: 60,
+      level1CutoffPercent: 40,
+      targetBenchmark: 2.25,
+    ));
+    weightsConfirmed = true;
+    setupLocked = true;
+  }
+  bool isSampleData = false; // demo data is never saved to the server
+  String defaultDepartment = ''; // department name from the timetable settings
+  KitCourseInfo? activeCourse; // subject currently open (kept while the app runs)
+
+  // ── Saving ────────────────────────────────────────────────────────────────
+  final ValueNotifier<String> saveStatus = ValueNotifier<String>('');
+  Timer? _saveTimer;
+  bool _dirty = false;
+
+  /// Academic year that is running now, e.g. 2026-2027 (new year starts in June).
+  static String currentAcademicYear([DateTime? now]) {
+    final d = now ?? DateTime.now();
+    final start = d.month >= 6 ? d.year : d.year - 1;
+    return '$start-${start + 1}';
+  }
+
+  List<String> get coIds => List.generate(coDescriptions.length, (i) => 'CO${i + 1}');
+  int get coCount => coDescriptions.length;
+
   // Active state
   CourseMaster master = CourseMaster();
   List<List<int>> matrix = List.generate(5, (_) => List.generate(14, (_) => 0));
@@ -904,7 +1075,7 @@ class CopoRepository {
     ise1.scores = roster.map((student) {
       return StudentIseScore(
         rollNo: student.rollNo,
-        marks: ise1ScoresMap[student.rollNo] ?? 7.5,
+        marks: ise1ScoresMap[student.rollNo],
       );
     }).toList();
 
@@ -913,7 +1084,7 @@ class CopoRepository {
     ise2.scores = roster.map((student) {
       return StudentIseScore(
         rollNo: student.rollNo,
-        marks: ise2ScoresMap[student.rollNo] ?? 7.0,
+        marks: ise2ScoresMap[student.rollNo],
       );
     }).toList();
 
@@ -923,7 +1094,7 @@ class CopoRepository {
       final existingMap = mseScoresMap[student.rollNo] ?? {};
       final qMap = <String, double?>{};
       for (final q in mse.questions) {
-        qMap[q.questionId] = existingMap[q.questionId] ?? (q.maxMarks * 0.7);
+        qMap[q.questionId] = existingMap[q.questionId];
       }
       return StudentQuestionScore(rollNo: student.rollNo, scores: qMap);
     }).toList();
@@ -934,7 +1105,7 @@ class CopoRepository {
       final existingMap = eseScoresMap[student.rollNo] ?? {};
       final qMap = <String, double?>{};
       for (final q in ese.questions) {
-        qMap[q.questionId] = existingMap[q.questionId] ?? (q.maxMarks * 0.7);
+        qMap[q.questionId] = existingMap[q.questionId];
       }
       return StudentQuestionScore(rollNo: student.rollNo, scores: qMap);
     }).toList();
@@ -943,6 +1114,10 @@ class CopoRepository {
   bool _initialized = false;
 
   void initializeWithSampleData() {
+    isSampleData = true;
+    examWeights = {};
+    weightsConfirmed = false;
+    setupLocked = false;
     master = CourseMaster(
       courseCode: 'CS201',
       courseName: 'Data Structures & Algorithms',
@@ -1045,16 +1220,43 @@ class CopoRepository {
       ExitSurveyCoData(coId: 'CO5', stronglyAgree3: 21, agree2: 7, neutral1: 2),
     ];
 
+    lockDemoSetup();
     _initialized = true;
   }
 
+  /// Starter question list for MSE / ESE. Same as before for 5 COs; for any other CO count
+  /// the questions follow the COs (one per CO, 10 marks) so every CO can be tested.
+  static List<QuestionConfig> defaultQuestions(String exam, int coCount) {
+    final isMse = exam == 'MSE';
+    final marks5 = isMse ? [5.0, 5.0, 10.0, 10.0] : [10.0, 10.0, 10.0, 10.0, 20.0];
+    final out = <QuestionConfig>[];
+    for (int i = 1; i <= coCount; i++) {
+      if (coCount == 5 && isMse && i == 5) continue; // original MSE sheet has Q1-Q4 only
+      out.add(QuestionConfig(
+        questionId: 'Q$i',
+        coTag: '',
+        maxMarks: coCount == 5 && i <= marks5.length ? marks5[i - 1] : 10.0,
+      ));
+    }
+    return out;
+  }
+
   void initializeEmptyData() {
+    isSampleData = false;
+    examWeights = {};
+    weightsConfirmed = false;
+    setupLocked = false;
+    examConducted = {for (final e in examNames) e: true};
+    bandL3Min = 0;
+    bandL2Min = 0;
+    bandL1Min = 0;
+    config = const AttainmentConfig();
     master = CourseMaster(
       courseCode: 'CS201',
       courseName: 'Data Structures & Algorithms',
       department: 'Computer Engineering',
       semester: 'Semester IV',
-      academicYear: '2025-2026',
+      academicYear: currentAcademicYear(),
       targetAttainment: 2.25,
     );
 
@@ -1064,37 +1266,26 @@ class CopoRepository {
     ise1 = IseExamData(
       examType: 'ISE1',
       maxMarks: 10.0,
-      mappedCo: 'CO1',
+      mappedCo: '',
       scores: [],
     );
 
     ise2 = IseExamData(
       examType: 'ISE2',
       maxMarks: 10.0,
-      mappedCo: 'CO2',
+      mappedCo: '',
       scores: [],
     );
 
     mse = QuestionWiseExamData(
       examType: 'MSE',
-      questions: [
-        QuestionConfig(questionId: 'Q1', coTag: 'CO1', maxMarks: 5.0),
-        QuestionConfig(questionId: 'Q2', coTag: 'CO2', maxMarks: 5.0),
-        QuestionConfig(questionId: 'Q3', coTag: 'CO3', maxMarks: 10.0),
-        QuestionConfig(questionId: 'Q4', coTag: 'CO4', maxMarks: 10.0),
-      ],
+      questions: defaultQuestions('MSE', 5),
       studentScores: [],
     );
 
     ese = QuestionWiseExamData(
       examType: 'ESE',
-      questions: [
-        QuestionConfig(questionId: 'Q1', coTag: 'CO1', maxMarks: 10.0),
-        QuestionConfig(questionId: 'Q2', coTag: 'CO2', maxMarks: 10.0),
-        QuestionConfig(questionId: 'Q3', coTag: 'CO3', maxMarks: 10.0),
-        QuestionConfig(questionId: 'Q4', coTag: 'CO4', maxMarks: 10.0),
-        QuestionConfig(questionId: 'Q5', coTag: 'CO5', maxMarks: 20.0),
-      ],
+      questions: defaultQuestions('ESE', 5),
       studentScores: [],
     );
 
@@ -1115,14 +1306,297 @@ class CopoRepository {
     }
   }
 
+  /// Makes [course] the active course. Switching to a different course first saves the
+  /// previous one, then starts that course from a clean sheet (call [loadSaved] to bring back
+  /// what the faculty entered earlier).
   void selectCourse(KitCourseInfo course) {
     ensureInitialized();
+    final changed = master.courseCode != course.code || master.semester != course.semester || isSampleData;
+    if (changed) {
+      if (_dirty && !isSampleData) {
+        saveNow(); // fire and forget: the payload is captured before the first await
+      }
+      initializeEmptyData();
+    }
     master.courseCode = course.code;
     master.courseName = course.name;
     master.semester = course.semester;
-    master.academicYear = '2025-2026';
-    master.department = 'CSE (Artificial Intelligence and Machine Learning)';
+    master.academicYear = master.academicYear.isEmpty ? currentAcademicYear() : master.academicYear;
+    if (changed) master.department = defaultDepartment;
     coDescriptions = List.from(course.cos);
+    activeCourse = course;
+    if (changed) {
+      matrix = List.generate(coDescriptions.length, (_) => List.generate(14, (_) => 0));
+      mse.questions = defaultQuestions('MSE', coDescriptions.length);
+      ese.questions = defaultQuestions('ESE', coDescriptions.length);
+      ise1.mappedCo = '';
+      ise1.mappedCos = [];
+      ise2.mappedCo = '';
+      ise2.mappedCos = [];
+    }
+    resizeForCoCount();
+  }
+
+  /// Keeps the matrix rows, survey rows and exam CO tags in step with the number of COs.
+  void resizeForCoCount() {
+    if (coDescriptions.isEmpty) coDescriptions = ['CO1: '];
+    final n = coDescriptions.length;
+    while (matrix.length < n) {
+      matrix.add(List.generate(14, (_) => 0));
+    }
+    if (matrix.length > n) matrix = matrix.sublist(0, n);
+    final old = {for (final r in surveyResponses) r.coId: r};
+    surveyResponses = List.generate(n, (i) => old['CO${i + 1}'] ?? ExitSurveyCoData(coId: 'CO${i + 1}'));
+    final ids = coIds;
+    // A CO that no longer exists is cleared (never silently re-mapped to CO1).
+    ise1.mappedCos = ise1.mappedCos.where(ids.contains).toList();
+    ise1.mappedCo = ise1.mappedCos.isEmpty ? '' : ise1.mappedCos.first;
+    ise2.mappedCos = ise2.mappedCos.where(ids.contains).toList();
+    ise2.mappedCo = ise2.mappedCos.isEmpty ? '' : ise2.mappedCos.first;
+    for (final q in [...mse.questions, ...ese.questions]) {
+      if (!ids.contains(q.coTag)) q.coTag = '';
+    }
+  }
+
+  /// Adds one more Course Outcome (max 10).
+  bool addCo([String text = '']) {
+    if (coDescriptions.length >= 10) return false;
+    coDescriptions.add(text.isEmpty ? 'CO${coDescriptions.length + 1}: ' : text);
+    resizeForCoCount();
+    return true;
+  }
+
+  /// Removes the last Course Outcome (min 1).
+  bool removeLastCo() {
+    if (coDescriptions.length <= 1) return false;
+    coDescriptions.removeLast();
+    resizeForCoCount();
+    return true;
+  }
+
+  // ─── SAVE / LOAD (server, per faculty + course + academic year) ────────────
+
+  Map<String, dynamic> toStateJson() => {
+        'version': 2,
+        'master': master.toJson(),
+        'co_descriptions': coDescriptions,
+        'matrix': matrix,
+        'roster': roster.map((r) => r.toJson()).toList(),
+        'ise1': ise1.toJson(),
+        'ise2': ise2.toJson(),
+        'mse': mse.toJson(),
+        'ese': ese.toJson(),
+        'survey': surveyResponses.map((r) => r.toJson()).toList(),
+        'exam_weights': examWeights,
+        'weights_confirmed': weightsConfirmed,
+        'setup_locked': setupLocked,
+        'exam_conducted': examConducted,
+        'bands': {'l3_min': bandL3Min, 'l2_min': bandL2Min, 'l1_min': bandL1Min},
+        'config': {
+          'passing_threshold_percent': config.passingThresholdPercent,
+          'direct_weight_percent': config.directWeightPercent,
+          'indirect_weight_percent': config.indirectWeightPercent,
+          'level3_cutoff_percent': config.level3CutoffPercent,
+          'level2_cutoff_percent': config.level2CutoffPercent,
+          'level1_cutoff_percent': config.level1CutoffPercent,
+          'target_benchmark': config.targetBenchmark,
+        },
+      };
+
+  static double _d(dynamic v, [double fallback = 0.0]) => v is num ? v.toDouble() : fallback;
+  static double? _dn(dynamic v) => v is num ? v.toDouble() : null;
+
+  IseExamData _iseFromJson(Map<String, dynamic> j, String type, String fallbackCo) {
+    final cos = (j['mapped_cos'] as List?)?.map((e) => e.toString()).toList() ?? <String>[];
+    final co = (j['mapped_co'] as String?) ?? '';
+    return IseExamData(
+      examType: type,
+      maxMarks: _d(j['max_marks'], 10.0),
+      mappedCo: co,
+      mappedCos: cos.isEmpty ? (co.isEmpty ? <String>[] : [co]) : cos,
+      scores: ((j['scores'] as List?) ?? [])
+          .map((e) => StudentIseScore(rollNo: '${(e as Map)['roll_no']}', marks: _dn(e['marks'])))
+          .toList(),
+    );
+  }
+
+  QuestionWiseExamData _qExamFromJson(Map<String, dynamic> j, String type) {
+    return QuestionWiseExamData(
+      examType: type,
+      questions: ((j['questions'] as List?) ?? [])
+          .map((e) => QuestionConfig(
+                questionId: '${(e as Map)['question_id']}',
+                coTag: '${e['co_tag']}',
+                maxMarks: _d(e['max_marks'], 10.0),
+              ))
+          .toList(),
+      studentScores: ((j['student_scores'] as List?) ?? []).map((e) {
+        final raw = ((e as Map)['scores'] as Map?) ?? {};
+        return StudentQuestionScore(
+          rollNo: '${e['roll_no']}',
+          scores: raw.map((k, v) => MapEntry('$k', _dn(v))),
+        );
+      }).toList(),
+    );
+  }
+
+  /// Restores everything [toStateJson] wrote. Returns false (and leaves the current data alone)
+  /// if the saved data cannot be read.
+  bool applyStateJson(Map<String, dynamic> j) {
+    try {
+      final m = (j['master'] as Map?)?.cast<String, dynamic>() ?? {};
+      final newMaster = CourseMaster(
+        courseCode: (m['course_code'] as String?) ?? master.courseCode,
+        courseName: (m['course_name'] as String?) ?? master.courseName,
+        department: (m['department'] as String?) ?? master.department,
+        semester: (m['semester'] as String?) ?? master.semester,
+        academicYear: (m['academic_year'] as String?) ?? master.academicYear,
+        targetAttainment: _d(m['target_attainment'], master.targetAttainment),
+        directWeight: _d(m['direct_weight'], master.directWeight),
+        indirectWeight: _d(m['indirect_weight'], master.indirectWeight),
+        passingThresholdPercent: _d(m['passing_threshold_percent'], 50.0),
+        level3CutoffPercent: _d(m['level3_cutoff_percent'], 80.0),
+        level2CutoffPercent: _d(m['level2_cutoff_percent'], 60.0),
+        level1CutoffPercent: _d(m['level1_cutoff_percent'], 40.0),
+        facultyInCharge: (m['faculty_in_charge'] as String?) ?? master.facultyInCharge,
+        ise1Name: (m['ise1_name'] as String?) ?? master.ise1Name,
+        ise1MappedCo: (m['ise1_mapped_co'] as String?) ?? 'CO1',
+        ise2Name: (m['ise2_name'] as String?) ?? master.ise2Name,
+        ise2MappedCo: (m['ise2_mapped_co'] as String?) ?? 'CO2',
+      );
+      final cos = ((j['co_descriptions'] as List?) ?? []).map((e) => '$e').toList();
+      final newMatrix = ((j['matrix'] as List?) ?? [])
+          .map<List<int>>((r) => List<int>.generate(14, (c) {
+                final row = r as List;
+                return c < row.length ? (row[c] as num).toInt() : 0;
+              }))
+          .toList();
+      final newRoster = ((j['roster'] as List?) ?? []).map((e) {
+        final r = e as Map;
+        return StudentRosterItem(
+          srNo: (r['sr_no'] as num?)?.toInt() ?? 0,
+          rollNo: '${r['roll_no']}',
+          name: '${r['name'] ?? ''}',
+          prn: r['prn'] as String?,
+        );
+      }).toList();
+      final newIse1 = _iseFromJson((j['ise1'] as Map).cast<String, dynamic>(), 'ISE1', 'CO1');
+      final newIse2 = _iseFromJson((j['ise2'] as Map).cast<String, dynamic>(), 'ISE2', 'CO2');
+      final newMse = _qExamFromJson((j['mse'] as Map).cast<String, dynamic>(), 'MSE');
+      final newEse = _qExamFromJson((j['ese'] as Map).cast<String, dynamic>(), 'ESE');
+      final newSurvey = ((j['survey'] as List?) ?? []).map((e) {
+        final r = e as Map;
+        return ExitSurveyCoData(
+          coId: '${r['co_id']}',
+          stronglyAgree3: (r['strongly_agree_3'] as num?)?.toInt() ?? 0,
+          agree2: (r['agree_2'] as num?)?.toInt() ?? 0,
+          neutral1: (r['neutral_1'] as num?)?.toInt() ?? 0,
+        );
+      }).toList();
+      final w = ((j['exam_weights'] as Map?) ?? {}).map((k, v) => MapEntry('$k', _d(v, 1.0)));
+      final c = (j['config'] as Map?)?.cast<String, dynamic>();
+
+      // everything parsed -> now swap it in
+      master = newMaster;
+      if (cos.isNotEmpty) coDescriptions = cos;
+      matrix = newMatrix;
+      roster = newRoster;
+      ise1 = newIse1;
+      ise2 = newIse2;
+      mse = newMse;
+      ese = newEse;
+      surveyResponses = newSurvey;
+      examWeights = Map<String, double>.from(w);
+      weightsConfirmed = j['weights_confirmed'] == true;
+      setupLocked = j['setup_locked'] == true;
+      final ec = ((j['exam_conducted'] as Map?) ?? {});
+      examConducted = {for (final e in examNames) e: ec[e] != false};
+      final b = (j['bands'] as Map?)?.cast<String, dynamic>();
+      bandL3Min = _d(b?['l3_min']);
+      bandL2Min = _d(b?['l2_min']);
+      bandL1Min = _d(b?['l1_min']);
+      if (c != null) {
+        config = AttainmentConfig(
+          passingThresholdPercent: _d(c['passing_threshold_percent'], 50.0),
+          directWeightPercent: _d(c['direct_weight_percent'], 80.0),
+          indirectWeightPercent: _d(c['indirect_weight_percent'], 20.0),
+          level3CutoffPercent: _d(c['level3_cutoff_percent'], 70.0),
+          level2CutoffPercent: _d(c['level2_cutoff_percent'], 60.0),
+          level1CutoffPercent: _d(c['level1_cutoff_percent'], 50.0),
+          targetBenchmark: _d(c['target_benchmark'], 2.25),
+        );
+        updateConfig(config);
+      }
+      resizeForCoCount();
+      isSampleData = false;
+      return true;
+    } catch (e) {
+      debugPrint('[CopoRepository] Could not read saved CO-PO data: $e');
+      return false;
+    }
+  }
+
+  /// Call after any change. Saves 1.5 s after the last edit.
+  void scheduleSave() {
+    if (isSampleData || !_initialized) return;
+    _dirty = true;
+    saveStatus.value = 'Unsaved changes';
+    _saveTimer?.cancel();
+    _saveTimer = Timer(const Duration(milliseconds: 1500), () {
+      saveNow();
+    });
+  }
+
+  /// Saves the active course now. Returns true when the server has it.
+  Future<bool> saveNow() async {
+    _saveTimer?.cancel();
+    if (isSampleData || !_dirty) return true;
+    final code = master.courseCode;
+    final body = {
+      'academic_year': master.academicYear,
+      'course_name': master.courseName,
+      'semester': master.semester,
+      'payload': toStateJson(), // captured before the first await
+    };
+    _dirty = false;
+    saveStatus.value = 'Saving…';
+    try {
+      final res = await ApiClient.putJson('/api/copo/records/${Uri.encodeComponent(code)}', body);
+      if (res.statusCode == 200) {
+        final t = DateTime.now();
+        final hh = t.hour.toString().padLeft(2, '0');
+        final mm = t.minute.toString().padLeft(2, '0');
+        saveStatus.value = 'Saved $hh:$mm';
+        return true;
+      }
+      saveStatus.value = res.statusCode == 401 ? 'Sign in to save your work' : 'Not saved (error ${res.statusCode})';
+    } catch (_) {
+      saveStatus.value = 'Offline - not saved yet';
+    }
+    _dirty = true;
+    return false;
+  }
+
+  /// Brings back what this faculty saved earlier for the active course + academic year.
+  Future<bool> loadSaved() async {
+    final code = master.courseCode;
+    final year = master.academicYear;
+    try {
+      final res = await ApiClient.get(
+          '/api/copo/records/${Uri.encodeComponent(code)}?academic_year=${Uri.encodeQueryComponent(year)}');
+      if (res.statusCode != 200) return false;
+      final data = jsonDecode(res.body) as Map<String, dynamic>;
+      if (data['exists'] != true) return false;
+      if (master.courseCode != code) return false; // user already moved to another course
+      final ok = applyStateJson((data['payload'] as Map).cast<String, dynamic>());
+      if (ok) {
+        _dirty = false;
+        saveStatus.value = 'Loaded your saved work';
+      }
+      return ok;
+    } catch (_) {
+      return false;
+    }
   }
 
   // ─── LOCAL DBE CALCULATION ENGINE ──────────────────────────────────────────
@@ -1178,99 +1652,104 @@ class CopoRepository {
     );
   }
 
+  double examWeight(String exam) {
+    final w = examWeights[exam];
+    return w == null ? 1.0 : (w < 0 ? 0.0 : w);
+  }
+
+  /// Same rules as the server's CopoCalculator (one formula, two places):
+  ///  * an exam nobody has marks for is skipped, not counted as Level 0
+  ///  * Direct = weighted average of the exam levels that test the CO (weights = [examWeights])
+  ///  * no survey answers -> Final = Direct only (no made-up survey score)
+  ///  * a CO with no exam data is "No data" and is left out of the averages
   CopoAttainmentReport calculateLocalReport([AttainmentConfig? customConfig]) {
     ensureInitialized();
+    resizeForCoCount();
     final currentCfg = customConfig ?? config;
     master.targetAttainment = currentCfg.targetBenchmark;
-    final totalStrength = roster.isNotEmpty ? roster.length : 30;
+    final totalStrength = roster.isNotEmpty ? roster.length : 0;
+    final warnings = <String>[];
 
-    // 1. ISE 1 & 2
     final ise1Stats = calculateExamStats(
-      ise1.scores.map((s) => s.marks).toList(),
-      ise1.maxMarks,
-      totalStrength,
-      currentCfg,
-    );
+      ise1.scores.map((s) => s.marks).toList(), ise1.maxMarks, totalStrength, currentCfg);
     final ise2Stats = calculateExamStats(
-      ise2.scores.map((s) => s.marks).toList(),
-      ise2.maxMarks,
-      totalStrength,
-      currentCfg,
-    );
+      ise2.scores.map((s) => s.marks).toList(), ise2.maxMarks, totalStrength, currentCfg);
 
-    // 2. MSE Questions
-    final mseQStats = <QuestionStatItem>[];
-    final mseCoMap = <String, List<int>>{};
-    for (final q in mse.questions) {
-      final qScores = mse.studentScores.map((s) => s.scores[q.questionId]).toList();
-      final stat = calculateExamStats(qScores, q.maxMarks, totalStrength, currentCfg);
-      mseQStats.add(QuestionStatItem(
-        questionId: q.questionId,
-        coTag: q.coTag,
-        maxMarks: q.maxMarks,
-        stats: stat,
-      ));
-      mseCoMap.putIfAbsent(q.coTag, () => []).add(stat.attainmentLevel);
-    }
-    final mseCoLevels = <String, double>{};
-    for (final entry in mseCoMap.entries) {
-      final avg = entry.value.reduce((a, b) => a + b) / entry.value.length;
-      mseCoLevels[entry.key] = double.parse(avg.toStringAsFixed(2));
+    (List<QuestionStatItem>, Map<String, double>) questionExam(QuestionWiseExamData exam) {
+      final stats = <QuestionStatItem>[];
+      final byCo = <String, List<int>>{};
+      for (final q in exam.questions) {
+        final qScores = exam.studentScores.map((s) => s.scores[q.questionId]).toList();
+        final stat = calculateExamStats(qScores, q.maxMarks, totalStrength, currentCfg);
+        stats.add(QuestionStatItem(questionId: q.questionId, coTag: q.coTag, maxMarks: q.maxMarks, stats: stat));
+        if (stat.attemptedCount > 0 && q.coTag.isNotEmpty) {
+          byCo.putIfAbsent(q.coTag, () => []).add(stat.attainmentLevel);
+        }
+      }
+      final levels = <String, double>{};
+      for (final e in byCo.entries) {
+        levels[e.key] = double.parse((e.value.reduce((a, b) => a + b) / e.value.length).toStringAsFixed(2));
+      }
+      return (stats, levels);
     }
 
-    // 3. ESE Questions
-    final eseQStats = <QuestionStatItem>[];
-    final eseCoMap = <String, List<int>>{};
-    for (final q in ese.questions) {
-      final qScores = ese.studentScores.map((s) => s.scores[q.questionId]).toList();
-      final stat = calculateExamStats(qScores, q.maxMarks, totalStrength, currentCfg);
-      eseQStats.add(QuestionStatItem(
-        questionId: q.questionId,
-        coTag: q.coTag,
-        maxMarks: q.maxMarks,
-        stats: stat,
-      ));
-      eseCoMap.putIfAbsent(q.coTag, () => []).add(stat.attainmentLevel);
-    }
-    final eseCoLevels = <String, double>{};
-    for (final entry in eseCoMap.entries) {
-      final avg = entry.value.reduce((a, b) => a + b) / entry.value.length;
-      eseCoLevels[entry.key] = double.parse(avg.toStringAsFixed(2));
-    }
+    final (mseQStats, mseCoLevels) = questionExam(mse);
+    final (eseQStats, eseCoLevels) = questionExam(ese);
 
-    // 4. Survey
+    // Survey: only COs that have answers
     final surveyMap = <String, double>{};
     for (final resp in surveyResponses) {
       final tot = resp.stronglyAgree3 + resp.agree2 + resp.neutral1;
       if (tot > 0) {
         final weighted = (resp.stronglyAgree3 * 3) + (resp.agree2 * 2) + (resp.neutral1 * 1);
         surveyMap[resp.coId] = double.parse((weighted / tot).toStringAsFixed(2));
-      } else {
-        surveyMap[resp.coId] = 2.50;
       }
     }
 
-    // 5. Direct & Final CO Attainment
-    const cos = ['CO1', 'CO2', 'CO3', 'CO4', 'CO5'];
-    final coBreakdowns = <CoAttainmentBreakdown>[];
-
     final directWeight = currentCfg.directWeightPercent / 100.0;
     final indirectWeight = currentCfg.indirectWeightPercent / 100.0;
+    final weightsUsed = {for (final e in ['ISE1', 'ISE2', 'MSE', 'ESE']) e: examWeight(e)};
 
-    for (final co in cos) {
-      final ise1Lvl = (ise1.mappedCos.contains(co) || ise1.mappedCo == co) ? ise1Stats.attainmentLevel : null;
-      final ise2Lvl = (ise2.mappedCos.contains(co) || ise2.mappedCo == co) ? ise2Stats.attainmentLevel : null;
+    final coBreakdowns = <CoAttainmentBreakdown>[];
+    for (final co in coIds) {
+      final ise1Lvl = ((ise1.mappedCos.contains(co) || ise1.mappedCo == co) && ise1Stats.attemptedCount > 0)
+          ? ise1Stats.attainmentLevel
+          : null;
+      final ise2Lvl = ((ise2.mappedCos.contains(co) || ise2.mappedCo == co) && ise2Stats.attemptedCount > 0)
+          ? ise2Stats.attainmentLevel
+          : null;
       final mseLvl = mseCoLevels[co];
       final eseLvl = eseCoLevels[co];
 
-      final avail = [ise1Lvl, ise2Lvl, mseLvl, eseLvl].where((v) => v != null).cast<num>().toList();
-      final direct = avail.isNotEmpty
-          ? double.parse((avail.reduce((a, b) => a + b) / avail.length).toStringAsFixed(2))
+      final parts = <MapEntry<String, double>>[
+        if (ise1Lvl != null) MapEntry('ISE1', ise1Lvl.toDouble()),
+        if (ise2Lvl != null) MapEntry('ISE2', ise2Lvl.toDouble()),
+        if (mseLvl != null) MapEntry('MSE', mseLvl),
+        if (eseLvl != null) MapEntry('ESE', eseLvl),
+      ].where((e) => weightsUsed[e.key]! > 0).toList();
+      final wsum = parts.fold<double>(0.0, (a, e) => a + weightsUsed[e.key]!);
+      final hasDirect = wsum > 0;
+      final direct = hasDirect
+          ? double.parse((parts.fold<double>(0.0, (a, e) => a + weightsUsed[e.key]! * e.value) / wsum).toStringAsFixed(2))
           : 0.0;
 
-      final indirect = surveyMap[co] ?? 2.50;
-      final finalAtt = double.parse(((directWeight * direct) + (indirectWeight * indirect)).toStringAsFixed(2));
-      final isAtt = finalAtt >= currentCfg.targetBenchmark;
+      final surveyOk = surveyMap.containsKey(co);
+      final indirect = surveyMap[co] ?? 0.0;
+      double finalAtt = 0.0;
+      bool isAtt = false;
+      String remark = 'No data';
+      if (hasDirect) {
+        finalAtt = surveyOk
+            ? double.parse(((directWeight * direct) + (indirectWeight * indirect)).toStringAsFixed(2))
+            : direct;
+        isAtt = finalAtt >= currentCfg.targetBenchmark;
+        remark = isAtt ? 'Attained' : 'Not Attained';
+      }
+      if (!hasDirect) {
+        warnings.add('$co: no exam marks are mapped to this CO yet, so it is left out of the averages.');
+      } else if (!surveyOk) {
+        warnings.add('$co: no exit-survey responses, final attainment is the direct attainment only.');
+      }
 
       coBreakdowns.add(CoAttainmentBreakdown(
         coId: co,
@@ -1282,44 +1761,51 @@ class CopoRepository {
         indirectAttainment: indirect,
         finalAttainment: finalAtt,
         isAttained: isAtt,
-        remark: isAtt ? 'Attained' : 'Not Attained',
+        remark: remark,
+        surveyCollected: surveyOk,
+        hasDirectData: hasDirect,
+        gap: hasDirect ? double.parse((finalAtt - currentCfg.targetBenchmark).toStringAsFixed(2)) : 0.0,
+        examsUsed: parts.map((e) => e.key).toList(),
       ));
     }
 
-    final overall = coBreakdowns.isNotEmpty
-        ? double.parse((coBreakdowns.map((b) => b.finalAttainment).reduce((a, b) => a + b) / coBreakdowns.length).toStringAsFixed(2))
+    final withData = coBreakdowns.where((b) => b.hasDirectData).toList();
+    final overall = withData.isNotEmpty
+        ? double.parse((withData.map((b) => b.finalAttainment).reduce((a, b) => a + b) / withData.length).toStringAsFixed(2))
         : 0.0;
 
-    // 6. PO & PSO Attainment
+    // PO & PSO attainment: matrix rows follow the CO list
     final poItems = <PoAttainmentItem>[];
+    final nCo = coIds.length;
     for (int col = 0; col < poColumnNames.length; col++) {
       final colCorrs = <int>[];
-      for (int row = 0; row < 5; row++) {
+      for (int row = 0; row < nCo; row++) {
         if (row < matrix.length && col < matrix[row].length) {
           colCorrs.add(matrix[row][col] > 0 ? matrix[row][col] : 0);
         } else {
           colCorrs.add(0);
         }
       }
+      final corrSum = colCorrs.fold<int>(0, (a, b) => a + b);
+      final avgCorr = double.parse((corrSum / nCo).toStringAsFixed(2));
 
-      final corrSum = colCorrs.reduce((a, b) => a + b);
-      final avgCorr = double.parse((corrSum / 5.0).toStringAsFixed(2));
-
-      double? poAtt;
-      if (corrSum > 0) {
-        double weightedProd = 0.0;
-        for (int r = 0; r < 5; r++) {
+      double usableSum = 0.0;
+      double weightedProd = 0.0;
+      for (int r = 0; r < nCo; r++) {
+        if (colCorrs[r] > 0 && coBreakdowns[r].hasDirectData) {
+          usableSum += colCorrs[r];
           weightedProd += colCorrs[r] * coBreakdowns[r].finalAttainment;
         }
-        poAtt = double.parse((weightedProd / corrSum).toStringAsFixed(2));
       }
-
       poItems.add(PoAttainmentItem(
         poName: poColumnNames[col],
         correlationSum: corrSum,
         averageCorrelation: avgCorr,
-        poAttainment: poAtt,
+        poAttainment: usableSum > 0 ? double.parse((weightedProd / usableSum).toStringAsFixed(2)) : null,
       ));
+    }
+    if (!matrix.any((row) => row.any((v) => v > 0))) {
+      warnings.add('The CO-PO matrix is empty, so no PO/PSO attainment can be calculated.');
     }
 
     return CopoAttainmentReport(
@@ -1335,10 +1821,38 @@ class CopoRepository {
       coAttainments: coBreakdowns,
       overallCourseAttainment: overall,
       poAttainments: poItems,
+      coIds: coIds,
+      warnings: warnings,
+      examWeightsUsed: weightsUsed,
     );
   }
 
   // Fallback / online calculate caller
+  /// Asks the server for the Excel workbook (tables + charts). Returns (bytes, error).
+  Future<(List<int>?, String?)> exportExcelBytes() async {
+    ensureInitialized();
+    final m = master.toJson();
+    final payload = {
+      'master': m,
+      'matrix': {'matrix': matrix},
+      'total_strength': roster.length,
+      'roster': roster.map((r) => r.toJson()).toList(),
+      'ise1': ise1.toJson(),
+      'ise2': ise2.toJson(),
+      'mse': mse.toJson(),
+      'ese': ese.toJson(),
+      'survey': {'responses': surveyResponses.map((r) => r.toJson()).toList()},
+    };
+    try {
+      final res = await ApiClient.postJson('/api/copo/export-excel', payload,
+          timeoutSeconds: 30);
+      if (res.statusCode == 200) return (res.bodyBytes.toList(), null);
+      return (null, 'The server could not build the Excel file (${res.statusCode}).');
+    } catch (_) {
+      return (null, 'The server could not be reached. Connect to the internet and try again.');
+    }
+  }
+
   Future<CopoAttainmentReport> calculateAttainment() async {
     ensureInitialized();
     try {
@@ -1346,7 +1860,7 @@ class CopoRepository {
       final payload = {
         'master': master.toJson(),
         'matrix': {'matrix': matrix},
-        'total_strength': roster.isNotEmpty ? roster.length : 30,
+        'total_strength': roster.isNotEmpty ? roster.length : 0,
         'ise1': ise1.toJson(),
         'ise2': ise2.toJson(),
         'mse': mse.toJson(),
@@ -1370,52 +1884,135 @@ class CopoRepository {
     return calculateLocalReport();
   }
 
-  Future<List<KitCourseInfo>> fetchAssignedCourses() async {
+  /// Subjects for CO-PO, taken from the WORKLOAD sheet (semester-wise) plus the faculty's own
+  /// added subjects. [offline] is true when the server could not be reached.
+  Future<CourseCatalog> fetchCourseCatalog() async {
     try {
-      final res = await ApiClient.get('/api/copo/assigned-courses');
+      final res = await ApiClient.get('/api/copo/courses');
       if (res.statusCode == 200) {
         final data = jsonDecode(res.body) as Map<String, dynamic>;
-        final List coursesJson = data['courses'] as List? ?? [];
-        if (coursesJson.isNotEmpty) {
-          final Set<String> seen = {};
-          final List<KitCourseInfo> list = [];
-          for (final c in coursesJson) {
-            final code = (c['code'] as String? ?? 'SUB001').trim();
-            final name = (c['name'] as String? ?? 'Assigned Course').trim();
-            final year = (c['year'] as String? ?? 'S.Y. B.Tech').trim();
-            final semester = (c['semester'] as String? ?? 'Semester IV').trim();
+        final list = <KitCourseInfo>[];
+        final seen = <String>{};
+        for (final c in (data['courses'] as List? ?? [])) {
+          final code = ('${c['code'] ?? ''}').trim();
+          final name = ('${c['name'] ?? ''}').trim();
+          final year = ('${c['year'] ?? 'S.Y. B.Tech'}').trim();
+          final semester = ('${c['semester'] ?? 'Semester IV'}').trim();
+          if (name.isEmpty || !seen.add('${code.toUpperCase()}|$semester')) continue;
+          final divisions = ((c['divisions'] as List?) ?? []).map((e) => '$e').toList();
+          final isCustom = c['is_custom'] == true;
+          final customCos = ((c['cos'] as List?) ?? []).map((e) => '$e').toList();
 
-            if (seen.contains(code)) continue;
-            seen.add(code);
-
-            final match = kitAimlCourses.firstWhere(
-              (k) => k.code.toUpperCase() == code.toUpperCase() || k.name.toLowerCase() == name.toLowerCase(),
-              orElse: () => KitCourseInfo(
-                code: code,
-                name: name,
-                year: year,
-                semester: semester,
-              ),
-            );
-            list.add(match);
+          // Reuse the CO wording we already know for this subject, else generic starter COs.
+          KitCourseInfo? known;
+          for (final k in kitAimlCourses) {
+            if (k.code.toUpperCase() == code.toUpperCase() || k.name.toLowerCase() == name.toLowerCase()) {
+              known = k;
+              break;
+            }
           }
-          if (list.isNotEmpty) return list;
+          list.add(KitCourseInfo(
+            id: c['id'] as String?,
+            code: code.isEmpty ? 'SUB-${list.length + 1}' : code,
+            name: name,
+            year: year,
+            semester: semester,
+            category: (c['category'] as String?) ?? known?.category ?? 'Program Core',
+            credits: (c['credits'] as num?)?.toInt() ?? known?.credits ?? 3,
+            cos: isCustom && customCos.isNotEmpty ? customCos : (known?.cos ?? const KitCourseInfo(code: '', name: '', year: '', semester: '').cos),
+            divisions: divisions,
+            isCustom: isCustom,
+          ));
         }
+        defaultDepartment = '${data['department'] ?? ''}';
+        return CourseCatalog(
+          courses: list,
+          isAdmin: data['is_admin'] == true,
+          term: '${data['term'] ?? ''}',
+          offline: false,
+          department: '${data['department'] ?? ''}',
+        );
       }
-    } catch (_) {
-      // Offline / fallback to full catalog
+    } catch (e) {
+      debugPrint('[CopoRepository] fetchCourseCatalog failed: $e');
     }
-    return kitAimlCourses;
+    return CourseCatalog(courses: kitAimlCourses, isAdmin: false, term: '', offline: true);
   }
 
+  /// Kept for older callers.
+  Future<List<KitCourseInfo>> fetchAssignedCourses() async => (await fetchCourseCatalog()).courses;
+
+  /// Adds a subject that is not in the workload. Returns the created course or an error text.
+  Future<(KitCourseInfo?, String?)> addCustomCourse({
+    required String name,
+    String code = '',
+    required int year,
+    required int semesterNumber,
+    required String category,
+    required int credits,
+    required List<String> coDescriptions,
+  }) async {
+    try {
+      final res = await ApiClient.postJson('/api/copo/custom-courses', {
+        'name': name,
+        if (code.trim().isNotEmpty) 'code': code.trim(),
+        'year': year,
+        'semester_number': semesterNumber,
+        'category': category,
+        'credits': credits,
+        'co_descriptions': coDescriptions,
+      });
+      final body = jsonDecode(res.body);
+      if (res.statusCode == 201) {
+        return (_courseFromServer(body as Map<String, dynamic>), null);
+      }
+      if (res.statusCode == 401) return (null, 'Please sign in to add a subject.');
+      final detail = body is Map ? body['detail'] : null;
+      return (null, detail is String ? detail : 'Could not add the subject (error ${res.statusCode}).');
+    } catch (_) {
+      return (null, 'Could not reach the server. Check your connection and try again.');
+    }
+  }
+
+  Future<String?> deleteCustomCourse(String id) async {
+    try {
+      final res = await ApiClient.delete('/api/copo/custom-courses/$id');
+      return res.statusCode == 200 ? null : 'Could not remove the subject (error ${res.statusCode}).';
+    } catch (_) {
+      return 'Could not reach the server.';
+    }
+  }
+
+  KitCourseInfo _courseFromServer(Map<String, dynamic> c) => KitCourseInfo(
+        id: c['id'] as String?,
+        code: '${c['code']}',
+        name: '${c['name']}',
+        year: '${c['year']}',
+        semester: '${c['semester']}',
+        category: (c['category'] as String?) ?? 'Program Core',
+        credits: (c['credits'] as num?)?.toInt() ?? 3,
+        cos: ((c['cos'] as List?) ?? []).map((e) => '$e').toList(),
+        isCustom: true,
+      );
+
+  /// Real progress of every course this faculty has saved (7 data-entry steps each).
   Future<List<CopoCourseProgress>> fetchCourseProgress() async {
-    return [
-      CopoCourseProgress(courseCode: 'CS201', courseName: 'Data Structures', progress: 0.88),
-      CopoCourseProgress(courseCode: 'CS202', courseName: 'Database Systems', progress: 0.72),
-      CopoCourseProgress(courseCode: 'CS203', courseName: 'Operating Systems', progress: 0.94),
-      CopoCourseProgress(courseCode: 'CS204', courseName: 'Computer Networks', progress: 0.80),
-      CopoCourseProgress(courseCode: 'CS205', courseName: 'Machine Learning', progress: 0.85),
-    ];
+    try {
+      final res = await ApiClient.get('/api/copo/records');
+      if (res.statusCode == 200) {
+        final data = jsonDecode(res.body) as Map<String, dynamic>;
+        return ((data['records'] as List?) ?? [])
+            .map((r) => CopoCourseProgress(
+                  courseCode: '${r['course_code']}',
+                  courseName: '${r['course_name'] ?? r['course_code']}',
+                  progress: ((r['progress'] as num?)?.toDouble() ?? 0.0) / 100.0,
+                ))
+            .toList();
+      }
+    } catch (e) {
+      debugPrint('[CopoRepository] fetchCourseProgress failed: $e');
+    }
+    return [];
   }
 
   /// Fetches real-time student survey Indirect CO Attainment scores directly from the SLI module.

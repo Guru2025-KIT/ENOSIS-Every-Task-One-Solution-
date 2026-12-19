@@ -6,6 +6,7 @@ from app.models.academic import (
     Division, RoomType, Room, Subject, TeachingAssignment, FacultyUnavailability
 )
 from app.models.timetable import TimetableEntry
+from app.models.copo import CopoCustomCourse, CopoCourseRecord
 from app.models.sli import (
     Department, Student, AcademicClass, Semester, Enrollment,
     Topic, AcademicHistory, PreSemesterResponse, StudentTopicFeedback,

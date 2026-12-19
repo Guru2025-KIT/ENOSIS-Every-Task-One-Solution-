@@ -71,7 +71,7 @@ class CopoPdfService {
 
     // Matrix rows
     final matrixRows = StringBuffer();
-    for (int r = 0; r < 5; r++) {
+    for (int r = 0; r < (report.coIds.isNotEmpty ? report.coIds.length : report.matrix.length); r++) {
       matrixRows.write('<tr><td style="font-weight:600;">CO${r + 1}</td>');
       for (int c = 0; c < poColumnNames.length; c++) {
         final val = (r < report.matrix.length && c < report.matrix[r].length) ? report.matrix[r][c] : 0;
@@ -155,7 +155,9 @@ class CopoPdfService {
     final finalCoRows = StringBuffer();
     for (final co in report.coAttainments) {
       final isAtt = co.finalAttainment >= config.targetBenchmark;
-      final statusBadge = isAtt
+      final statusBadge = !co.hasDirectData
+          ? '<span class="badge badge-amber">No data</span>'
+          : isAtt
           ? '<span class="badge badge-green">Attained</span>'
           : '<span class="badge badge-amber">Not Attained</span>';
 
@@ -167,7 +169,7 @@ class CopoPdfService {
           <td>${co.mseLevel != null ? co.mseLevel!.toStringAsFixed(2) : "-"}</td>
           <td>${co.eseLevel != null ? co.eseLevel!.toStringAsFixed(2) : "-"}</td>
           <td style="font-weight:600; color:#0369a1;">${co.directAttainment.toStringAsFixed(2)}</td>
-          <td style="font-weight:600; color:#475569;">${co.indirectAttainment.toStringAsFixed(2)}</td>
+          <td style="font-weight:600; color:#475569;">${co.surveyCollected ? co.indirectAttainment.toStringAsFixed(2) : "-"}</td>
           <td style="font-weight:800; font-size:14px; color:#0f172a;">${co.finalAttainment.toStringAsFixed(2)}</td>
           <td>$target</td>
           <td>$statusBadge</td>
@@ -482,6 +484,11 @@ class CopoPdfService {
       </tbody>
     </table>
 
+    <!-- 5. VISUALIZATION -->
+    <h3 class="section-title">5. Visualization</h3>
+    ${_coChartSvg(report, config)}
+    ${_poChartSvg(report)}
+
     <!-- 5. SIGNATURES -->
     <table class="sign-table">
       <tr>
@@ -509,5 +516,77 @@ class CopoPdfService {
   </script>
 </body>
 </html>''';
+  }
+
+  // ─── CHARTS (inline SVG so they print and save with the PDF) ───────────────
+
+  static String _coChartSvg(CopoAttainmentReport report, AttainmentConfig config) {
+    final cos = report.coAttainments;
+    if (cos.isEmpty) return '';
+    const w = 760.0, h = 300.0, left = 44.0, bottom = 36.0, top = 30.0;
+    final plotH = h - bottom - top;
+    final groupW = (w - left - 10) / cos.length;
+    double y(double v) => top + plotH * (1 - (v.clamp(0, 3)) / 3);
+    final b = StringBuffer();
+    b.write('<div style="page-break-inside:avoid; margin:12px 0;"><div style="font-weight:700; margin-bottom:4px;">Course Outcome attainment (Direct · Indirect · Final) against target</div>');
+    b.write('<svg viewBox="0 0 $w $h" width="100%" style="max-width:760px; background:#fff; border:1px solid #cbd5e1;" font-family="Arial" font-size="11">');
+    for (int t = 0; t <= 3; t++) {
+      final yy = y(t.toDouble());
+      b.write('<line x1="$left" y1="$yy" x2="${w - 10}" y2="$yy" stroke="#e2e8f0"/><text x="${left - 6}" y="${yy + 4}" text-anchor="end" fill="#475569">$t</text>');
+    }
+    const barW = 18.0;
+    for (int i = 0; i < cos.length; i++) {
+      final c = cos[i];
+      final cx = left + groupW * i + groupW / 2;
+      final vals = <(double?, String)>[
+        (c.hasDirectData ? c.directAttainment : null, '#0f1f44'),
+        (c.surveyCollected ? c.indirectAttainment : null, '#94a3b8'),
+        ((c.hasDirectData || c.surveyCollected) ? c.finalAttainment : null, '#f4791e'),
+      ];
+      for (int k = 0; k < 3; k++) {
+        final v = vals[k].$1;
+        final x = cx + (k - 1.5) * (barW + 3);
+        if (v == null) continue;
+        final yy = y(v);
+        b.write('<rect x="$x" y="$yy" width="$barW" height="${top + plotH - yy}" fill="${vals[k].$2}"/>');
+        b.write('<text x="${x + barW / 2}" y="${yy - 3}" text-anchor="middle" font-size="9" fill="#0f172a">${v.toStringAsFixed(2)}</text>');
+      }
+      b.write('<text x="$cx" y="${h - 14}" text-anchor="middle" fill="#0f172a" font-weight="bold">${c.coId}</text>');
+    }
+    final ty = y(config.targetBenchmark);
+    b.write('<line x1="$left" y1="$ty" x2="${w - 10}" y2="$ty" stroke="#dc2626" stroke-dasharray="6 4" stroke-width="1.5"/>');
+    b.write('<text x="${w - 12}" y="${ty - 4}" text-anchor="end" fill="#dc2626" font-weight="bold">Target ${config.targetBenchmark.toStringAsFixed(2)}</text>');
+    b.write('<rect x="$left" y="6" width="10" height="10" fill="#0f1f44"/><text x="${left + 14}" y="15">Direct</text>');
+    b.write('<rect x="${left + 70}" y="6" width="10" height="10" fill="#94a3b8"/><text x="${left + 84}" y="15">Indirect</text>');
+    b.write('<rect x="${left + 150}" y="6" width="10" height="10" fill="#f4791e"/><text x="${left + 164}" y="15">Final</text>');
+    b.write('</svg></div>');
+    return b.toString();
+  }
+
+  static String _poChartSvg(CopoAttainmentReport report) {
+    final pos = report.poAttainments.where((p) => p.poAttainment != null).toList();
+    if (pos.isEmpty) return '';
+    const w = 760.0, h = 260.0, left = 44.0, bottom = 36.0, top = 20.0;
+    final plotH = h - bottom - top;
+    final groupW = (w - left - 10) / pos.length;
+    double y(double v) => top + plotH * (1 - (v.clamp(0, 3)) / 3);
+    final b = StringBuffer();
+    b.write('<div style="page-break-inside:avoid; margin:12px 0;"><div style="font-weight:700; margin-bottom:4px;">PO / PSO attainment (out of 3)</div>');
+    b.write('<svg viewBox="0 0 $w $h" width="100%" style="max-width:760px; background:#fff; border:1px solid #cbd5e1;" font-family="Arial" font-size="10">');
+    for (int t = 0; t <= 3; t++) {
+      final yy = y(t.toDouble());
+      b.write('<line x1="$left" y1="$yy" x2="${w - 10}" y2="$yy" stroke="#e2e8f0"/><text x="${left - 6}" y="${yy + 4}" text-anchor="end" fill="#475569">$t</text>');
+    }
+    final bw = (groupW * 0.6).clamp(8.0, 30.0);
+    for (int i = 0; i < pos.length; i++) {
+      final v = pos[i].poAttainment!;
+      final cx = left + groupW * i + groupW / 2;
+      final yy = y(v);
+      b.write('<rect x="${cx - bw / 2}" y="$yy" width="$bw" height="${top + plotH - yy}" fill="#0f1f44"/>');
+      b.write('<text x="$cx" y="${yy - 3}" text-anchor="middle" font-size="9">${v.toStringAsFixed(2)}</text>');
+      b.write('<text x="$cx" y="${h - 14}" text-anchor="middle" font-weight="bold">${pos[i].poName}</text>');
+    }
+    b.write('</svg></div>');
+    return b.toString();
   }
 }

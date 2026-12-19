@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:enosis/features/copo/data/copo_repository.dart';
 import 'package:enosis/features/copo/presentation/screens/copo_workbench_screen.dart';
 import 'package:enosis/core/theme/app_theme.dart';
 
@@ -24,6 +25,8 @@ void main() {
         tester.view.devicePixelRatio = 2.0;
         addTearDown(() => tester.view.resetPhysicalSize());
 
+        CopoRepository().selectCourse(kitAimlCourses.first);
+      CopoRepository().lockDemoSetup();
         await tester.pumpWidget(
           MaterialApp(
             theme: AppTheme.lightTheme,

@@ -16,6 +16,7 @@ from app.models import (  # noqa: F401
     schedule_config, constraints, generation_history,
     sli as sli_models,  # Student Learning Intelligence tables
     attendance as attendance_models,  # Lecture Attendance tables
+    copo as copo_models,  # CO-PO custom courses + saved course records
 )
 
 # Creates tables if they don't already exist with retry logic so server doesn't crash

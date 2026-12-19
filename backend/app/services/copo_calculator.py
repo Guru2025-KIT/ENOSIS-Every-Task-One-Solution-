@@ -34,6 +34,10 @@ class CopoCalculator:
     6. Indirect Attainment = course exit survey weighted average (1-3 scale)
     7. Final CO Attainment = 0.9 * Direct + 0.1 * Indirect (Attained/Not Attained vs target)
     8. PO & PSO Attainment = correlation-weighted average of final CO attainments
+
+    Everything is dynamic: the number of COs, the weight of each exam and the direct/indirect split come
+    from the request. This class is the ONE place the numbers are computed; the Excel export and the
+    app use its output.
     """
 
     @staticmethod
@@ -102,6 +106,52 @@ class CopoCalculator:
             rule_description=desc,
         )
 
+    @staticmethod
+    def _co_number(tag: str) -> int:
+        digits = "".join(ch for ch in str(tag) if ch.isdigit())
+        return int(digits) if digits else 0
+
+    @classmethod
+    def resolve_co_ids(cls, req: CopoCalculationRequest) -> List[str]:
+        """
+        The CO list is dynamic: the master's own list if given, otherwise as many
+        COs as the matrix has rows (CO1..COn), never fewer than any CO an exam refers to.
+        """
+        listed = [c.strip() for c in (req.master.co_ids or []) if str(c).strip()]
+        if listed:
+            return listed
+        n = len(req.matrix.matrix) or 5
+        used = [req.ise1.mapped_co, req.ise2.mapped_co, *req.ise1.mapped_cos, *req.ise2.mapped_cos]
+        used += [q.co_tag for q in req.mse.questions] + [q.co_tag for q in req.ese.questions]
+        used += [r.co_id for r in req.survey.responses]
+        n = max([n] + [cls._co_number(t) for t in used if t])
+        return [f"CO{i}" for i in range(1, n + 1)]
+
+    @staticmethod
+    def exam_weight(master: CourseMaster, exam: str) -> float:
+        """Relative weight of an exam in Direct attainment (missing = 1, so equal average)."""
+        w = (master.exam_weights or {}).get(exam)
+        if w is None:
+            return 1.0
+        return max(0.0, float(w))
+
+    @classmethod
+    def _question_exam(
+        cls, exam: QuestionWiseExamData, strength: int, pass_pct: float, l3: float, l2: float, l1: float,
+    ) -> Tuple[List[QuestionStatItem], Dict[str, float]]:
+        """Per-question stats and the per-CO level (average over the CO's questions that have marks)."""
+        stats_list: List[QuestionStatItem] = []
+        levels: Dict[str, List[int]] = {}
+        for q in exam.questions:
+            q_scores = [s.scores.get(q.question_id) for s in exam.student_scores]
+            stat = cls.calculate_single_exam_stats(q_scores, q.max_marks, strength, pass_pct, l3, l2, l1)
+            stats_list.append(QuestionStatItem(
+                question_id=q.question_id, co_tag=q.co_tag, max_marks=q.max_marks, stats=stat,
+            ))
+            if stat.attempted_count > 0 and q.co_tag.strip():   # unattempted or unmapped questions say nothing about a CO
+                levels.setdefault(q.co_tag, []).append(stat.attainment_level)
+        return stats_list, {co: round(sum(v) / len(v), 2) for co, v in levels.items() if v}
+
     @classmethod
     def calculate_report(cls, req: CopoCalculationRequest) -> CopoAttainmentReport:
         strength = max(req.total_strength, 1)
@@ -109,6 +159,7 @@ class CopoCalculator:
         l3 = req.master.level3_cutoff_percent
         l2 = req.master.level2_cutoff_percent
         l1 = req.master.level1_cutoff_percent
+        warnings: List[str] = []
 
         # Normalize weights
         dw = req.master.direct_weight
@@ -120,87 +171,65 @@ class CopoCalculator:
         else:
             direct_weight, indirect_weight = 0.9, 0.1
 
-        # 1. ISE 1 Stats
-        ise1_marks = [s.marks for s in req.ise1.scores]
+        co_list = cls.resolve_co_ids(req)
+
+        # 1/2. ISE 1 & ISE 2 (one mark per student, mapped to one or more COs)
         ise1_stats = cls.calculate_single_exam_stats(
-            ise1_marks, req.ise1.max_marks, strength, pass_pct, l3, l2, l1
+            [s.marks for s in req.ise1.scores], req.ise1.max_marks, strength, pass_pct, l3, l2, l1
         )
-
-        # 2. ISE 2 Stats
-        ise2_marks = [s.marks for s in req.ise2.scores]
         ise2_stats = cls.calculate_single_exam_stats(
-            ise2_marks, req.ise2.max_marks, strength, pass_pct, l3, l2, l1
+            [s.marks for s in req.ise2.scores], req.ise2.max_marks, strength, pass_pct, l3, l2, l1
         )
 
-        # 3. MSE Question-wise & CO-wise
-        mse_q_stats: List[QuestionStatItem] = []
-        mse_co_levels_map: Dict[str, List[int]] = {}
-        for q in req.mse.questions:
-            q_scores = [s.scores.get(q.question_id) for s in req.mse.student_scores]
-            stat = cls.calculate_single_exam_stats(
-                q_scores, q.max_marks, strength, pass_pct, l3, l2, l1
-            )
-            mse_q_stats.append(QuestionStatItem(
-                question_id=q.question_id,
-                co_tag=q.co_tag,
-                max_marks=q.max_marks,
-                stats=stat,
-            ))
-            mse_co_levels_map.setdefault(q.co_tag, []).append(stat.attainment_level)
+        # 3/4. MSE & ESE (question-wise)
+        mse_q_stats, mse_co_levels = cls._question_exam(req.mse, strength, pass_pct, l3, l2, l1)
+        ese_q_stats, ese_co_levels = cls._question_exam(req.ese, strength, pass_pct, l3, l2, l1)
 
-        mse_co_levels: Dict[str, float] = {
-            co: round(sum(levels) / len(levels), 2)
-            for co, levels in mse_co_levels_map.items() if levels
-        }
-
-        # 4. ESE Question-wise & CO-wise
-        ese_q_stats: List[QuestionStatItem] = []
-        ese_co_levels_map: Dict[str, List[int]] = {}
-        for q in req.ese.questions:
-            q_scores = [s.scores.get(q.question_id) for s in req.ese.student_scores]
-            stat = cls.calculate_single_exam_stats(
-                q_scores, q.max_marks, strength, pass_pct, l3, l2, l1
-            )
-            ese_q_stats.append(QuestionStatItem(
-                question_id=q.question_id,
-                co_tag=q.co_tag,
-                max_marks=q.max_marks,
-                stats=stat,
-            ))
-            ese_co_levels_map.setdefault(q.co_tag, []).append(stat.attainment_level)
-
-        ese_co_levels: Dict[str, float] = {
-            co: round(sum(levels) / len(levels), 2)
-            for co, levels in ese_co_levels_map.items() if levels
-        }
-
-        # 5. Course Exit Survey (Indirect Attainment) per CO
+        # 5. Course Exit Survey (Indirect Attainment) per CO - only COs that really have responses
         survey_map: Dict[str, float] = {}
         for resp in req.survey.responses:
             total_resp = resp.strongly_agree_3 + resp.agree_2 + resp.neutral_1
             if total_resp > 0:
                 weighted_sum = (resp.strongly_agree_3 * 3) + (resp.agree_2 * 2) + (resp.neutral_1 * 1)
                 survey_map[resp.co_id] = round(weighted_sum / total_resp, 2)
-            else:
-                survey_map[resp.co_id] = 2.50  # Default neutral-positive benchmark if empty
 
-        # 6. Direct & Final CO Attainment for CO1 - CO5
-        co_list = ["CO1", "CO2", "CO3", "CO4", "CO5"]
+        # 6. Direct (weighted over exams) & Final CO attainment
+        weights_used = {e: cls.exam_weight(req.master, e) for e in ("ISE1", "ISE2", "MSE", "ESE")}
         co_breakdowns: List[CoAttainmentBreakdown] = []
 
         for co in co_list:
-            ise1_lvl = ise1_stats.attainment_level if (co in req.ise1.mapped_cos or req.ise1.mapped_co == co) else None
-            ise2_lvl = ise2_stats.attainment_level if (co in req.ise2.mapped_cos or req.ise2.mapped_co == co) else None
+            ise1_lvl = (
+                ise1_stats.attainment_level
+                if (co in req.ise1.mapped_cos or req.ise1.mapped_co == co) and ise1_stats.attempted_count > 0
+                else None
+            )
+            ise2_lvl = (
+                ise2_stats.attainment_level
+                if (co in req.ise2.mapped_cos or req.ise2.mapped_co == co) and ise2_stats.attempted_count > 0
+                else None
+            )
             mse_lvl = mse_co_levels.get(co)
             ese_lvl = ese_co_levels.get(co)
 
-            # Direct Attainment = average across exams testing that CO
-            available_levels = [lvl for lvl in [ise1_lvl, ise2_lvl, mse_lvl, ese_lvl] if lvl is not None]
-            direct = round(sum(available_levels) / len(available_levels), 2) if available_levels else 0.0
+            parts = [("ISE1", ise1_lvl), ("ISE2", ise2_lvl), ("MSE", mse_lvl), ("ESE", ese_lvl)]
+            parts = [(n, v) for n, v in parts if v is not None and weights_used[n] > 0]
+            wsum = sum(weights_used[n] for n, _ in parts)
+            has_direct = wsum > 0
+            direct = round(sum(weights_used[n] * v for n, v in parts) / wsum, 2) if has_direct else 0.0
 
-            indirect = survey_map.get(co, 2.50)
-            final_val = round((direct_weight * direct) + (indirect_weight * indirect), 2)
-            is_att = final_val >= req.master.target_attainment
+            survey_ok = co in survey_map
+            indirect = survey_map.get(co, 0.0)
+            if not has_direct:
+                final_val = 0.0
+                is_att = False
+                remark = "No data"
+            else:
+                if survey_ok:
+                    final_val = round((direct_weight * direct) + (indirect_weight * indirect), 2)
+                else:
+                    final_val = direct            # no survey collected -> direct only, never a made-up survey score
+                is_att = final_val >= req.master.target_attainment
+                remark = "Attained" if is_att else "Not Attained"
 
             co_breakdowns.append(CoAttainmentBreakdown(
                 co_id=co,
@@ -212,39 +241,39 @@ class CopoCalculator:
                 indirect_attainment=indirect,
                 final_attainment=final_val,
                 is_attained=is_att,
-                remark="Attained" if is_att else "Not Attained",
+                remark=remark,
+                survey_collected=survey_ok,
+                has_direct_data=has_direct,
+                gap=round(final_val - req.master.target_attainment, 2) if has_direct else 0.0,
+                exams_used=[n for n, _ in parts],
             ))
+            if not has_direct:
+                warnings.append(f"{co}: no exam marks are mapped to this CO yet, so it is left out of the averages.")
+            elif not survey_ok:
+                warnings.append(f"{co}: no exit-survey responses, final attainment is the direct attainment only.")
 
-        # Overall course attainment average
-        overall_course = round(
-            sum(b.final_attainment for b in co_breakdowns) / len(co_breakdowns), 2
-        ) if co_breakdowns else 0.0
+        with_data = [b for b in co_breakdowns if b.has_direct_data]
+        overall_course = round(sum(b.final_attainment for b in with_data) / len(with_data), 2) if with_data else 0.0
 
-        # 7. PO & PSO Attainment (14 columns)
-        # matrix has 5 rows (CO1-CO5) and 14 columns (PO1-PO12, PSO1, PSO2)
+        # 7. PO & PSO Attainment - matrix rows follow the CO list, columns are PO1..PO12, PSO1, PSO2
         po_items: List[PoAttainmentItem] = []
         matrix_data = req.matrix.matrix
+        n_co = max(len(co_list), 1)
 
         for col_idx, po_name in enumerate(PO_COLUMN_NAMES):
             col_correlations = []
-            for row_idx in range(min(5, len(matrix_data))):
-                if col_idx < len(matrix_data[row_idx]):
-                    val = matrix_data[row_idx][col_idx]
-                    col_correlations.append(max(0, val))
+            for row_idx in range(len(co_list)):
+                if row_idx < len(matrix_data) and col_idx < len(matrix_data[row_idx]):
+                    col_correlations.append(max(0, matrix_data[row_idx][col_idx]))
                 else:
                     col_correlations.append(0)
 
             corr_sum = sum(col_correlations)
-            avg_corr = round(corr_sum / 5.0, 2)
+            avg_corr = round(corr_sum / n_co, 2)
 
-            if corr_sum > 0:
-                weighted_product_sum = sum(
-                    col_correlations[i] * co_breakdowns[i].final_attainment
-                    for i in range(5)
-                )
-                po_attainment = round(weighted_product_sum / corr_sum, 2)
-            else:
-                po_attainment = None
+            usable = [(c, b.final_attainment) for c, b in zip(col_correlations, co_breakdowns) if c > 0 and b.has_direct_data]
+            usable_sum = sum(c for c, _ in usable)
+            po_attainment = round(sum(c * f for c, f in usable) / usable_sum, 2) if usable_sum > 0 else None
 
             po_items.append(PoAttainmentItem(
                 po_name=po_name,
@@ -252,6 +281,9 @@ class CopoCalculator:
                 average_correlation=avg_corr,
                 po_attainment=po_attainment,
             ))
+
+        if not any(any(v > 0 for v in row) for row in matrix_data):
+            warnings.append("The CO-PO matrix is empty, so no PO/PSO attainment can be calculated.")
 
         return CopoAttainmentReport(
             master=req.master,
@@ -266,6 +298,11 @@ class CopoCalculator:
             co_attainments=co_breakdowns,
             overall_course_attainment=overall_course,
             po_attainments=po_items,
+            co_ids=co_list,
+            exam_weights_used=weights_used,
+            direct_weight_used=round(direct_weight, 4),
+            indirect_weight_used=round(indirect_weight, 4),
+            warnings=warnings,
         )
 
     # ─── SPREADSHEET PARSING UTILITIES ────────────────────────────────────────

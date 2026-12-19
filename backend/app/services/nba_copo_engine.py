@@ -19,6 +19,7 @@ from typing import Dict, List, Optional, Tuple, Any, Union
 import openpyxl
 from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
 from openpyxl.utils import get_column_letter
+from openpyxl.chart import BarChart, LineChart, Reference
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
 logger = logging.getLogger("NbaCopoEngine")
@@ -72,6 +73,7 @@ class CoAttainmentSummary:
     is_attained: bool
     gap: float
     remark: str
+    survey_collected: bool = True
 
 
 @dataclass
@@ -95,7 +97,10 @@ class NbaAttainmentReport:
     overall_course_attainment: float
     overall_course_status: str
     po_summaries: List[PoAttainmentSummary]
-    matrix: List[List[int]]  # 5 rows (CO1-CO5) x 14 columns
+    matrix: List[List[int]]  # one row per CO x 14 columns (PO1-PO12, PSO1-PSO2)
+    methodology: str = "80% Direct + 20% Indirect Exit Survey"
+    co_ids: List[str] = field(default_factory=list)
+    warnings: List[str] = field(default_factory=list)
 
 
 # ==============================================================================
@@ -386,7 +391,7 @@ class ExcelAuditReportGenerator:
         cls._create_direct_exams_sheet(wb, direct_exams)
 
         # Tab 4: Course Exit Survey (Indirect)
-        cls._create_survey_sheet(wb, survey_counts)
+        cls._create_survey_sheet(wb, survey_counts, report.co_ids or [c.co_id for c in report.co_summaries])
 
         # Tab 5: Final CO Attainment & Target Analysis
         cls._create_final_co_sheet(wb, report)
@@ -416,7 +421,7 @@ class ExcelAuditReportGenerator:
             ("Course Name", report.course_name, "Semester", report.semester),
             ("Faculty In-Charge", report.faculty_name, "Total Students", str(report.total_enrolled)),
             ("Target Attainment Benchmark", f"{report.target_attainment} / 3.00", "Overall Course Attainment", f"{report.overall_course_attainment} / 3.00"),
-            ("Accreditation Status", report.overall_course_status, "Calculation Methodology", "80% Direct + 20% Indirect Exit Survey"),
+            ("Accreditation Status", report.overall_course_status, "Calculation Methodology", report.methodology),
         ]
 
         for r_idx, row_data in enumerate(meta_rows, start=3):
@@ -437,7 +442,7 @@ class ExcelAuditReportGenerator:
         for idx, co in enumerate(report.co_summaries, start=start_row + 1):
             ws.cell(row=idx, column=1, value=co.co_id).alignment = Alignment(horizontal="center")
             ws.cell(row=idx, column=2, value=co.direct_attainment).alignment = Alignment(horizontal="center")
-            ws.cell(row=idx, column=3, value=co.indirect_attainment).alignment = Alignment(horizontal="center")
+            ws.cell(row=idx, column=3, value=co.indirect_attainment if co.survey_collected else "Not collected").alignment = Alignment(horizontal="center")
             ws.cell(row=idx, column=4, value=co.final_attainment).font = Font(bold=True)
             ws.cell(row=idx, column=4).alignment = Alignment(horizontal="center")
             ws.cell(row=idx, column=5, value=co.target_level).alignment = Alignment(horizontal="center")
@@ -454,7 +459,7 @@ class ExcelAuditReportGenerator:
         ws = wb.create_sheet(title="CO-PO Matrix")
         ws.views.sheetView[0].showGridLines = True
 
-        ws["A1"] = "5×14 Master Course Articulation Matrix (1: Low, 2: Medium, 3: High)"
+        ws["A1"] = f"{len(report.matrix)}×{len(PO_COLUMNS)} Master Course Articulation Matrix (1: Low, 2: Medium, 3: High)"
         ws["A1"].font = Font(name="Calibri", size=12, bold=True)
 
         headers = ["CO / PO"] + PO_COLUMNS
@@ -516,7 +521,7 @@ class ExcelAuditReportGenerator:
         cls._auto_fit_columns(ws)
 
     @classmethod
-    def _create_survey_sheet(cls, wb: openpyxl.Workbook, survey_counts: Dict[str, Dict[int, int]]):
+    def _create_survey_sheet(cls, wb: openpyxl.Workbook, survey_counts: Dict[str, Dict[int, int]], co_ids: Optional[List[str]] = None):
         ws = wb.create_sheet(title="Indirect Exit Survey")
         ws.views.sheetView[0].showGridLines = True
 
@@ -530,13 +535,13 @@ class ExcelAuditReportGenerator:
             cell.font = cls.HEADER_FONT
             cell.alignment = Alignment(horizontal="center")
 
-        for idx, co in enumerate(["CO1", "CO2", "CO3", "CO4", "CO5"], start=4):
+        for idx, co in enumerate(co_ids or ["CO1", "CO2", "CO3", "CO4", "CO5"], start=4):
             counts = survey_counts.get(co, {3: 0, 2: 0, 1: 0})
             c3 = counts.get(3, 0)
             c2 = counts.get(2, 0)
             c1 = counts.get(1, 0)
             tot = c3 + c2 + c1
-            score = round(((c3 * 3) + (c2 * 2) + (c1 * 1)) / tot, 2) if tot > 0 else 2.50
+            score = round(((c3 * 3) + (c2 * 2) + (c1 * 1)) / tot, 2) if tot > 0 else "Not collected"
 
             ws.cell(row=idx, column=1, value=co).alignment = Alignment(horizontal="center")
             ws.cell(row=idx, column=2, value=c3).alignment = Alignment(horizontal="center")
@@ -553,7 +558,7 @@ class ExcelAuditReportGenerator:
         ws = wb.create_sheet(title="Final CO Attainment")
         ws.views.sheetView[0].showGridLines = True
 
-        ws["A1"] = "Final Course Outcome Attainment: (0.80 × Direct) + (0.20 × Indirect Exit Survey)"
+        ws["A1"] = f"Final Course Outcome Attainment: {report.methodology}"
         ws["A1"].font = Font(name="Calibri", size=12, bold=True)
 
         headers = ["Course Outcome", "Direct Attainment (DA)", "Indirect Survey (IA)", "Final Attainment", "Target Level", "Gap (Actual - Target)", "Accreditation Status"]
@@ -566,7 +571,7 @@ class ExcelAuditReportGenerator:
         for idx, co in enumerate(report.co_summaries, start=4):
             ws.cell(row=idx, column=1, value=co.co_id).alignment = Alignment(horizontal="center")
             ws.cell(row=idx, column=2, value=co.direct_attainment).alignment = Alignment(horizontal="center")
-            ws.cell(row=idx, column=3, value=co.indirect_attainment).alignment = Alignment(horizontal="center")
+            ws.cell(row=idx, column=3, value=co.indirect_attainment if co.survey_collected else "Not collected").alignment = Alignment(horizontal="center")
             ws.cell(row=idx, column=4, value=co.final_attainment).font = Font(bold=True)
             ws.cell(row=idx, column=4).alignment = Alignment(horizontal="center")
             ws.cell(row=idx, column=5, value=co.target_level).alignment = Alignment(horizontal="center")
@@ -578,6 +583,32 @@ class ExcelAuditReportGenerator:
             status_cell.font = cls.SUCCESS_FONT if co.is_attained else cls.FAIL_FONT
 
         cls._auto_fit_columns(ws)
+
+        # Chart data (numbers only, so the chart can read it) + chart
+        n = len(report.co_summaries)
+        if n:
+            for c_idx, h in enumerate(["CO", "Direct", "Indirect", "Final", "Target"], start=9):
+                ws.cell(row=3, column=c_idx, value=h).font = Font(bold=True)
+            for idx, co in enumerate(report.co_summaries, start=4):
+                ws.cell(row=idx, column=9, value=co.co_id)
+                ws.cell(row=idx, column=10, value=co.direct_attainment)
+                ws.cell(row=idx, column=11, value=co.indirect_attainment if co.survey_collected else None)
+                ws.cell(row=idx, column=12, value=co.final_attainment)
+                ws.cell(row=idx, column=13, value=co.target_level)
+            bar = BarChart()
+            bar.type = "col"
+            bar.title = "CO attainment: Direct, Indirect and Final"
+            bar.y_axis.title = "Attainment level (0-3)"
+            bar.y_axis.scaling.min = 0
+            bar.y_axis.scaling.max = 3
+            bar.add_data(Reference(ws, min_col=10, max_col=12, min_row=3, max_row=3 + n), titles_from_data=True)
+            bar.set_categories(Reference(ws, min_col=9, min_row=4, max_row=3 + n))
+            line = LineChart()
+            line.add_data(Reference(ws, min_col=13, min_row=3, max_row=3 + n), titles_from_data=True)
+            bar += line
+            bar.height = 8
+            bar.width = 18
+            ws.add_chart(bar, f"A{n + 7}")
 
     @classmethod
     def _create_po_sheet(cls, wb: openpyxl.Workbook, report: NbaAttainmentReport):
@@ -600,8 +631,8 @@ class ExcelAuditReportGenerator:
             ws.cell(row=idx, column=2, value=po.correlation_sum).alignment = Alignment(horizontal="center")
             ws.cell(row=idx, column=3, value=po.average_correlation).alignment = Alignment(horizontal="center")
 
-            val_str = f"{po.attainment_score:.2f}" if po.attainment_score is not None else "Not Mapped"
-            score_cell = ws.cell(row=idx, column=4, value=val_str)
+            score_cell = ws.cell(row=idx, column=4, value=round(po.attainment_score, 2) if po.attainment_score is not None else "Not Mapped")
+            score_cell.number_format = "0.00"
             score_cell.font = Font(bold=True)
             score_cell.alignment = Alignment(horizontal="center")
 
@@ -618,6 +649,21 @@ class ExcelAuditReportGenerator:
                 stat_cell.font = cls.FAIL_FONT
 
         cls._auto_fit_columns(ws)
+
+        m = len(report.po_summaries)
+        if m:
+            chart = BarChart()
+            chart.type = "col"
+            chart.title = "PO / PSO attainment"
+            chart.y_axis.title = "Attainment level (0-3)"
+            chart.y_axis.scaling.min = 0
+            chart.y_axis.scaling.max = 3
+            chart.legend = None
+            chart.add_data(Reference(ws, min_col=4, min_row=3, max_row=3 + m), titles_from_data=True)
+            chart.set_categories(Reference(ws, min_col=1, min_row=4, max_row=3 + m))
+            chart.height = 8
+            chart.width = 20
+            ws.add_chart(chart, f"A{m + 7}")
 
     @classmethod
     def _create_roster_sheet(cls, wb: openpyxl.Workbook, roster: List[StudentRecord]):
@@ -710,6 +756,86 @@ class NbaCopoPipeline:
             po_summaries=po_summaries,
             matrix=matrix,
         )
+
+    @classmethod
+    def build_from_calculator(cls, req, calc_report, roster: List[StudentRecord]):
+        """
+        Turns the CopoCalculator result into the objects the Excel exporter needs, so the workbook
+        shows EXACTLY the numbers the app shows (one calculation, no second formula).
+        Returns (NbaAttainmentReport, direct_exams, survey_counts).
+        """
+        weights = calc_report.exam_weights_used
+        active = {k: v for k, v in weights.items() if v > 0}
+        wsum = sum(active.values()) or 1.0
+
+        def qevals(items):
+            out = []
+            for it in items:
+                st = it.stats
+                out.append(QuestionEvaluation(
+                    question_id=it.question_id, co_tag=it.co_tag, max_marks=it.max_marks,
+                    cutoff_marks=round(req.master.passing_threshold_percent / 100.0 * it.max_marks, 2),
+                    appeared_count=st.attempted_count, achieved_count=st.scoring_50_count,
+                    success_percentage=st.scoring_50_percentage, attainment_level=st.attainment_level,
+                ))
+            return out
+
+        def ise_eval(name, exam, stats):
+            return QuestionEvaluation(
+                question_id=f"{name}_Total", co_tag=", ".join(exam.mapped_cos or [exam.mapped_co]),
+                max_marks=exam.max_marks,
+                cutoff_marks=round(req.master.passing_threshold_percent / 100.0 * exam.max_marks, 2),
+                appeared_count=stats.attempted_count, achieved_count=stats.scoring_50_count,
+                success_percentage=stats.scoring_50_percentage, attainment_level=stats.attainment_level,
+            )
+
+        def co_levels(getter):
+            return {b.co_id: float(getter(b)) for b in calc_report.co_attainments if getter(b) is not None}
+
+        names = {
+            "ISE1": "ISE1 (In-Semester Evaluation 1)", "ISE2": "ISE2 (In-Semester Evaluation 2)",
+            "MSE": "MSE (Mid-Semester Examination)", "ESE": "ESE (End-Semester Examination)",
+        }
+        direct_exams = [
+            ExamDirectResult(names["ISE1"], active.get("ISE1", 0) / wsum, co_levels(lambda b: b.ise1_level),
+                             [ise_eval("ISE1", req.ise1, calc_report.ise1_stats)]),
+            ExamDirectResult(names["ISE2"], active.get("ISE2", 0) / wsum, co_levels(lambda b: b.ise2_level),
+                             [ise_eval("ISE2", req.ise2, calc_report.ise2_stats)]),
+            ExamDirectResult(names["MSE"], active.get("MSE", 0) / wsum, co_levels(lambda b: b.mse_level),
+                             qevals(calc_report.mse_question_stats)),
+            ExamDirectResult(names["ESE"], active.get("ESE", 0) / wsum, co_levels(lambda b: b.ese_level),
+                             qevals(calc_report.ese_question_stats)),
+        ]
+        survey_counts = {
+            r.co_id: {3: r.strongly_agree_3, 2: r.agree_2, 1: r.neutral_1} for r in req.survey.responses
+        }
+        target = req.master.target_attainment
+        co_summaries = [
+            CoAttainmentSummary(
+                co_id=b.co_id, direct_attainment=b.direct_attainment, indirect_attainment=b.indirect_attainment,
+                final_attainment=b.final_attainment, target_level=target, is_attained=b.is_attained,
+                gap=b.gap, remark=b.remark, survey_collected=b.survey_collected,
+            ) for b in calc_report.co_attainments
+        ]
+        po_summaries = [
+            PoAttainmentSummary(p.po_name, p.correlation_sum, p.average_correlation, p.po_attainment)
+            for p in calc_report.po_attainments
+        ]
+        d_pct = round(calc_report.direct_weight_used * 100)
+        i_pct = round(calc_report.indirect_weight_used * 100)
+        exam_txt = ", ".join(f"{k} {round(v / wsum * 100)}%" for k, v in active.items())
+        nba = NbaAttainmentReport(
+            course_code=req.master.course_code, course_name=req.master.course_name,
+            academic_year=req.master.academic_year, semester=req.master.semester,
+            faculty_name=req.master.faculty_name or "Course Instructor", target_attainment=target,
+            total_enrolled=len(roster) or calc_report.total_strength, co_summaries=co_summaries,
+            overall_course_attainment=calc_report.overall_course_attainment,
+            overall_course_status="ATTAINED" if calc_report.overall_course_attainment >= target else "NOT ATTAINED",
+            po_summaries=po_summaries, matrix=[list(r) for r in req.matrix.matrix],
+            methodology=f"{d_pct}% Direct ({exam_txt}) + {i_pct}% Indirect Exit Survey",
+            co_ids=list(calc_report.co_ids), warnings=list(calc_report.warnings),
+        )
+        return nba, direct_exams, survey_counts
 
     @classmethod
     def export_report_to_excel(

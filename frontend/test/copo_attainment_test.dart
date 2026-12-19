@@ -106,12 +106,71 @@ void main() {
     });
   });
 
+  group('CO-PO validation rules', () {
+    final roster = [
+      StudentRosterItem(srNo: 1, rollNo: 'CS001', name: 'A'),
+      StudentRosterItem(srNo: 2, rollNo: 'CS002', name: 'B'),
+    ];
+
+    test('wrong spreadsheet format gives a clear error', () {
+      final bytes = Uint8List.fromList(utf8.encode('Name,Age\nA,20\n'));
+      final r = CopoSpreadsheetService.parseFileBytes(bytes, 'wrong.csv');
+      expect(r.ok, isFalse);
+      expect(r.errors.join(' '), contains('Roll No'));
+      final bad = CopoSpreadsheetService.parseFileBytes(bytes, 'notes.txt');
+      expect(bad.errors.join(' '), contains('Unsupported file type'));
+    });
+
+    test('marks above the maximum and unknown roll numbers are rejected', () {
+      final bytes = Uint8List.fromList(
+          utf8.encode('Roll No,Marks\nCS001,12\nCS999,5\n'));
+      final r = CopoSpreadsheetService.parseFileBytes(bytes, 'ise.csv');
+      final problems =
+          CopoSpreadsheetService.checkSingleMarks(r, roster, 10, 'ISE 1');
+      expect(problems.any((p) => p.contains('CS999')), isTrue);
+      expect(problems.any((p) => p.contains('outside')), isTrue);
+    });
+
+    test('text in a marks cell is reported', () {
+      final bytes = Uint8List.fromList(utf8.encode('Roll No,Marks\nCS001,abc\n'));
+      final r = CopoSpreadsheetService.parseFileBytes(bytes, 'ise.csv');
+      expect(r.invalidCells, isNotEmpty);
+      expect(r.ok, isFalse);
+    });
+
+    test('setup validation needs weights = 100, ordered levels and direct+indirect = 100', () {
+      String? check({double w = 100, double l3 = 81, double l2 = 61, double l1 = 40, double d = 80, double i = 20}) =>
+          CopoRepository.validateSetup(
+            conducted: {'ISE1': true, 'MSE': false, 'ISE2': false, 'ESE': false},
+            weights: {'ISE1': w},
+            passPct: 50, l3Min: l3, l2Min: l2, l1Min: l1,
+            directPct: d, indirectPct: i, target: 2,
+          );
+      expect(check(), isNull);
+      expect(check(w: 90), contains('100'));
+      expect(check(l2: 85), contains('Level 3 must start higher'));
+      expect(check(d: 70), contains('Direct + Indirect'));
+    });
+
+    test('unmapped questions do not count towards any CO and survey is optional', () {
+      final repo = CopoRepository();
+      repo.selectCourse(kitAimlCourses.first);
+      repo.lockDemoSetup();
+      expect(repo.mse.questions.every((q) => q.coTag.isEmpty), isTrue);
+      expect(repo.ise1.mappedCos, isEmpty);
+    });
+  });
+
   group('CO-PO Workbench UI Rendering Tests', () {
     testWidgets('CopoWorkbenchScreen renders with all 8 tabs and hero banner',
         (WidgetTester tester) async {
       tester.view.physicalSize = const Size(1920, 1080);
       tester.view.devicePixelRatio = 1.0;
       addTearDown(tester.view.resetPhysicalSize);
+
+      // A subject must be open for the workbench (otherwise the subject picker shows).
+      CopoRepository().selectCourse(kitAimlCourses.first);
+      CopoRepository().lockDemoSetup();
 
       await tester.pumpWidget(createTestWidget(
         size: const Size(1920, 1080),

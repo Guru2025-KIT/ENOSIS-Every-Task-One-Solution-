@@ -1,8 +1,16 @@
+import uuid
 from fastapi import APIRouter, UploadFile, File, Form, HTTPException, Response, Depends
+from pydantic import BaseModel, Field
 from typing import Dict, Any, List, Optional
 from sqlalchemy.orm import Session
 
-from app.api.deps import get_optional_current_user
+from app.api.deps import get_current_user, get_optional_current_user
+from app.models.copo import CopoCustomCourse, CopoCourseRecord
+from app.models.schedule_config import ScheduleConfig
+from app.services.copo_courses import (
+    YEAR_LABEL, build_courses, class_year_and_semester, group_by_semester,
+    record_progress, semester_label, term_parity,
+)
 from app.db.base import get_db
 from app.models.academic import Subject, Division, TeachingAssignment
 from app.models.timetable import TimetableEntry
@@ -28,110 +36,268 @@ from app.schemas.copo import CourseAttainmentConfig
 router = APIRouter(prefix="/api/copo", tags=["CO-PO Attainment"])
 
 
+def _is_admin(user: Optional[User]) -> bool:
+    return user is not None and (
+        user.role == UserRole.ADMIN or str(getattr(user.role, "value", user.role)).upper() == "ADMIN"
+    )
+
+
+def _schedule_config(db: Session):
+    return db.query(ScheduleConfig).filter(ScheduleConfig.id == "default").first()
+
+
+def _current_parity(db: Session) -> str:
+    cfg = _schedule_config(db)
+    return term_parity(getattr(cfg, "semester", None) if cfg else None)
+
+
+def _workload_rows(db: Session, user: Optional[User], admin: bool, parity: str) -> List[Dict[str, Any]]:
+    """One row per (subject, class) from the workload. Faculty see only their own, admins see all."""
+    rows: List[Dict[str, Any]] = []
+
+    def add(sub: Subject, div: Division, is_lab: bool):
+        year, sem = class_year_and_semester(div.name or "", div.year, div.semester, parity)
+        rows.append({
+            "subject_id": sub.id, "code": sub.code, "name": sub.name, "is_lab": is_lab,
+            "division_name": div.name or f"Division {div.division_code}",
+            "year": year, "semester": sem,
+        })
+
+    q = db.query(TeachingAssignment, Subject, Division) \
+        .join(Subject, TeachingAssignment.subject_id == Subject.id) \
+        .join(Division, TeachingAssignment.division_id == Division.id)
+    if not admin:
+        if user is None:
+            return rows
+        q = q.filter(TeachingAssignment.faculty_id == user.id)
+    for ta, sub, div in q.all():
+        add(sub, div, (ta.session_type or "").lower() == "lab" or bool(sub.is_lab))
+
+    if user is not None and not admin:
+        # classes that only exist in a generated timetable (no workload row)
+        tq = db.query(TimetableEntry, Subject, Division) \
+            .join(Subject, TimetableEntry.subject_id == Subject.id) \
+            .join(Division, TimetableEntry.division_id == Division.id) \
+            .filter(TimetableEntry.faculty_id == user.id)
+        for _, sub, div in tq.all():
+            add(sub, div, bool(sub.is_lab))
+    return rows
+
+
+def _custom_course_dict(c: CopoCustomCourse) -> Dict[str, Any]:
+    sem = int(c.semester_number or 1)
+    return {
+        "id": c.id, "code": c.code, "name": c.name,
+        "year": YEAR_LABEL.get(int(c.year or 1), f"Year {c.year}"), "year_number": int(c.year or 1),
+        "semester": semester_label(sem), "semester_number": sem,
+        "divisions": [], "types": [], "is_custom": True, "is_assigned": True,
+        "category": c.category, "credits": c.credits, "cos": list(c.co_descriptions or []),
+    }
+
+
+def _all_courses(db: Session, user: Optional[User]) -> Dict[str, Any]:
+    admin = _is_admin(user)
+    parity = _current_parity(db)
+    courses = build_courses(_workload_rows(db, user, admin, parity))
+    seen = {(c["code"].upper(), c["semester_number"]) for c in courses}
+    if user is not None:
+        custom = db.query(CopoCustomCourse).filter(CopoCustomCourse.faculty_id == user.id).all()
+        for c in custom:
+            d = _custom_course_dict(c)
+            if (d["code"].upper(), d["semester_number"]) not in seen:
+                courses.append(d)
+    courses.sort(key=lambda c: (c["semester_number"], c["name"].lower()))
+    return {
+        "is_admin": admin,
+        "faculty_id": user.id if user else None,
+        "faculty_name": user.full_name if user else "All Faculty",
+        "term": parity.capitalize(),
+        "department": (getattr(_schedule_config(db), "department_name", None) or "") if db else "",
+        "total_courses": len(courses),
+        "courses": courses,
+        "semesters": group_by_semester(courses),
+    }
+
+
+@router.get("/courses")
+def get_courses_semester_wise(
+    db: Session = Depends(get_db),
+    current_user: Optional[User] = Depends(get_optional_current_user),
+):
+    """
+    Subjects for CO-PO, taken from the WORKLOAD sheet and grouped semester-wise.
+    A faculty member gets their own subjects (plus subjects they added by hand);
+    an admin gets every subject in the workload.
+    """
+    return _all_courses(db, current_user)
+
+
 @router.get("/assigned-courses")
 def get_assigned_courses(
     db: Session = Depends(get_db),
     current_user: Optional[User] = Depends(get_optional_current_user),
 ):
-    """
-    Returns subjects assigned to the logged-in faculty member from Timetable & Teaching Assignments.
-    If the caller is an Admin, returns all available institutional courses.
-    """
-    is_admin = current_user is not None and (
-        current_user.role == UserRole.ADMIN or str(getattr(current_user.role, "value", current_user.role)).upper() == "ADMIN"
+    """Same data as /courses (kept for older app versions)."""
+    return _all_courses(db, current_user)
+
+
+class CustomCourseIn(BaseModel):
+    name: str = Field(min_length=2, max_length=255)
+    code: Optional[str] = Field(default=None, max_length=50)
+    year: int = Field(default=2, ge=1, le=4)
+    semester_number: int = Field(default=3, ge=1, le=8)
+    category: str = "Program Core"
+    credits: int = Field(default=3, ge=0, le=30)
+    co_descriptions: List[str] = Field(default_factory=list)
+
+
+@router.post("/custom-courses", status_code=201)
+def add_custom_course(
+    payload: CustomCourseIn,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """A faculty member adds a subject that is not in the workload sheet."""
+    cos = [c.strip() for c in payload.co_descriptions if c and c.strip()]
+    if not 1 <= len(cos) <= 10:
+        raise HTTPException(status_code=400, detail="Give between 1 and 10 course outcomes (CO statements).")
+    code = (payload.code or "").strip() or f"CUST-{uuid.uuid4().hex[:6].upper()}"
+    clash = db.query(CopoCustomCourse).filter(
+        CopoCustomCourse.faculty_id == current_user.id, CopoCustomCourse.code == code
+    ).first()
+    if clash:
+        raise HTTPException(status_code=409, detail=f"You already added a subject with code {code}.")
+    row = CopoCustomCourse(
+        faculty_id=current_user.id, code=code, name=payload.name.strip(), year=payload.year,
+        semester_number=payload.semester_number, category=payload.category, credits=payload.credits,
+        co_descriptions=cos,
     )
+    db.add(row)
+    db.commit()
+    db.refresh(row)
+    return _custom_course_dict(row)
 
-    results = []
-    seen_codes = set()
 
-    if current_user and not is_admin:
-        # 1. Fetch from Teaching Assignments
-        assignments = (
-            db.query(TeachingAssignment, Subject, Division)
-            .join(Subject, TeachingAssignment.subject_id == Subject.id)
-            .join(Division, TeachingAssignment.division_id == Division.id)
-            .filter(TeachingAssignment.faculty_id == current_user.id)
-            .all()
-        )
-        for _, sub, div in assignments:
-            code = sub.code or "SUB001"
-            if code not in seen_codes:
-                seen_codes.add(code)
-                year_name = f"Year {div.year}"
-                if div.year == 1:
-                    year_name = "F.Y. B.Tech"
-                elif div.year == 2:
-                    year_name = "S.Y. B.Tech"
-                elif div.year == 3:
-                    year_name = "T.Y. B.Tech"
-                elif div.year == 4:
-                    year_name = "Final Year B.Tech"
+@router.put("/custom-courses/{course_id}")
+def update_custom_course(
+    course_id: str,
+    payload: CustomCourseIn,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    row = db.query(CopoCustomCourse).filter(
+        CopoCustomCourse.id == course_id, CopoCustomCourse.faculty_id == current_user.id
+    ).first()
+    if not row:
+        raise HTTPException(status_code=404, detail="Subject not found.")
+    cos = [c.strip() for c in payload.co_descriptions if c and c.strip()]
+    if not 1 <= len(cos) <= 10:
+        raise HTTPException(status_code=400, detail="Give between 1 and 10 course outcomes (CO statements).")
+    row.name = payload.name.strip()
+    if payload.code and payload.code.strip():
+        row.code = payload.code.strip()
+    row.year, row.semester_number = payload.year, payload.semester_number
+    row.category, row.credits, row.co_descriptions = payload.category, payload.credits, cos
+    db.commit()
+    db.refresh(row)
+    return _custom_course_dict(row)
 
-                sem_name = div.semester or f"Semester {div.year * 2}"
-                results.append({
-                    "code": code,
-                    "name": sub.name,
-                    "year": year_name,
-                    "semester": sem_name,
-                    "division": div.name or f"Division {div.division_code}",
-                    "is_assigned": True,
-                })
 
-        # 2. Fetch from Timetable entries (if generated)
-        tt_entries = (
-            db.query(TimetableEntry, Subject, Division)
-            .join(Subject, TimetableEntry.subject_id == Subject.id)
-            .join(Division, TimetableEntry.division_id == Division.id)
-            .filter(TimetableEntry.faculty_id == current_user.id)
-            .all()
-        )
-        for _, sub, div in tt_entries:
-            code = sub.code or "SUB001"
-            if code not in seen_codes:
-                seen_codes.add(code)
-                year_name = f"Year {div.year}"
-                if div.year == 1:
-                    year_name = "F.Y. B.Tech"
-                elif div.year == 2:
-                    year_name = "S.Y. B.Tech"
-                elif div.year == 3:
-                    year_name = "T.Y. B.Tech"
-                elif div.year == 4:
-                    year_name = "Final Year B.Tech"
+@router.delete("/custom-courses/{course_id}")
+def delete_custom_course(
+    course_id: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    row = db.query(CopoCustomCourse).filter(
+        CopoCustomCourse.id == course_id, CopoCustomCourse.faculty_id == current_user.id
+    ).first()
+    if not row:
+        raise HTTPException(status_code=404, detail="Subject not found.")
+    db.delete(row)
+    db.commit()
+    return {"deleted": course_id}
 
-                sem_name = div.semester or f"Semester {div.year * 2}"
-                results.append({
-                    "code": code,
-                    "name": sub.name,
-                    "year": year_name,
-                    "semester": sem_name,
-                    "division": div.name or f"Division {div.division_code}",
-                    "is_assigned": True,
-                })
 
-    # If Admin or if user has no assigned courses in DB, return all system subjects
-    if is_admin or not results:
-        all_subjects = db.query(Subject).all()
-        for sub in all_subjects:
-            code = sub.code or "SUB001"
-            if code not in seen_codes:
-                seen_codes.add(code)
-                results.append({
-                    "code": code,
-                    "name": sub.name,
-                    "year": "S.Y. B.Tech",
-                    "semester": "Semester IV",
-                    "division": "All Divisions",
-                    "is_assigned": not is_admin,
-                })
+# ─── Saved work (per faculty + course + academic year) ────────────────────────
 
-    return {
-        "is_admin": is_admin,
-        "faculty_id": current_user.id if current_user else None,
-        "faculty_name": current_user.full_name if current_user else "All Faculty",
-        "total_courses": len(results),
-        "courses": results,
+class CopoRecordIn(BaseModel):
+    academic_year: str = ""
+    course_name: Optional[str] = None
+    semester: Optional[str] = None
+    payload: Dict[str, Any]
+
+
+def _record_dict(r: CopoCourseRecord, with_payload: bool) -> Dict[str, Any]:
+    d = {
+        "course_code": r.course_code, "course_name": r.course_name, "semester": r.semester,
+        "academic_year": r.academic_year, "progress": r.progress,
+        "updated_at": r.updated_at.isoformat() if r.updated_at else None,
     }
+    if with_payload:
+        d["payload"] = r.payload
+    return d
+
+
+@router.get("/records")
+def list_records(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    """Everything this faculty member has saved, with how complete each course is."""
+    rows = db.query(CopoCourseRecord).filter(CopoCourseRecord.faculty_id == current_user.id) \
+        .order_by(CopoCourseRecord.updated_at.desc()).all()
+    return {"records": [_record_dict(r, False) for r in rows]}
+
+
+@router.get("/records/{course_code}")
+def get_record(
+    course_code: str, academic_year: str = "",
+    db: Session = Depends(get_db), current_user: User = Depends(get_current_user),
+):
+    r = db.query(CopoCourseRecord).filter(
+        CopoCourseRecord.faculty_id == current_user.id,
+        CopoCourseRecord.course_code == course_code,
+        CopoCourseRecord.academic_year == academic_year,
+    ).first()
+    if not r:
+        return {"exists": False}
+    return {"exists": True, **_record_dict(r, True)}
+
+
+@router.put("/records/{course_code}")
+def save_record(
+    course_code: str, body: CopoRecordIn,
+    db: Session = Depends(get_db), current_user: User = Depends(get_current_user),
+):
+    r = db.query(CopoCourseRecord).filter(
+        CopoCourseRecord.faculty_id == current_user.id,
+        CopoCourseRecord.course_code == course_code,
+        CopoCourseRecord.academic_year == body.academic_year,
+    ).first()
+    if r is None:
+        r = CopoCourseRecord(faculty_id=current_user.id, course_code=course_code, academic_year=body.academic_year)
+        db.add(r)
+    r.course_name = body.course_name or r.course_name
+    r.semester = body.semester or r.semester
+    r.payload = body.payload
+    r.progress = record_progress(body.payload)
+    db.commit()
+    db.refresh(r)
+    return {"saved": True, **_record_dict(r, False)}
+
+
+@router.delete("/records/{course_code}")
+def delete_record(
+    course_code: str, academic_year: str = "",
+    db: Session = Depends(get_db), current_user: User = Depends(get_current_user),
+):
+    r = db.query(CopoCourseRecord).filter(
+        CopoCourseRecord.faculty_id == current_user.id,
+        CopoCourseRecord.course_code == course_code,
+        CopoCourseRecord.academic_year == academic_year,
+    ).first()
+    if r:
+        db.delete(r)
+        db.commit()
+    return {"deleted": bool(r)}
 
 
 from datetime import datetime, timezone
@@ -398,144 +564,32 @@ def get_csv_template(template_type: str):
 @router.post("/export-excel")
 def export_nba_audit_excel(req: CopoCalculationRequest):
     """
-    Generates a production-ready, multi-tab NBA Accreditation Audit Excel Workbook
-    matching the 4-Layer ETL & Multi-Stage OBE calculation architecture.
+    Multi-tab NBA audit workbook. The numbers come from CopoCalculator (the same calculation the
+    app screen uses), so the Excel file and the screen can never disagree.
     """
-    from app.services.nba_copo_engine import (
-        NbaCopoPipeline,
-        ExamAttainmentEngine,
-        ExamDirectResult,
-        StudentRecord,
-    )
+    from app.services.nba_copo_engine import NbaCopoPipeline, StudentRecord
 
     try:
-        # 1. Roster mapping
         roster: List[StudentRecord] = []
         if req.roster:
             for r in req.roster:
-                roster.append(StudentRecord(
-                    sr_no=r.sr_no,
-                    roll_no=r.roll_no,
-                    name=r.name,
-                    prn=r.prn or f"PRN{r.roll_no}",
-                ))
+                roster.append(StudentRecord(sr_no=r.sr_no, roll_no=r.roll_no, name=r.name, prn=r.prn or f"PRN{r.roll_no}"))
         else:
-            # Fallback to unique rolls from ISE1
             for idx, s in enumerate(req.ise1.scores, start=1):
-                roster.append(StudentRecord(
-                    sr_no=idx,
-                    roll_no=s.roll_no,
-                    name=f"Student {s.roll_no}",
-                    prn=f"PRN{s.roll_no}",
-                ))
+                roster.append(StudentRecord(sr_no=idx, roll_no=s.roll_no, name=f"Student {s.roll_no}", prn=f"PRN{s.roll_no}"))
 
-        # 2. ISE 1 & ISE 2 Evaluations
-        ise1_q = ExamAttainmentEngine.evaluate_question(
-            question_id="ISE1_Total",
-            co_tag=req.ise1.mapped_co,
-            max_marks=req.ise1.max_marks,
-            scores=[s.marks for s in req.ise1.scores],
-        )
-        ise1_exam = ExamDirectResult(
-            exam_name=f"{req.ise1.exam_type} (In-Semester Evaluation 1)",
-            weight=0.10,
-            co_levels={req.ise1.mapped_co: float(ise1_q.attainment_level)},
-            question_evaluations=[ise1_q],
-        )
-
-        ise2_q = ExamAttainmentEngine.evaluate_question(
-            question_id="ISE2_Total",
-            co_tag=req.ise2.mapped_co,
-            max_marks=req.ise2.max_marks,
-            scores=[s.marks for s in req.ise2.scores],
-        )
-        ise2_exam = ExamDirectResult(
-            exam_name=f"{req.ise2.exam_type} (In-Semester Evaluation 2)",
-            weight=0.10,
-            co_levels={req.ise2.mapped_co: float(ise2_q.attainment_level)},
-            question_evaluations=[ise2_q],
-        )
-
-        # 3. MSE Evaluations
-        mse_evals = []
-        mse_co_levels: Dict[str, List[int]] = {}
-        for q in req.mse.questions:
-            q_scores = [s.scores.get(q.question_id) for s in req.mse.student_scores]
-            q_eval = ExamAttainmentEngine.evaluate_question(
-                question_id=q.question_id,
-                co_tag=q.co_tag,
-                max_marks=q.max_marks,
-                scores=q_scores,
-            )
-            mse_evals.append(q_eval)
-            mse_co_levels.setdefault(q.co_tag, []).append(q_eval.attainment_level)
-
-        mse_exam = ExamDirectResult(
-            exam_name="MSE (Mid-Semester Examination)",
-            weight=0.30,
-            co_levels={co: round(sum(lvls) / len(lvls), 2) for co, lvls in mse_co_levels.items() if lvls},
-            question_evaluations=mse_evals,
-        )
-
-        # 4. ESE Evaluations
-        ese_evals = []
-        ese_co_levels: Dict[str, List[int]] = {}
-        for q in req.ese.questions:
-            q_scores = [s.scores.get(q.question_id) for s in req.ese.student_scores]
-            q_eval = ExamAttainmentEngine.evaluate_question(
-                question_id=q.question_id,
-                co_tag=q.co_tag,
-                max_marks=q.max_marks,
-                scores=q_scores,
-            )
-            ese_evals.append(q_eval)
-            ese_co_levels.setdefault(q.co_tag, []).append(q_eval.attainment_level)
-
-        ese_exam = ExamDirectResult(
-            exam_name="ESE (End-Semester Examination)",
-            weight=0.50,
-            co_levels={co: round(sum(lvls) / len(lvls), 2) for co, lvls in ese_co_levels.items() if lvls},
-            question_evaluations=ese_evals,
-        )
-
-        # 5. Survey counts
-        survey_counts: Dict[str, Dict[int, int]] = {}
-        for resp in req.survey.responses:
-            survey_counts[resp.co_id] = {
-                3: resp.strongly_agree_3,
-                2: resp.agree_2,
-                1: resp.neutral_1,
-            }
-
-        # 6. Pipeline Execution & Excel Generation
-        report = NbaCopoPipeline.run_pipeline(
-            course_code=req.master.course_code,
-            course_name=req.master.course_name,
-            academic_year=req.master.academic_year,
-            semester=req.master.semester,
-            faculty_name=getattr(req.master, "faculty_name", "Course Instructor"),
-            target_attainment=req.master.target_attainment,
-            roster=roster,
-            direct_exams=[ise1_exam, ise2_exam, mse_exam, ese_exam],
-            survey_counts=survey_counts,
-            matrix=req.matrix.matrix,
-            direct_weight=0.80,
-            indirect_weight=0.20,
-        )
-
+        calc_report = CopoCalculator.calculate_report(req)
+        nba_report, direct_exams, survey_counts = NbaCopoPipeline.build_from_calculator(req, calc_report, roster)
         excel_bytes = NbaCopoPipeline.export_report_to_excel(
-            report=report,
-            roster=roster,
-            direct_exams=[ise1_exam, ise2_exam, mse_exam, ese_exam],
-            survey_counts=survey_counts,
+            report=nba_report, roster=roster, direct_exams=direct_exams, survey_counts=survey_counts,
         )
 
-        filename = f"NBA_Attainment_{req.master.course_code}_{req.master.semester.replace(' ', '_')}.xlsx"
+        safe_sem = req.master.semester.replace(" ", "_")
+        filename = f"NBA_Attainment_{req.master.course_code}_{safe_sem}.xlsx"
         return Response(
             content=excel_bytes,
             media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            headers={"Content-Disposition": f"attachment; filename={filename}"}
+            headers={"Content-Disposition": f"attachment; filename={filename}"},
         )
     except Exception as e:
         raise HTTPException(status_code=400, detail=f"Failed to generate NBA Excel Report: {str(e)}")
-
