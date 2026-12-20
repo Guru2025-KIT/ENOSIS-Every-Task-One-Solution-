@@ -1,8 +1,28 @@
+import 'copo_number_format.dart';
 import 'dart:async';
 import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import '../../../core/network/api_client.dart';
+
+/// One colour per course outcome, shared by the screen, the printed report and the legends
+/// (CO1 = first colour, CO2 = second ...). Colours repeat only after 10 outcomes.
+const List<int> coChartColors = [
+  0xFF1D4ED8, // blue
+  0xFFF97316, // orange
+  0xFF16A34A, // green
+  0xFF9333EA, // purple
+  0xFF0891B2, // teal
+  0xFFDC2626, // red
+  0xFFCA8A04, // gold
+  0xFFDB2777, // pink
+  0xFF4B5563, // slate
+  0xFF65A30D, // lime
+];
+
+/// "#rrggbb" form of the colour of CO number [index] (0-based), for SVG / HTML.
+String coChartHex(int index) =>
+    '#${(coChartColors[index % coChartColors.length] & 0xFFFFFF).toRadixString(16).padLeft(6, '0')}';
 
 const List<String> poColumnNames = [
   'PO1', 'PO2', 'PO3', 'PO4', 'PO5', 'PO6',
@@ -10,7 +30,7 @@ const List<String> poColumnNames = [
   'PSO1', 'PSO2'
 ];
 
-class KitCourseInfo {
+class CourseInfo {
   final String code;
   final String name;
   final String year; // 'F.Y. B.Tech', 'S.Y. B.Tech', 'T.Y. B.Tech', 'Final Year B.Tech'
@@ -22,7 +42,7 @@ class KitCourseInfo {
   final List<String> divisions; // classes taking this subject (from the workload)
   final bool isCustom;
 
-  const KitCourseInfo({
+  const CourseInfo({
     this.id,
     this.divisions = const [],
     this.isCustom = false,
@@ -42,9 +62,9 @@ class KitCourseInfo {
   });
 }
 
-const List<KitCourseInfo> kitAimlCourses = [
+const List<CourseInfo> offlineSampleCourses = [
   // ─── First Year (F.Y. B.Tech – Circuit Branches) ───────────────────────────
-  KitCourseInfo(
+  CourseInfo(
     code: 'UAMPC0101',
     name: 'Engineering Mathematics-I',
     year: 'F.Y. B.Tech',
@@ -59,7 +79,7 @@ const List<KitCourseInfo> kitAimlCourses = [
       'CO5: Formulate Fourier series expansions for periodic signals',
     ],
   ),
-  KitCourseInfo(
+  CourseInfo(
     code: 'UAMPC0102',
     name: 'Engineering Physics',
     year: 'F.Y. B.Tech',
@@ -67,7 +87,7 @@ const List<KitCourseInfo> kitAimlCourses = [
     category: 'Basic Sciences',
     credits: 3,
   ),
-  KitCourseInfo(
+  CourseInfo(
     code: 'UAMPC0103',
     name: 'Programming for Problem Solving (C / Python)',
     year: 'F.Y. B.Tech',
@@ -82,7 +102,7 @@ const List<KitCourseInfo> kitAimlCourses = [
       'CO5: Design file handling and structured real-world utilities',
     ],
   ),
-  KitCourseInfo(
+  CourseInfo(
     code: 'UAMPC0104',
     name: 'Basic Electrical and Electronics Engineering',
     year: 'F.Y. B.Tech',
@@ -90,7 +110,7 @@ const List<KitCourseInfo> kitAimlCourses = [
     category: 'Core Engineering',
     credits: 3,
   ),
-  KitCourseInfo(
+  CourseInfo(
     code: 'UAMPC0105',
     name: 'Professional Communication',
     year: 'F.Y. B.Tech',
@@ -98,7 +118,7 @@ const List<KitCourseInfo> kitAimlCourses = [
     category: 'Humanities',
     credits: 2,
   ),
-  KitCourseInfo(
+  CourseInfo(
     code: 'UAMPC0201',
     name: 'Engineering Mathematics-II',
     year: 'F.Y. B.Tech',
@@ -106,7 +126,7 @@ const List<KitCourseInfo> kitAimlCourses = [
     category: 'Basic Sciences',
     credits: 4,
   ),
-  KitCourseInfo(
+  CourseInfo(
     code: 'UAMPC0202',
     name: 'Engineering Chemistry',
     year: 'F.Y. B.Tech',
@@ -114,7 +134,7 @@ const List<KitCourseInfo> kitAimlCourses = [
     category: 'Basic Sciences',
     credits: 3,
   ),
-  KitCourseInfo(
+  CourseInfo(
     code: 'UAMPC0203',
     name: 'Engineering Graphics and Design',
     year: 'F.Y. B.Tech',
@@ -122,7 +142,7 @@ const List<KitCourseInfo> kitAimlCourses = [
     category: 'Core Engineering',
     credits: 3,
   ),
-  KitCourseInfo(
+  CourseInfo(
     code: 'UAMPC0204',
     name: 'Manufacturing / Workshop Practices',
     year: 'F.Y. B.Tech',
@@ -130,7 +150,7 @@ const List<KitCourseInfo> kitAimlCourses = [
     category: 'Core Engineering',
     credits: 2,
   ),
-  KitCourseInfo(
+  CourseInfo(
     code: 'UAMPC0205',
     name: 'Environmental Studies & Life Skills',
     year: 'F.Y. B.Tech',
@@ -140,7 +160,7 @@ const List<KitCourseInfo> kitAimlCourses = [
   ),
 
   // ─── Second Year (S.Y. B.Tech – AIML) ──────────────────────────────────────
-  KitCourseInfo(
+  CourseInfo(
     code: 'UAMPC0301',
     name: 'Discrete Mathematics and Graph Theory',
     year: 'S.Y. B.Tech',
@@ -155,7 +175,7 @@ const List<KitCourseInfo> kitAimlCourses = [
       'CO5: Apply graph coloring and shortest path algorithms',
     ],
   ),
-  KitCourseInfo(
+  CourseInfo(
     code: 'UAMPC0302',
     name: 'Linear Algebra',
     year: 'S.Y. B.Tech',
@@ -170,7 +190,7 @@ const List<KitCourseInfo> kitAimlCourses = [
       'CO5: Decompose matrices using SVD and PCA for dimensionality reduction',
     ],
   ),
-  KitCourseInfo(
+  CourseInfo(
     code: 'UAMPC0303',
     name: 'Advanced Data Structures',
     year: 'S.Y. B.Tech',
@@ -185,7 +205,7 @@ const List<KitCourseInfo> kitAimlCourses = [
       'CO5: Optimize spatial complexity for large-scale data retrieval',
     ],
   ),
-  KitCourseInfo(
+  CourseInfo(
     code: 'UAMPC0304',
     name: 'Database Management System (DBMS)',
     year: 'S.Y. B.Tech',
@@ -200,7 +220,7 @@ const List<KitCourseInfo> kitAimlCourses = [
       'CO5: Integrate NoSQL and document databases into web backends',
     ],
   ),
-  KitCourseInfo(
+  CourseInfo(
     code: 'UAMPC0305',
     name: 'Principles of AIML',
     year: 'S.Y. B.Tech',
@@ -215,7 +235,7 @@ const List<KitCourseInfo> kitAimlCourses = [
       'CO5: Differentiate supervised, unsupervised, and reinforcement paradigms',
     ],
   ),
-  KitCourseInfo(
+  CourseInfo(
     code: 'UAMMC0306',
     name: 'Constitution of India',
     year: 'S.Y. B.Tech',
@@ -223,7 +243,7 @@ const List<KitCourseInfo> kitAimlCourses = [
     category: 'Mandatory Non-Credit',
     credits: 1,
   ),
-  KitCourseInfo(
+  CourseInfo(
     code: 'UAMPC0401',
     name: 'Computer Networks',
     year: 'S.Y. B.Tech',
@@ -238,7 +258,7 @@ const List<KitCourseInfo> kitAimlCourses = [
       'CO5: Configure application protocols (DNS, HTTP, TLS) and network security',
     ],
   ),
-  KitCourseInfo(
+  CourseInfo(
     code: 'UAMPC0402',
     name: 'Automata Theory',
     year: 'S.Y. B.Tech',
@@ -253,7 +273,7 @@ const List<KitCourseInfo> kitAimlCourses = [
       'CO5: Classify problems into P, NP, and undecidable complexity classes',
     ],
   ),
-  KitCourseInfo(
+  CourseInfo(
     code: 'UAMPC0403',
     name: 'Design and Analysis of Algorithms (DAA)',
     year: 'S.Y. B.Tech',
@@ -268,7 +288,7 @@ const List<KitCourseInfo> kitAimlCourses = [
       'CO5: Analyze NP-completeness and polynomial-time reduction proofs',
     ],
   ),
-  KitCourseInfo(
+  CourseInfo(
     code: 'UAMPC0404',
     name: 'Statistics and Probability',
     year: 'S.Y. B.Tech',
@@ -283,7 +303,7 @@ const List<KitCourseInfo> kitAimlCourses = [
       'CO5: Estimate population parameters using maximum likelihood estimation (MLE)',
     ],
   ),
-  KitCourseInfo(
+  CourseInfo(
     code: 'UAMPC0405',
     name: 'Object-Oriented Programming in Java',
     year: 'S.Y. B.Tech',
@@ -300,7 +320,7 @@ const List<KitCourseInfo> kitAimlCourses = [
   ),
 
   // ─── Third Year (T.Y. B.Tech – AIML) ───────────────────────────────────────
-  KitCourseInfo(
+  CourseInfo(
     code: 'UAMPC0501',
     name: 'Machine Learning',
     year: 'T.Y. B.Tech',
@@ -315,7 +335,7 @@ const List<KitCourseInfo> kitAimlCourses = [
       'CO5: Evaluate models with ROC-AUC, precision-recall, and cross-validation',
     ],
   ),
-  KitCourseInfo(
+  CourseInfo(
     code: 'UAMPC0502',
     name: 'Computer Organization & Operating System',
     year: 'T.Y. B.Tech',
@@ -330,7 +350,7 @@ const List<KitCourseInfo> kitAimlCourses = [
       'CO5: Structure file systems, disk scheduling, and I/O device drivers',
     ],
   ),
-  KitCourseInfo(
+  CourseInfo(
     code: 'UAMPC0503',
     name: 'Exploratory Data Analytics',
     year: 'T.Y. B.Tech',
@@ -338,7 +358,7 @@ const List<KitCourseInfo> kitAimlCourses = [
     category: 'Program Core',
     credits: 3,
   ),
-  KitCourseInfo(
+  CourseInfo(
     code: 'UAMPE0504',
     name: 'Program Elective - I (Data Mining / Knowledge Rep)',
     year: 'T.Y. B.Tech',
@@ -346,7 +366,7 @@ const List<KitCourseInfo> kitAimlCourses = [
     category: 'Program Elective',
     credits: 3,
   ),
-  KitCourseInfo(
+  CourseInfo(
     code: 'UAMOE0505',
     name: 'Open Elective - I',
     year: 'T.Y. B.Tech',
@@ -354,7 +374,7 @@ const List<KitCourseInfo> kitAimlCourses = [
     category: 'Open Elective',
     credits: 3,
   ),
-  KitCourseInfo(
+  CourseInfo(
     code: 'UAMPC0601',
     name: 'Deep Learning',
     year: 'T.Y. B.Tech',
@@ -369,7 +389,7 @@ const List<KitCourseInfo> kitAimlCourses = [
       'CO5: Deploy deep learning architectures on GPU acceleration frameworks',
     ],
   ),
-  KitCourseInfo(
+  CourseInfo(
     code: 'UAMPC0602',
     name: 'Natural Language Processing (NLP)',
     year: 'T.Y. B.Tech',
@@ -384,7 +404,7 @@ const List<KitCourseInfo> kitAimlCourses = [
       'CO5: Develop conversational AI and information retrieval pipelines',
     ],
   ),
-  KitCourseInfo(
+  CourseInfo(
     code: 'UAMPC0603',
     name: 'Image Processing & Computer Vision',
     year: 'T.Y. B.Tech',
@@ -399,7 +419,7 @@ const List<KitCourseInfo> kitAimlCourses = [
       'CO5: Execute optical flow and camera calibration for 3D visual reconstruction',
     ],
   ),
-  KitCourseInfo(
+  CourseInfo(
     code: 'UAMPE0604',
     name: 'Program Elective - II (Reinforcement Learning / Big Data)',
     year: 'T.Y. B.Tech',
@@ -407,7 +427,7 @@ const List<KitCourseInfo> kitAimlCourses = [
     category: 'Program Elective',
     credits: 3,
   ),
-  KitCourseInfo(
+  CourseInfo(
     code: 'UAMOE0605',
     name: 'Open Elective - II',
     year: 'T.Y. B.Tech',
@@ -417,7 +437,7 @@ const List<KitCourseInfo> kitAimlCourses = [
   ),
 
   // ─── Final Year (Final Year B.Tech – AIML) ──────────────────────────────────
-  KitCourseInfo(
+  CourseInfo(
     code: 'UAMPC0701',
     name: 'Information Security',
     year: 'Final Year B.Tech',
@@ -432,7 +452,7 @@ const List<KitCourseInfo> kitAimlCourses = [
       'CO5: Formulate enterprise security compliance and ethical governance policies',
     ],
   ),
-  KitCourseInfo(
+  CourseInfo(
     code: 'UAMPC0702',
     name: 'Generative AI',
     year: 'Final Year B.Tech',
@@ -447,7 +467,7 @@ const List<KitCourseInfo> kitAimlCourses = [
       'CO5: Evaluate generative hallucination, safety guardrails, and ethics',
     ],
   ),
-  KitCourseInfo(
+  CourseInfo(
     code: 'UAMPC0703',
     name: 'Internet of Things (IoT) & Cloud Computing',
     year: 'Final Year B.Tech',
@@ -455,7 +475,7 @@ const List<KitCourseInfo> kitAimlCourses = [
     category: 'Program Core',
     credits: 3,
   ),
-  KitCourseInfo(
+  CourseInfo(
     code: 'UAMPE0704',
     name: 'Program Elective - III (AI in Robotics / Speech Processing)',
     year: 'Final Year B.Tech',
@@ -463,7 +483,7 @@ const List<KitCourseInfo> kitAimlCourses = [
     category: 'Program Elective',
     credits: 3,
   ),
-  KitCourseInfo(
+  CourseInfo(
     code: 'UAMOE0705',
     name: 'Open Elective - III',
     year: 'Final Year B.Tech',
@@ -471,7 +491,7 @@ const List<KitCourseInfo> kitAimlCourses = [
     category: 'Open Elective',
     credits: 3,
   ),
-  KitCourseInfo(
+  CourseInfo(
     code: 'UAMPE0801',
     name: 'Program Elective - IV (Edge AI / MLOps)',
     year: 'Final Year B.Tech',
@@ -486,7 +506,7 @@ const List<KitCourseInfo> kitAimlCourses = [
       'CO5: Ensure continuous compliance, telemetry, and automated model rollback',
     ],
   ),
-  KitCourseInfo(
+  CourseInfo(
     code: 'UAMPE0802',
     name: 'Program Elective - V (AI Ethics & Governance)',
     year: 'Final Year B.Tech',
@@ -494,7 +514,7 @@ const List<KitCourseInfo> kitAimlCourses = [
     category: 'Program Elective',
     credits: 3,
   ),
-  KitCourseInfo(
+  CourseInfo(
     code: 'UAMPR0803',
     name: 'Major Project (Phase - II) / Full-Semester Internship',
     year: 'Final Year B.Tech',
@@ -505,7 +525,7 @@ const List<KitCourseInfo> kitAimlCourses = [
 ];
 
 class CourseCatalog {
-  final List<KitCourseInfo> courses;
+  final List<CourseInfo> courses;
   final bool isAdmin;
   final String term; // 'Odd' or 'Even'
   final bool offline; // true when the server could not be reached
@@ -564,7 +584,7 @@ class CourseMaster {
     this.level3CutoffPercent = 80.0,
     this.level2CutoffPercent = 60.0,
     this.level1CutoffPercent = 40.0,
-    this.facultyInCharge = 'Dr. Priya Sharma',
+    this.facultyInCharge = '',
     this.ise1Name = 'Assignment 1',
     this.ise1MappedCo = 'CO1',
     this.ise2Name = 'Unit Test 1',
@@ -1031,8 +1051,29 @@ class CopoRepository {
     setupLocked = true;
   }
   bool isSampleData = false; // demo data is never saved to the server
+  /// Edited-by-faculty report header values (college name, experts, HOD...). Kept across courses.
+  Map<String, String> reportDetails = {};
+
+  /// Details found in the uploaded sheets (college, faculty, year ...) for the open course.
+  Map<String, String> sheetDetails = {};
+
+  static const List<String> perCourseDetailKeys = [
+    'semester', 'className', 'facultyName', 'instructorName', 'expert1', 'expert2', 'academicYear'
+  ];
+
+  /// Remembers details read from an uploaded sheet (never overwrites one already known).
+  void absorbSheetDetails(Map<String, String> found) {
+    var changed = false;
+    found.forEach((k, v) {
+      if (v.trim().isNotEmpty && (sheetDetails[k] ?? '').isEmpty) {
+        sheetDetails[k] = v.trim();
+        changed = true;
+      }
+    });
+    if (changed) scheduleSave();
+  }
   String defaultDepartment = ''; // department name from the timetable settings
-  KitCourseInfo? activeCourse; // subject currently open (kept while the app runs)
+  CourseInfo? activeCourse; // subject currently open (kept while the app runs)
 
   // ── Saving ────────────────────────────────────────────────────────────────
   final ValueNotifier<String> saveStatus = ValueNotifier<String>('');
@@ -1309,7 +1350,7 @@ class CopoRepository {
   /// Makes [course] the active course. Switching to a different course first saves the
   /// previous one, then starts that course from a clean sheet (call [loadSaved] to bring back
   /// what the faculty entered earlier).
-  void selectCourse(KitCourseInfo course) {
+  void selectCourse(CourseInfo course) {
     ensureInitialized();
     final changed = master.courseCode != course.code || master.semester != course.semester || isSampleData;
     if (changed) {
@@ -1317,6 +1358,8 @@ class CopoRepository {
         saveNow(); // fire and forget: the payload is captured before the first await
       }
       initializeEmptyData();
+      sheetDetails = {};
+      reportDetails.removeWhere((k, _) => perCourseDetailKeys.contains(k));
     }
     master.courseCode = course.code;
     master.courseName = course.name;
@@ -1390,6 +1433,8 @@ class CopoRepository {
         'exam_weights': examWeights,
         'weights_confirmed': weightsConfirmed,
         'setup_locked': setupLocked,
+        'report_details': reportDetails,
+        'sheet_details': sheetDetails,
         'exam_conducted': examConducted,
         'bands': {'l3_min': bandL3Min, 'l2_min': bandL2Min, 'l1_min': bandL1Min},
         'config': {
@@ -1507,6 +1552,12 @@ class CopoRepository {
       ese = newEse;
       surveyResponses = newSurvey;
       examWeights = Map<String, double>.from(w);
+      if (j['sheet_details'] is Map) {
+        sheetDetails = (j['sheet_details'] as Map).map((k, v) => MapEntry('$k', '$v'));
+      }
+      if (j['report_details'] is Map) {
+        reportDetails = (j['report_details'] as Map).map((k, v) => MapEntry('$k', '$v'));
+      }
       weightsConfirmed = j['weights_confirmed'] == true;
       setupLocked = j['setup_locked'] == true;
       final ec = ((j['exam_conducted'] as Map?) ?? {});
@@ -1606,14 +1657,15 @@ class CopoRepository {
     final l2 = cfg?.level2CutoffPercent ?? 60.0;
     final l1 = cfg?.level1CutoffPercent ?? 40.0;
 
-    if (percentage >= (l3 + 0.5)) {
-      return (3, 'Level 3: ≥${l3.toStringAsFixed(0)}% students scored ≥ cutoff');
-    } else if (percentage >= (l2 + 0.5)) {
-      return (2, 'Level 2: ${l2.toStringAsFixed(0)}-${l3.toStringAsFixed(0)}% students scored ≥ cutoff');
-    } else if (percentage >= (l1 - 0.5)) {
-      return (1, 'Level 1: ${l1.toStringAsFixed(0)}-${l2.toStringAsFixed(0)}% students scored ≥ cutoff');
+    // Same rule as the server: cut-off = top of the lower band, "more than" (no gaps between bands).
+    if (percentage > l3) {
+      return (3, 'Level 3: ${(l3 + 1).toStringAsFixed(0)}-100% students scored ≥ pass mark');
+    } else if (percentage > l2) {
+      return (2, 'Level 2: ${(l2 + 1).toStringAsFixed(0)}-${l3.toStringAsFixed(0)}% students scored ≥ pass mark');
+    } else if (percentage >= l1) {
+      return (1, 'Level 1: ${l1.toStringAsFixed(0)}-${l2.toStringAsFixed(0)}% students scored ≥ pass mark');
     } else {
-      return (0, 'Level 0: Below ${l1.toStringAsFixed(0)}% students scored ≥ cutoff');
+      return (0, 'Level 0: Below ${l1.toStringAsFixed(0)}% students scored ≥ pass mark');
     }
   }
 
@@ -1653,13 +1705,13 @@ class CopoRepository {
   }
 
   double examWeight(String exam) {
-    final w = examWeights[exam];
-    return w == null ? 1.0 : (w < 0 ? 0.0 : w);
+    // Direct attainment is the plain average of the exams: every exam counts the same.
+    return isExamConducted(exam) ? 1.0 : 0.0;
   }
 
   /// Same rules as the server's CopoCalculator (one formula, two places):
   ///  * an exam nobody has marks for is skipped, not counted as Level 0
-  ///  * Direct = weighted average of the exam levels that test the CO (weights = [examWeights])
+  ///  * Direct = plain average of the exam levels that test the CO
   ///  * no survey answers -> Final = Direct only (no made-up survey score)
   ///  * a CO with no exam data is "No data" and is left out of the averages
   CopoAttainmentReport calculateLocalReport([AttainmentConfig? customConfig]) {
@@ -1688,7 +1740,7 @@ class CopoRepository {
       }
       final levels = <String, double>{};
       for (final e in byCo.entries) {
-        levels[e.key] = double.parse((e.value.reduce((a, b) => a + b) / e.value.length).toStringAsFixed(2));
+        levels[e.key] = (e.value.reduce((a, b) => a + b) / e.value.length).roundHalfUp(10);
       }
       return (stats, levels);
     }
@@ -1702,7 +1754,7 @@ class CopoRepository {
       final tot = resp.stronglyAgree3 + resp.agree2 + resp.neutral1;
       if (tot > 0) {
         final weighted = (resp.stronglyAgree3 * 3) + (resp.agree2 * 2) + (resp.neutral1 * 1);
-        surveyMap[resp.coId] = double.parse((weighted / tot).toStringAsFixed(2));
+        surveyMap[resp.coId] = (weighted / tot).roundHalfUp(10);
       }
     }
 
@@ -1730,7 +1782,7 @@ class CopoRepository {
       final wsum = parts.fold<double>(0.0, (a, e) => a + weightsUsed[e.key]!);
       final hasDirect = wsum > 0;
       final direct = hasDirect
-          ? double.parse((parts.fold<double>(0.0, (a, e) => a + weightsUsed[e.key]! * e.value) / wsum).toStringAsFixed(2))
+          ? (parts.fold<double>(0.0, (a, e) => a + weightsUsed[e.key]! * e.value) / wsum).roundHalfUp(10)
           : 0.0;
 
       final surveyOk = surveyMap.containsKey(co);
@@ -1740,7 +1792,7 @@ class CopoRepository {
       String remark = 'No data';
       if (hasDirect) {
         finalAtt = surveyOk
-            ? double.parse(((directWeight * direct) + (indirectWeight * indirect)).toStringAsFixed(2))
+            ? ((directWeight * direct) + (indirectWeight * indirect)).roundHalfUp(10)
             : direct;
         isAtt = finalAtt >= currentCfg.targetBenchmark;
         remark = isAtt ? 'Attained' : 'Not Attained';
@@ -1764,14 +1816,14 @@ class CopoRepository {
         remark: remark,
         surveyCollected: surveyOk,
         hasDirectData: hasDirect,
-        gap: hasDirect ? double.parse((finalAtt - currentCfg.targetBenchmark).toStringAsFixed(2)) : 0.0,
+        gap: hasDirect ? (finalAtt - currentCfg.targetBenchmark).roundHalfUp(10) : 0.0,
         examsUsed: parts.map((e) => e.key).toList(),
       ));
     }
 
     final withData = coBreakdowns.where((b) => b.hasDirectData).toList();
     final overall = withData.isNotEmpty
-        ? double.parse((withData.map((b) => b.finalAttainment).reduce((a, b) => a + b) / withData.length).toStringAsFixed(2))
+        ? (withData.map((b) => b.finalAttainment).reduce((a, b) => a + b) / withData.length).roundHalfUp(10)
         : 0.0;
 
     // PO & PSO attainment: matrix rows follow the CO list
@@ -1787,7 +1839,7 @@ class CopoRepository {
         }
       }
       final corrSum = colCorrs.fold<int>(0, (a, b) => a + b);
-      final avgCorr = double.parse((corrSum / nCo).toStringAsFixed(2));
+      final avgCorr = (corrSum / nCo).roundHalfUp(2);
 
       double usableSum = 0.0;
       double weightedProd = 0.0;
@@ -1801,7 +1853,7 @@ class CopoRepository {
         poName: poColumnNames[col],
         correlationSum: corrSum,
         averageCorrelation: avgCorr,
-        poAttainment: usableSum > 0 ? double.parse((weightedProd / usableSum).toStringAsFixed(2)) : null,
+        poAttainment: usableSum > 0 ? (weightedProd / usableSum).roundHalfUp(10) : null,
       ));
     }
     if (!matrix.any((row) => row.any((v) => v > 0))) {
@@ -1829,9 +1881,11 @@ class CopoRepository {
 
   // Fallback / online calculate caller
   /// Asks the server for the Excel workbook (tables + charts). Returns (bytes, error).
-  Future<(List<int>?, String?)> exportExcelBytes() async {
+  Future<(List<int>?, String?)> exportExcelBytes([Map<String, String>? header]) async {
     ensureInitialized();
     final m = master.toJson();
+    m['exam_weights'] = {for (final e in examNames) e: examWeight(e)};
+    m['co_ids'] = coIds;
     final payload = {
       'master': m,
       'matrix': {'matrix': matrix},
@@ -1842,6 +1896,7 @@ class CopoRepository {
       'mse': mse.toJson(),
       'ese': ese.toJson(),
       'survey': {'responses': surveyResponses.map((r) => r.toJson()).toList()},
+      'report_header': header ?? reportDetails,
     };
     try {
       final res = await ApiClient.postJson('/api/copo/export-excel', payload,
@@ -1858,7 +1913,11 @@ class CopoRepository {
     try {
       final url = Uri.parse('${ApiClient.baseUrl}/api/copo/calculate');
       final payload = {
-        'master': master.toJson(),
+        'master': {
+          ...master.toJson(),
+          'exam_weights': {for (final e in examNames) e: examWeight(e)},
+          'co_ids': coIds,
+        },
         'matrix': {'matrix': matrix},
         'total_strength': roster.isNotEmpty ? roster.length : 0,
         'ise1': ise1.toJson(),
@@ -1886,12 +1945,15 @@ class CopoRepository {
 
   /// Subjects for CO-PO, taken from the WORKLOAD sheet (semester-wise) plus the faculty's own
   /// added subjects. [offline] is true when the server could not be reached.
+  /// Last subject list fetched in this app session: lets the subject page open instantly.
+  static CourseCatalog? cachedCatalog;
+
   Future<CourseCatalog> fetchCourseCatalog() async {
     try {
       final res = await ApiClient.get('/api/copo/courses');
       if (res.statusCode == 200) {
         final data = jsonDecode(res.body) as Map<String, dynamic>;
-        final list = <KitCourseInfo>[];
+        final list = <CourseInfo>[];
         final seen = <String>{};
         for (final c in (data['courses'] as List? ?? [])) {
           final code = ('${c['code'] ?? ''}').trim();
@@ -1904,14 +1966,14 @@ class CopoRepository {
           final customCos = ((c['cos'] as List?) ?? []).map((e) => '$e').toList();
 
           // Reuse the CO wording we already know for this subject, else generic starter COs.
-          KitCourseInfo? known;
-          for (final k in kitAimlCourses) {
+          CourseInfo? known;
+          for (final k in offlineSampleCourses) {
             if (k.code.toUpperCase() == code.toUpperCase() || k.name.toLowerCase() == name.toLowerCase()) {
               known = k;
               break;
             }
           }
-          list.add(KitCourseInfo(
+          list.add(CourseInfo(
             id: c['id'] as String?,
             code: code.isEmpty ? 'SUB-${list.length + 1}' : code,
             name: name,
@@ -1919,31 +1981,33 @@ class CopoRepository {
             semester: semester,
             category: (c['category'] as String?) ?? known?.category ?? 'Program Core',
             credits: (c['credits'] as num?)?.toInt() ?? known?.credits ?? 3,
-            cos: isCustom && customCos.isNotEmpty ? customCos : (known?.cos ?? const KitCourseInfo(code: '', name: '', year: '', semester: '').cos),
+            cos: isCustom && customCos.isNotEmpty ? customCos : (known?.cos ?? const CourseInfo(code: '', name: '', year: '', semester: '').cos),
             divisions: divisions,
             isCustom: isCustom,
           ));
         }
         defaultDepartment = '${data['department'] ?? ''}';
-        return CourseCatalog(
+        final fresh = CourseCatalog(
           courses: list,
           isAdmin: data['is_admin'] == true,
           term: '${data['term'] ?? ''}',
           offline: false,
           department: '${data['department'] ?? ''}',
         );
+        cachedCatalog = fresh;
+        return fresh;
       }
     } catch (e) {
       debugPrint('[CopoRepository] fetchCourseCatalog failed: $e');
     }
-    return CourseCatalog(courses: kitAimlCourses, isAdmin: false, term: '', offline: true);
+    return CourseCatalog(courses: offlineSampleCourses, isAdmin: false, term: '', offline: true);
   }
 
   /// Kept for older callers.
-  Future<List<KitCourseInfo>> fetchAssignedCourses() async => (await fetchCourseCatalog()).courses;
+  Future<List<CourseInfo>> fetchAssignedCourses() async => (await fetchCourseCatalog()).courses;
 
   /// Adds a subject that is not in the workload. Returns the created course or an error text.
-  Future<(KitCourseInfo?, String?)> addCustomCourse({
+  Future<(CourseInfo?, String?)> addCustomCourse({
     required String name,
     String code = '',
     required int year,
@@ -1983,7 +2047,7 @@ class CopoRepository {
     }
   }
 
-  KitCourseInfo _courseFromServer(Map<String, dynamic> c) => KitCourseInfo(
+  CourseInfo _courseFromServer(Map<String, dynamic> c) => CourseInfo(
         id: c['id'] as String?,
         code: '${c['code']}',
         name: '${c['name']}',

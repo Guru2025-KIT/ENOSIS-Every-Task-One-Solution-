@@ -154,7 +154,7 @@ void main() {
 
     test('unmapped questions do not count towards any CO and survey is optional', () {
       final repo = CopoRepository();
-      repo.selectCourse(kitAimlCourses.first);
+      repo.selectCourse(offlineSampleCourses.first);
       repo.lockDemoSetup();
       expect(repo.mse.questions.every((q) => q.coTag.isEmpty), isTrue);
       expect(repo.ise1.mappedCos, isEmpty);
@@ -169,7 +169,7 @@ void main() {
       addTearDown(tester.view.resetPhysicalSize);
 
       // A subject must be open for the workbench (otherwise the subject picker shows).
-      CopoRepository().selectCourse(kitAimlCourses.first);
+      CopoRepository().selectCourse(offlineSampleCourses.first);
       CopoRepository().lockDemoSetup();
 
       await tester.pumpWidget(createTestWidget(

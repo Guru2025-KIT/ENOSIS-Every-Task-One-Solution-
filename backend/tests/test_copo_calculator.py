@@ -217,3 +217,32 @@ def test_dynamic_attainment_weights():
     assert co1.indirect_attainment == 1.0
     assert co1.final_attainment == 2.6
 
+
+
+def test_level_boundaries_use_more_than_rule_like_the_excel_sheet():
+    from app.services.copo_calculator import CopoCalculator
+
+    f = CopoCalculator.map_percentage_to_level
+    # Cutoffs 80/60/40 = top of the lower band (bands 81-100, 61-80, 40-60)
+    assert f(80.0, 80, 60, 40)[0] == 2
+    assert f(80.5, 80, 60, 40)[0] == 3
+    assert f(60.33, 80, 60, 40)[0] == 2  # real case from the DBE workbook
+    assert f(60.0, 80, 60, 40)[0] == 1
+    assert f(40.0, 80, 60, 40)[0] == 1
+    assert f(39.9, 80, 60, 40)[0] == 0
+
+
+def test_round_half_up_matches_excel_display_and_po_formula():
+    from app.services.copo_calculator import round_half_up
+
+    # binary floats: Python's round() gives 2.13 / 2.67 here, Excel shows 2.14 / 2.68
+    assert round_half_up(2.135, 2) == 2.14
+    assert round_half_up(2.675, 2) == 2.68
+    assert round_half_up(2.145, 2) == 2.15
+
+    # Workbook numbers: PO = sum(level x CO attainment) / sum(level), CO attainment unrounded.
+    finals = [2.152314814814815, 2.257407407407407, 1.9236111111111112, 2.026851851851852, 2.364351851851852]
+    po2 = sum(c * f for c, f in zip([1, 3, 3, 3, 3], finals)) / 13
+    assert round_half_up(po2, 2) == 2.14
+    # No rounding of the intermediate value may push a 2.1449.. up to 2.15 (double rounding)
+    assert round_half_up(round_half_up(2.14496, 10), 2) == 2.14

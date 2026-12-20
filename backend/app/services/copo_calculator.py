@@ -1,4 +1,13 @@
 import io
+from decimal import Decimal, ROUND_HALF_UP
+
+
+def round_half_up(value: float, places: int = 2) -> float:
+    """Round like Excel (half away from zero on the 15-digit decimal value)."""
+    q = Decimal(1).scaleb(-places)
+    return float(Decimal(f"{float(value):.15g}").quantize(q, rounding=ROUND_HALF_UP))
+
+
 import csv
 import openpyxl
 from typing import Dict, List, Optional, Tuple, Any
@@ -48,20 +57,24 @@ class CopoCalculator:
         level1_cutoff: float = 40.0,
     ) -> Tuple[int, str]:
         """
-        Dynamic percentage to level mapping (default 40/60/80):
-        3 = >= level3_cutoff %
-        2 = >= level2_cutoff %
-        1 = >= level1_cutoff %
+        Percentage of students who reached the pass mark -> attainment level.
+        The cut-offs are the top of the lower band (bands 81-100 / 61-80 / 40-60 -> 80 / 60 / 40):
+        3 = more than level3_cutoff %   (81-100)
+        2 = more than level2_cutoff %   (61-80)
+        1 = level1_cutoff % or more     (40-60)
         0 = below level1_cutoff %
+        Using "more than" leaves no gap between bands (60.3% is Level 2), which is how the
+        department's own Excel sheet treats such values.
         """
-        if percentage >= (level3_cutoff + 0.5):
-            return 3, f"Level 3: >= {int(level3_cutoff)}% students achieved threshold"
-        elif percentage >= (level2_cutoff + 0.5):
-            return 2, f"Level 2: {int(level2_cutoff)}-{int(level3_cutoff)}% students achieved threshold"
-        elif percentage >= (level1_cutoff - 0.5):
-            return 1, f"Level 1: {int(level1_cutoff)}-{int(level2_cutoff)}% students achieved threshold"
+        l3, l2, l1 = int(level3_cutoff), int(level2_cutoff), int(level1_cutoff)
+        if percentage > level3_cutoff:
+            return 3, f"Level 3: {l3 + 1}-100% students achieved threshold"
+        elif percentage > level2_cutoff:
+            return 2, f"Level 2: {l2 + 1}-{l3}% students achieved threshold"
+        elif percentage >= level1_cutoff:
+            return 1, f"Level 1: {l1}-{l2}% students achieved threshold"
         else:
-            return 0, f"Level 0: Below {int(level1_cutoff)}% students achieved threshold"
+            return 0, f"Level 0: Below {l1}% students achieved threshold"
 
     @classmethod
     def calculate_single_exam_stats(
@@ -77,7 +90,7 @@ class CopoCalculator:
         valid_scores = [s for s in scores if s is not None and s >= 0]
         attempted = len(valid_scores)
         strength = max(total_strength, attempted, 1)
-        attempted_pct = round((attempted * 100.0) / strength, 2)
+        attempted_pct = round_half_up((attempted * 100.0) / strength, 2)
 
         thresh_pass = (passing_pct / 100.0) * max_marks
         thresh_55 = 0.55 * max_marks
@@ -85,8 +98,8 @@ class CopoCalculator:
         c_pass = sum(1 for s in valid_scores if s >= thresh_pass)
         c55 = sum(1 for s in valid_scores if s >= thresh_55)
 
-        pct_pass = round((c_pass * 100.0) / attempted, 2) if attempted > 0 else 0.0
-        pct_55 = round((c55 * 100.0) / attempted, 2) if attempted > 0 else 0.0
+        pct_pass = round_half_up((c_pass * 100.0) / attempted, 2) if attempted > 0 else 0.0
+        pct_55 = round_half_up((c55 * 100.0) / attempted, 2) if attempted > 0 else 0.0
 
         level, desc = cls.map_percentage_to_level(
             pct_pass,
@@ -129,11 +142,9 @@ class CopoCalculator:
 
     @staticmethod
     def exam_weight(master: CourseMaster, exam: str) -> float:
-        """Relative weight of an exam in Direct attainment (missing = 1, so equal average)."""
+        """Direct attainment is the plain average of the exams, so every exam weighs the same."""
         w = (master.exam_weights or {}).get(exam)
-        if w is None:
-            return 1.0
-        return max(0.0, float(w))
+        return 0.0 if (w is not None and float(w) <= 0) else 1.0   # 0 = exam not conducted
 
     @classmethod
     def _question_exam(
@@ -150,7 +161,7 @@ class CopoCalculator:
             ))
             if stat.attempted_count > 0 and q.co_tag.strip():   # unattempted or unmapped questions say nothing about a CO
                 levels.setdefault(q.co_tag, []).append(stat.attainment_level)
-        return stats_list, {co: round(sum(v) / len(v), 2) for co, v in levels.items() if v}
+        return stats_list, {co: round_half_up(sum(v) / len(v), 10) for co, v in levels.items() if v}
 
     @classmethod
     def calculate_report(cls, req: CopoCalculationRequest) -> CopoAttainmentReport:
@@ -191,7 +202,7 @@ class CopoCalculator:
             total_resp = resp.strongly_agree_3 + resp.agree_2 + resp.neutral_1
             if total_resp > 0:
                 weighted_sum = (resp.strongly_agree_3 * 3) + (resp.agree_2 * 2) + (resp.neutral_1 * 1)
-                survey_map[resp.co_id] = round(weighted_sum / total_resp, 2)
+                survey_map[resp.co_id] = round_half_up(weighted_sum / total_resp, 10)
 
         # 6. Direct (weighted over exams) & Final CO attainment
         weights_used = {e: cls.exam_weight(req.master, e) for e in ("ISE1", "ISE2", "MSE", "ESE")}
@@ -215,7 +226,7 @@ class CopoCalculator:
             parts = [(n, v) for n, v in parts if v is not None and weights_used[n] > 0]
             wsum = sum(weights_used[n] for n, _ in parts)
             has_direct = wsum > 0
-            direct = round(sum(weights_used[n] * v for n, v in parts) / wsum, 2) if has_direct else 0.0
+            direct = round_half_up(sum(weights_used[n] * v for n, v in parts) / wsum, 10) if has_direct else 0.0
 
             survey_ok = co in survey_map
             indirect = survey_map.get(co, 0.0)
@@ -225,7 +236,7 @@ class CopoCalculator:
                 remark = "No data"
             else:
                 if survey_ok:
-                    final_val = round((direct_weight * direct) + (indirect_weight * indirect), 2)
+                    final_val = round_half_up((direct_weight * direct) + (indirect_weight * indirect), 10)
                 else:
                     final_val = direct            # no survey collected -> direct only, never a made-up survey score
                 is_att = final_val >= req.master.target_attainment
@@ -244,7 +255,7 @@ class CopoCalculator:
                 remark=remark,
                 survey_collected=survey_ok,
                 has_direct_data=has_direct,
-                gap=round(final_val - req.master.target_attainment, 2) if has_direct else 0.0,
+                gap=round_half_up(final_val - req.master.target_attainment, 10) if has_direct else 0.0,
                 exams_used=[n for n, _ in parts],
             ))
             if not has_direct:
@@ -253,7 +264,7 @@ class CopoCalculator:
                 warnings.append(f"{co}: no exit-survey responses, final attainment is the direct attainment only.")
 
         with_data = [b for b in co_breakdowns if b.has_direct_data]
-        overall_course = round(sum(b.final_attainment for b in with_data) / len(with_data), 2) if with_data else 0.0
+        overall_course = round_half_up(sum(b.final_attainment for b in with_data) / len(with_data), 10) if with_data else 0.0
 
         # 7. PO & PSO Attainment - matrix rows follow the CO list, columns are PO1..PO12, PSO1, PSO2
         po_items: List[PoAttainmentItem] = []
@@ -269,11 +280,11 @@ class CopoCalculator:
                     col_correlations.append(0)
 
             corr_sum = sum(col_correlations)
-            avg_corr = round(corr_sum / n_co, 2)
+            avg_corr = round_half_up(corr_sum / n_co, 2)
 
             usable = [(c, b.final_attainment) for c, b in zip(col_correlations, co_breakdowns) if c > 0 and b.has_direct_data]
             usable_sum = sum(c for c, _ in usable)
-            po_attainment = round(sum(c * f for c, f in usable) / usable_sum, 2) if usable_sum > 0 else None
+            po_attainment = round_half_up(sum(c * f for c, f in usable) / usable_sum, 10) if usable_sum > 0 else None
 
             po_items.append(PoAttainmentItem(
                 po_name=po_name,
@@ -300,8 +311,8 @@ class CopoCalculator:
             po_attainments=po_items,
             co_ids=co_list,
             exam_weights_used=weights_used,
-            direct_weight_used=round(direct_weight, 4),
-            indirect_weight_used=round(indirect_weight, 4),
+            direct_weight_used=round_half_up(direct_weight, 10),
+            indirect_weight_used=round_half_up(indirect_weight, 10),
             warnings=warnings,
         )
 

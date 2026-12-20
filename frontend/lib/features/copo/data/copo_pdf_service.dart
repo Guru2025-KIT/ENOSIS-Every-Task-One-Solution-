@@ -1,6 +1,78 @@
+import 'copo_number_format.dart';
 import 'dart:convert';
 import 'package:universal_html/html.dart' as html;
 import 'copo_repository.dart';
+
+/// Details printed at the top and bottom of the report. The faculty can edit them in the
+/// "Report details" dialog before printing; nothing here is hard-coded in the report itself.
+class ReportHeader {
+  String logoText;
+  String collegeName;
+  String department;
+  String tagline;
+  String className; // e.g. T.Y.CSE
+  String academicYear;
+  String semester;
+  String facultyName;
+  String instructorName;
+  String expert1;
+  String expert2;
+  String hodName;
+
+  // Filled from the workbook (not edited in the dialog)
+  String ise1Cos = '';
+  String ise2Cos = '';
+  double ise1Max = 10;
+  double ise2Max = 10;
+  Map<String, bool> conducted = const {'ISE1': true, 'MSE': true, 'ISE2': true, 'ESE': true};
+  Map<String, double> examWeights = const {};
+
+  ReportHeader({
+    this.logoText = '',
+    this.collegeName = '',
+    this.department = '',
+    this.tagline = '',
+    this.className = '',
+    this.academicYear = '',
+    this.semester = '',
+    this.facultyName = '',
+    this.instructorName = '',
+    this.expert1 = '',
+    this.expert2 = '',
+    this.hodName = '',
+  });
+
+  Map<String, String> toEditableMap() => {
+        'logoText': logoText,
+        'collegeName': collegeName,
+        'department': department,
+        'tagline': tagline,
+        'className': className,
+        'academicYear': academicYear,
+        'semester': semester,
+        'facultyName': facultyName,
+        'instructorName': instructorName,
+        'expert1': expert1,
+        'expert2': expert2,
+        'hodName': hodName,
+      };
+
+  void applyEditableMap(Map m) {
+    String g(String k, String d) => (m[k] as String?) ?? d;
+    logoText = g('logoText', logoText);
+    collegeName = g('collegeName', collegeName);
+    department = g('department', department);
+    tagline = g('tagline', tagline);
+    className = g('className', className);
+    academicYear = g('academicYear', academicYear);
+    semester = g('semester', semester);
+    facultyName = g('facultyName', facultyName);
+    instructorName = g('instructorName', instructorName);
+    expert1 = g('expert1', expert1);
+    expert2 = g('expert2', expert2);
+    hodName = g('hodName', hodName);
+  }
+}
 
 /// Service to generate and export an audit-ready, full-page printable PDF report
 /// of the entire NBA Course Outcome (CO) and Program Outcome (PO) attainment.
@@ -10,9 +82,10 @@ class CopoPdfService {
   static void generateAndOpenReportPdf({
     required CopoAttainmentReport report,
     required AttainmentConfig config,
-    required KitCourseInfo course,
+    required CourseInfo course,
+    required ReportHeader header,
   }) {
-    final htmlContent = _buildHtmlReport(report, config, course);
+    final htmlContent = _buildHtmlReport(report, config, course, header);
 
     // Create a Blob containing the styled HTML document
     final blob = html.Blob([htmlContent], 'text/html');
@@ -30,9 +103,10 @@ class CopoPdfService {
   static void downloadReportHtml({
     required CopoAttainmentReport report,
     required AttainmentConfig config,
-    required KitCourseInfo course,
+    required CourseInfo course,
+    required ReportHeader header,
   }) {
-    final htmlContent = _buildHtmlReport(report, config, course);
+    final htmlContent = _buildHtmlReport(report, config, course, header);
     final bytes = utf8.encode(htmlContent);
     final blob = html.Blob([bytes], 'text/html');
     final url = html.Url.createObjectUrlFromBlob(blob);
@@ -50,12 +124,17 @@ class CopoPdfService {
   static String _buildHtmlReport(
     CopoAttainmentReport report,
     AttainmentConfig config,
-    KitCourseInfo course,
+    CourseInfo course,
+    ReportHeader header,
   ) {
+    String e(String v) => v
+        .replaceAll('&', '&amp;')
+        .replaceAll('<', '&lt;')
+        .replaceAll('>', '&gt;');
     final directPct = config.directWeightPercent.toStringAsFixed(0);
     final indirectPct = config.indirectWeightPercent.toStringAsFixed(0);
     final passingCutoff = config.passingThresholdPercent.toStringAsFixed(0);
-    final target = config.targetBenchmark.toStringAsFixed(2);
+    final target = config.targetBenchmark.fixed2;
 
     // CO Descriptions rows
     final coDescHtml = StringBuffer();
@@ -85,49 +164,61 @@ class CopoPdfService {
     // Average Correlation row
     final avgCorrCells = StringBuffer();
     for (final po in report.poAttainments) {
-      avgCorrCells.write('<td style="font-weight:700; background:#f1f5f9;">${po.averageCorrelation.toStringAsFixed(2)}</td>');
+      avgCorrCells.write('<td style="font-weight:700; background:#f1f5f9;">${po.averageCorrelation.fixed2}</td>');
+    }
+
+    // Final CO-PO matrix rows (correlation values + the Final CO attainment of each CO)
+    final finalMatrixRows = StringBuffer();
+    for (int r = 0; r < report.coAttainments.length; r++) {
+      final co = report.coAttainments[r];
+      finalMatrixRows.write('<tr><td style="font-weight:600;">${co.coId}</td>');
+      for (int c = 0; c < poColumnNames.length; c++) {
+        final val = (r < report.matrix.length && c < report.matrix[r].length) ? report.matrix[r][c] : 0;
+        finalMatrixRows.write('<td>${val > 0 ? '$val' : '-'}</td>');
+      }
+      final hasData = co.hasDirectData || co.surveyCollected;
+      finalMatrixRows.write('<td style="font-weight:800; background:#f1f5f9;">${hasData ? co.finalAttainment.fixed2 : 'No data'}</td></tr>');
+    }
+    final sumCorrCells = StringBuffer();
+    for (final po in report.poAttainments) {
+      sumCorrCells.write('<td style="background:#f8fafc;">${po.correlationSum}</td>');
     }
 
     // PO Attainment cells
     final poAttCells = StringBuffer();
     for (final po in report.poAttainments) {
-      final valStr = po.poAttainment != null ? po.poAttainment!.toStringAsFixed(2) : '-';
+      final valStr = po.poAttainment != null ? po.poAttainment!.fixed2 : '-';
       poAttCells.write('<td style="font-weight:bold; background:#e2e8f0; color:#0f172a;">$valStr</td>');
     }
 
-    final ise1Title = report.master.ise1Name.isNotEmpty ? report.master.ise1Name : 'Assignment 1';
-    final ise1Co = report.master.ise1MappedCo.isNotEmpty ? report.master.ise1MappedCo : 'CO1';
-    final ise2Title = report.master.ise2Name.isNotEmpty ? report.master.ise2Name : 'Unit Test 1';
-    final ise2Co = report.master.ise2MappedCo.isNotEmpty ? report.master.ise2MappedCo : 'CO2';
-    final faculty = report.master.facultyInCharge.isNotEmpty ? report.master.facultyInCharge : 'Course Faculty In-Charge';
+    final faculty = e(header.facultyName.isNotEmpty ? header.facultyName : "-");
+    String fmt(double v) => v % 1 == 0 ? v.toStringAsFixed(0) : v.toString();
+    bool on(String x) => header.conducted[x] != false;
 
-    // Direct Attainment ISE Rows
-    final iseRows = '''
+    // Direct Attainment ISE Rows (only exams that were conducted)
+    final iseRows = StringBuffer();
+    void iseRow(String key, String label, String cos, double max, ExamKpiStats st) {
+      if (!on(key)) return;
+      iseRows.write('''
       <tr>
-        <td style="font-weight:600;">ISE 1 ($ise1Title)</td>
-        <td>$ise1Co</td>
-        <td>10.0</td>
-        <td>${report.ise1Stats.attemptedPercentage}%</td>
-        <td>${report.ise1Stats.scoring50Percentage}%</td>
-        <td><span class="badge badge-blue">Level ${report.ise1Stats.attainmentLevel}</span></td>
-      </tr>
-      <tr>
-        <td style="font-weight:600;">ISE 2 ($ise2Title)</td>
-        <td>$ise2Co</td>
-        <td>10.0</td>
-        <td>${report.ise2Stats.attemptedPercentage}%</td>
-        <td>${report.ise2Stats.scoring50Percentage}%</td>
-        <td><span class="badge badge-blue">Level ${report.ise2Stats.attainmentLevel}</span></td>
-      </tr>
-    ''';
+        <td style="font-weight:600;">${e(label)}</td>
+        <td>${e(cos.isEmpty ? '-' : cos)}</td>
+        <td>${fmt(max)}</td>
+        <td>${st.attemptedPercentage}%</td>
+        <td>${st.scoring50Percentage}%</td>
+        <td><span class="badge badge-blue">Level ${st.attainmentLevel}</span></td>
+      </tr>''');
+    }
+    iseRow('ISE1', 'ISE 1', header.ise1Cos, header.ise1Max, report.ise1Stats);
+    iseRow('ISE2', 'ISE 2', header.ise2Cos, header.ise2Max, report.ise2Stats);
 
     // MSE Question rows
     final mseRows = StringBuffer();
-    for (final q in report.mseQuestionStats) {
+    for (final q in (on('MSE') ? report.mseQuestionStats : <QuestionStatItem>[])) {
       mseRows.write('''
         <tr>
           <td>MSE ${q.questionId}</td>
-          <td>${q.coTag}</td>
+          <td>${q.coTag.isEmpty ? '-' : q.coTag}</td>
           <td>${q.maxMarks}</td>
           <td>${q.stats.attemptedPercentage}%</td>
           <td>${q.stats.scoring50Percentage}%</td>
@@ -138,11 +229,11 @@ class CopoPdfService {
 
     // ESE Question rows
     final eseRows = StringBuffer();
-    for (final q in report.eseQuestionStats) {
+    for (final q in (on('ESE') ? report.eseQuestionStats : <QuestionStatItem>[])) {
       eseRows.write('''
         <tr>
           <td>ESE ${q.questionId}</td>
-          <td>${q.coTag}</td>
+          <td>${q.coTag.isEmpty ? '-' : q.coTag}</td>
           <td>${q.maxMarks}</td>
           <td>${q.stats.attemptedPercentage}%</td>
           <td>${q.stats.scoring50Percentage}%</td>
@@ -166,11 +257,11 @@ class CopoPdfService {
           <td style="font-weight:700;">${co.coId}</td>
           <td>${co.ise1Level != null ? "L${co.ise1Level}" : "-"}</td>
           <td>${co.ise2Level != null ? "L${co.ise2Level}" : "-"}</td>
-          <td>${co.mseLevel != null ? co.mseLevel!.toStringAsFixed(2) : "-"}</td>
-          <td>${co.eseLevel != null ? co.eseLevel!.toStringAsFixed(2) : "-"}</td>
-          <td style="font-weight:600; color:#0369a1;">${co.directAttainment.toStringAsFixed(2)}</td>
-          <td style="font-weight:600; color:#475569;">${co.surveyCollected ? co.indirectAttainment.toStringAsFixed(2) : "-"}</td>
-          <td style="font-weight:800; font-size:14px; color:#0f172a;">${co.finalAttainment.toStringAsFixed(2)}</td>
+          <td>${co.mseLevel != null ? co.mseLevel!.fixed2 : "-"}</td>
+          <td>${co.eseLevel != null ? co.eseLevel!.fixed2 : "-"}</td>
+          <td style="font-weight:600; color:#0369a1;">${co.directAttainment.fixed2}</td>
+          <td style="font-weight:600; color:#475569;">${co.surveyCollected ? co.indirectAttainment.fixed2 : "-"}</td>
+          <td style="font-weight:800; font-size:14px; color:#0f172a;">${co.finalAttainment.fixed2}</td>
           <td>$target</td>
           <td>$statusBadge</td>
         </tr>
@@ -181,7 +272,7 @@ class CopoPdfService {
 <html lang="en">
 <head>
   <meta charset="UTF-8">
-  <title>CO-PO Attainment Report — ${course.code}</title>
+  <title>CO-PO Attainment Report — ${e(course.code)}</title>
   <style>
     @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap');
     
@@ -230,7 +321,7 @@ class CopoPdfService {
 
     .page {
       background: white;
-      max-width: 1080px;
+      max-width: 794px;
       margin: 0 auto;
       padding: 36px 40px;
       border-radius: 8px;
@@ -331,12 +422,22 @@ class CopoPdfService {
       border-top: 1px dashed #cbd5e1;
     }
 
+    /* Portrait A4 */
+    @page { size: A4 portrait; margin: 10mm 10mm; }
+    svg { max-width: 100%; height: auto; }
+    table.data-table { table-layout: auto; word-break: break-word; }
     @media print {
-      body { background: white; padding: 0; font-size: 10px; }
+      html, body { width: 190mm; }
+      body { background: white; padding: 0; font-size: 9.5px; }
       .toolbar { display: none !important; }
-      .page { box-shadow: none; border: none; padding: 0; max-width: 100%; }
-      @page { size: A4 landscape; margin: 10mm 12mm; }
-      table.data-table th, table.data-table td { padding: 4px 6px; }
+      .page { box-shadow: none; border: none; padding: 0; max-width: 100%; width: 100%; }
+      table.data-table { font-size: 8.5px; }
+      table.data-table th, table.data-table td { padding: 3px 3px; }
+      .college-header h1 { font-size: 14px; }
+      .two-col { grid-template-columns: 1fr; }
+      .meta-grid, .meta-box { grid-template-columns: repeat(2, 1fr); }
+      table, svg, .rules-callout, .sign-table { page-break-inside: avoid; }
+      h3.section-title { page-break-after: avoid; }
     }
   </style>
 </head>
@@ -344,7 +445,7 @@ class CopoPdfService {
 
   <div class="toolbar">
     <div>
-      <h2>KIT CO-PO Attainment Report: ${course.code} — ${course.name}</h2>
+      <h2>CO-PO Attainment Report: ${e(course.code)} — ${e(course.name)}</h2>
       <p style="font-size: 11px; color:#cbd5e1;">Review the formatted NBA audit report below and print or save directly as PDF.</p>
     </div>
     <div class="toolbar-buttons">
@@ -357,12 +458,12 @@ class CopoPdfService {
     <table class="header-table">
       <tr>
         <td class="header-logo">
-          <div style="font-size:32px; color:#f97316; font-weight:900;">KIT</div>
+          <div style="font-size:32px; color:#f97316; font-weight:900;">${e(header.logoText)}</div>
         </td>
         <td class="college-header">
-          <h1>KIT's College of Engineering (Autonomous), Kolhapur</h1>
-          <h2>Department of Computer Science & Engineering (Artificial Intelligence and Machine Learning)</h2>
-          <p>Approved by AICTE New Delhi & Affiliated to Shivaji University, Kolhapur | Accredited by NBA</p>
+          <h1>${e(header.collegeName)}</h1>
+          <h2>${e(header.department)}</h2>
+          ${header.tagline.trim().isEmpty ? '' : '<p>${e(header.tagline)}</p>'}
         </td>
       </tr>
     </table>
@@ -370,18 +471,22 @@ class CopoPdfService {
     <div class="meta-box">
       <div class="meta-item">
         <span class="meta-label">Course Code & Name</span>
-        <span class="meta-value">${course.code} · ${course.name}</span>
+        <span class="meta-value">${e(course.code)} · ${e(course.name)}</span>
       </div>
       <div class="meta-item">
         <span class="meta-label">Academic Year & Term</span>
-        <span class="meta-value">${report.master.academicYear} (${course.year}, ${course.semester})</span>
+        <span class="meta-value">${e([
+      header.academicYear,
+      header.className,
+      header.semester.isEmpty ? '' : 'Sem ${header.semester}'
+    ].where((x) => x.trim().isNotEmpty).join(' · '))}</span>
       </div>
       <div class="meta-item">
         <span class="meta-label">Total Student Strength</span>
         <span class="meta-value">${report.totalStrength} Enrolled Students</span>
       </div>
       <div class="meta-item">
-        <span class="meta-label">Course Coordinator</span>
+        <span class="meta-label">Course Faculty</span>
         <span class="meta-value">$faculty</span>
       </div>
       <div class="meta-item">
@@ -390,12 +495,15 @@ class CopoPdfService {
       </div>
       <div class="meta-item">
         <span class="meta-label">Overall Course Attainment</span>
-        <span class="meta-value" style="color:#0284c7; font-weight:800;">${report.overallCourseAttainment.toStringAsFixed(2)} / 3.00</span>
+        <span class="meta-value" style="color:#0284c7; font-weight:800;">${report.overallCourseAttainment.fixed2} / 3.00</span>
       </div>
     </div>
 
     <div class="rules-callout">
-      <span><strong>Active NBA Attainment Rules:</strong> Passing Cutoff = <strong>$passingCutoff%</strong> of Max Marks | Direct Weight = <strong>$directPct%</strong> | Indirect Survey Weight = <strong>$indirectPct%</strong> | NBA Rubric Levels: L3 (≥${config.level3CutoffPercent.toInt()}%), L2 (${config.level2CutoffPercent.toInt()}-${config.level3CutoffPercent.toInt()}%), L1 (${config.level1CutoffPercent.toInt()}-${config.level2CutoffPercent.toInt()}%)</span>
+      <span><strong>Attainment rules (fixed for this course):</strong> Pass mark = <strong>$passingCutoff%</strong> of max marks | Exam weights: ${[
+      for (final k in ['ISE1', 'MSE', 'ISE2', 'ESE'])
+        if (on(k)) '${k == 'ISE1' ? 'ISE 1' : (k == 'ISE2' ? 'ISE 2' : k)} ${fmt(header.examWeights[k] ?? 0)}%'
+    ].join(', ')} | Direct <strong>$directPct%</strong> · Indirect <strong>$indirectPct%</strong> | Levels (% of students at/above pass mark): L3 ${config.level3CutoffPercent.toInt() + 1}-100%, L2 ${config.level2CutoffPercent.toInt() + 1}-${config.level3CutoffPercent.toInt()}%, L1 ${config.level1CutoffPercent.toInt()}-${config.level2CutoffPercent.toInt()}%</span>
       <span style="font-weight:700;">Formula: Final CO = ($directPct% × Direct) + ($indirectPct% × Indirect)</span>
     </div>
 
@@ -435,7 +543,7 @@ class CopoPdfService {
         </tr>
       </thead>
       <tbody>
-        $iseRows
+        ${iseRows.toString()}
         ${mseRows.toString()}
         ${eseRows.toString()}
       </tbody>
@@ -463,23 +571,30 @@ class CopoPdfService {
       </tbody>
     </table>
 
-    <!-- 4. PO & PSO ATTAINMENT -->
-    <h3 class="section-title">4. Program Outcome (PO & PSO) Weighted Attainment Matrix</h3>
+    <!-- 4. FINAL CO-PO ATTAINMENT MATRIX -->
+    <h3 class="section-title">
+      <span>4. Final CO-PO/PSO Attainment Matrix</span>
+      <span style="font-size:10px; color:#64748b; font-weight:normal;">PO attainment = Σ(correlation × Final CO attainment) ÷ Σ(correlation)</span>
+    </h3>
     <table class="data-table">
       <thead>
         <tr>
-          <th>Metric</th>
+          <th>CO</th>
           ${poHeaders.toString()}
+          <th>Final CO Attainment</th>
         </tr>
       </thead>
       <tbody>
+        ${finalMatrixRows.toString()}
         <tr>
-          <td style="font-weight:600;">Average Correlation</td>
-          ${avgCorrCells.toString()}
+          <td style="font-weight:600;">Σ Correlation</td>
+          ${sumCorrCells.toString()}
+          <td></td>
         </tr>
         <tr>
-          <td style="font-weight:800; color:#0284c7;">Attainment Score</td>
+          <td style="font-weight:800; color:#0284c7;">PO / PSO Attainment</td>
           ${poAttCells.toString()}
+          <td style="font-weight:800;">${report.overallCourseAttainment.fixed2}</td>
         </tr>
       </tbody>
     </table>
@@ -489,20 +604,18 @@ class CopoPdfService {
     ${_coChartSvg(report, config)}
     ${_poChartSvg(report)}
 
-    <!-- 5. SIGNATURES -->
+    <!-- 6. SIGNATURES -->
     <table class="sign-table">
       <tr>
         <td>
-          Course Coordinator<br>
-          <strong>$faculty</strong>
+          ${e(header.instructorName.isNotEmpty ? header.instructorName : header.facultyName)}<br>
+          <strong>Course Instructor</strong>
         </td>
+        ${header.expert1.trim().isEmpty ? '' : '<td>${e(header.expert1)}<br><strong>Course Expert 1</strong></td>'}
+        ${header.expert2.trim().isEmpty ? '' : '<td>${e(header.expert2)}<br><strong>Course Expert 2</strong></td>'}
         <td>
-          Module / Academic Coordinator<br>
-          <strong>NBA DAC Committee</strong>
-        </td>
-        <td>
-          Head of Department (HOD)<br>
-          <strong>Dept. of CSE (AI & ML)</strong>
+          ${e(header.hodName)}<br>
+          <strong>Head of Department</strong>
         </td>
       </tr>
     </table>
@@ -523,42 +636,55 @@ class CopoPdfService {
   static String _coChartSvg(CopoAttainmentReport report, AttainmentConfig config) {
     final cos = report.coAttainments;
     if (cos.isEmpty) return '';
-    const w = 760.0, h = 300.0, left = 44.0, bottom = 36.0, top = 30.0;
+    const w = 760.0, h = 330.0, left = 44.0, bottom = 36.0, top = 46.0;
     final plotH = h - bottom - top;
     final groupW = (w - left - 10) / cos.length;
     double y(double v) => top + plotH * (1 - (v.clamp(0, 3)) / 3);
     final b = StringBuffer();
-    b.write('<div style="page-break-inside:avoid; margin:12px 0;"><div style="font-weight:700; margin-bottom:4px;">Course Outcome attainment (Direct · Indirect · Final) against target</div>');
+    b.write('<div style="page-break-inside:avoid; margin:12px 0;"><div style="font-weight:700; margin-bottom:4px;">Course Outcome attainment against target (each CO has its own colour)</div>');
     b.write('<svg viewBox="0 0 $w $h" width="100%" style="max-width:760px; background:#fff; border:1px solid #cbd5e1;" font-family="Arial" font-size="11">');
     for (int t = 0; t <= 3; t++) {
       final yy = y(t.toDouble());
       b.write('<line x1="$left" y1="$yy" x2="${w - 10}" y2="$yy" stroke="#e2e8f0"/><text x="${left - 6}" y="${yy + 4}" text-anchor="end" fill="#475569">$t</text>');
     }
     const barW = 18.0;
+    // Direct = light, Indirect = medium, Final = solid (all in the colour of the CO)
+    const opacities = [0.40, 0.68, 1.0];
     for (int i = 0; i < cos.length; i++) {
       final c = cos[i];
+      final color = coChartHex(i);
       final cx = left + groupW * i + groupW / 2;
-      final vals = <(double?, String)>[
-        (c.hasDirectData ? c.directAttainment : null, '#0f1f44'),
-        (c.surveyCollected ? c.indirectAttainment : null, '#94a3b8'),
-        ((c.hasDirectData || c.surveyCollected) ? c.finalAttainment : null, '#f4791e'),
+      final vals = <double?>[
+        c.hasDirectData ? c.directAttainment : null,
+        c.surveyCollected ? c.indirectAttainment : null,
+        (c.hasDirectData || c.surveyCollected) ? c.finalAttainment : null,
       ];
       for (int k = 0; k < 3; k++) {
-        final v = vals[k].$1;
+        final v = vals[k];
         final x = cx + (k - 1.5) * (barW + 3);
         if (v == null) continue;
         final yy = y(v);
-        b.write('<rect x="$x" y="$yy" width="$barW" height="${top + plotH - yy}" fill="${vals[k].$2}"/>');
-        b.write('<text x="${x + barW / 2}" y="${yy - 3}" text-anchor="middle" font-size="9" fill="#0f172a">${v.toStringAsFixed(2)}</text>');
+        b.write('<rect x="$x" y="$yy" width="$barW" height="${top + plotH - yy}" fill="$color" fill-opacity="${opacities[k]}"/>');
+        b.write('<text x="${x + barW / 2}" y="${yy - 3}" text-anchor="middle" font-size="9" fill="#0f172a">${v.fixed2}</text>');
       }
-      b.write('<text x="$cx" y="${h - 14}" text-anchor="middle" fill="#0f172a" font-weight="bold">${c.coId}</text>');
+      b.write('<text x="$cx" y="${h - 14}" text-anchor="middle" fill="$color" font-weight="bold">${c.coId}</text>');
     }
     final ty = y(config.targetBenchmark);
     b.write('<line x1="$left" y1="$ty" x2="${w - 10}" y2="$ty" stroke="#dc2626" stroke-dasharray="6 4" stroke-width="1.5"/>');
-    b.write('<text x="${w - 12}" y="${ty - 4}" text-anchor="end" fill="#dc2626" font-weight="bold">Target ${config.targetBenchmark.toStringAsFixed(2)}</text>');
-    b.write('<rect x="$left" y="6" width="10" height="10" fill="#0f1f44"/><text x="${left + 14}" y="15">Direct</text>');
-    b.write('<rect x="${left + 70}" y="6" width="10" height="10" fill="#94a3b8"/><text x="${left + 84}" y="15">Indirect</text>');
-    b.write('<rect x="${left + 150}" y="6" width="10" height="10" fill="#f4791e"/><text x="${left + 164}" y="15">Final</text>');
+    b.write('<text x="${w - 12}" y="${ty - 4}" text-anchor="end" fill="#dc2626" font-weight="bold">Target ${config.targetBenchmark.fixed2}</text>');
+    // Legend row 1: which colour is which CO
+    var lx = left;
+    for (int i = 0; i < cos.length; i++) {
+      b.write('<rect x="$lx" y="8" width="11" height="11" fill="${coChartHex(i)}"/><text x="${lx + 15}" y="17.5" fill="#0f172a">${cos[i].coId}</text>');
+      lx += 62;
+    }
+    // Legend row 2: what the three bar shades mean
+    var sx = left;
+    const shadeNames = ['Direct', 'Indirect', 'Final'];
+    for (int k = 0; k < 3; k++) {
+      b.write('<rect x="$sx" y="26" width="11" height="11" fill="#475569" fill-opacity="${opacities[k]}"/><text x="${sx + 15}" y="35.5" fill="#475569">${shadeNames[k]}</text>');
+      sx += 78;
+    }
     b.write('</svg></div>');
     return b.toString();
   }
@@ -566,7 +692,7 @@ class CopoPdfService {
   static String _poChartSvg(CopoAttainmentReport report) {
     final pos = report.poAttainments.where((p) => p.poAttainment != null).toList();
     if (pos.isEmpty) return '';
-    const w = 760.0, h = 260.0, left = 44.0, bottom = 36.0, top = 20.0;
+    const w = 760.0, h = 270.0, left = 44.0, bottom = 36.0, top = 34.0;
     final plotH = h - bottom - top;
     final groupW = (w - left - 10) / pos.length;
     double y(double v) => top + plotH * (1 - (v.clamp(0, 3)) / 3);
@@ -582,10 +708,13 @@ class CopoPdfService {
       final v = pos[i].poAttainment!;
       final cx = left + groupW * i + groupW / 2;
       final yy = y(v);
-      b.write('<rect x="${cx - bw / 2}" y="$yy" width="$bw" height="${top + plotH - yy}" fill="#0f1f44"/>');
-      b.write('<text x="$cx" y="${yy - 3}" text-anchor="middle" font-size="9">${v.toStringAsFixed(2)}</text>');
+      final isPso = pos[i].poName.startsWith('PSO');
+      b.write('<rect x="${cx - bw / 2}" y="$yy" width="$bw" height="${top + plotH - yy}" fill="${isPso ? '#f97316' : '#1d4ed8'}"/>');
+      b.write('<text x="$cx" y="${yy - 3}" text-anchor="middle" font-size="9">${v.fixed2}</text>');
       b.write('<text x="$cx" y="${h - 14}" text-anchor="middle" font-weight="bold">${pos[i].poName}</text>');
     }
+    b.write('<rect x="$left" y="8" width="11" height="11" fill="#1d4ed8"/><text x="${left + 15}" y="17.5">PO</text>');
+    b.write('<rect x="${left + 60}" y="8" width="11" height="11" fill="#f97316"/><text x="${left + 75}" y="17.5">PSO</text>');
     b.write('</svg></div>');
     return b.toString();
   }

@@ -137,12 +137,14 @@ def test_calculator_handles_any_number_of_cos_and_skips_exams_with_no_marks():
     assert any("CO2" in w for w in rep["warnings"])
 
 
-def test_exam_weights_change_the_direct_attainment():
+def test_direct_attainment_is_the_plain_average_of_the_exams():
     equal = client.post("/api/copo/calculate", json=_req()).json()["co_attainments"][0]
-    # CO1: ISE1 level 3 (all 9/10), MSE Q1 level 0 (all 2/10)  -> equal avg 1.5
+    # CO1: ISE1 level 3 (all 9/10), MSE Q1 level 0 (all 2/10)  -> plain average 1.5
     assert equal["direct_attainment"] == 1.5
+    # typed weights are ignored: Direct is always the plain average
     heavy = client.post("/api/copo/calculate", json=_req(exam_weights={"ISE1": 30, "MSE": 10})).json()["co_attainments"][0]
-    assert heavy["direct_attainment"] == round((30 * 3 + 10 * 0) / 40, 2)  # 2.25
+    assert heavy["direct_attainment"] == 1.5
+    # an exam switched off (not conducted) is left out of the average
     off = client.post("/api/copo/calculate", json=_req(exam_weights={"MSE": 0})).json()["co_attainments"][0]
     assert off["direct_attainment"] == 3.0 and off["exams_used"] == ["ISE1"]
 
@@ -155,7 +157,7 @@ def test_excel_export_uses_the_same_numbers_as_the_calculation():
     r = client.post("/api/copo/export-excel", json=body)
     assert r.status_code == 200, r.text
     ws = openpyxl.load_workbook(io.BytesIO(r.content))["Final CO Attainment"]
-    rows = {row[0]: row for row in ws.iter_rows(min_row=4, values_only=True) if row[0]}
+    rows = {row[0]: row for row in ws.iter_rows(values_only=True) if row[0] in ("CO1", "CO2", "CO3", "CO4", "CO5")}
     assert set(rows) == {"CO1", "CO2", "CO3"}                          # 3 COs, not a fixed 5
     assert rows["CO1"][3] == rep["co_attainments"][0]["final_attainment"]
     assert rows["CO2"][6] == "No data"

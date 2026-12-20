@@ -25,7 +25,7 @@ void main() {
         tester.view.devicePixelRatio = 2.0;
         addTearDown(() => tester.view.resetPhysicalSize());
 
-        CopoRepository().selectCourse(kitAimlCourses.first);
+        CopoRepository().selectCourse(offlineSampleCourses.first);
       CopoRepository().lockDemoSetup();
         await tester.pumpWidget(
           MaterialApp(

@@ -1,11 +1,16 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import '../../../../core/auth/auth_session.dart';
+import '../../../../core/institution/institution_info.dart';
 import '../../../../core/theme/app_colors.dart';
 import '../../../../core/theme/app_typography.dart';
 import '../../../../core/utils/responsive.dart';
 import '../../data/copo_pdf_service.dart';
+import '../../data/copo_number_format.dart';
 import '../../data/copo_repository.dart';
 import '../../data/copo_spreadsheet_service.dart';
+import '../widgets/copo_matrix_grid.dart';
 
 class CopoWorkbenchScreen extends StatefulWidget {
   final bool initialMappingStarted;
@@ -32,9 +37,9 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
   // Year, Semester & Course Selection State
   late bool _hasStartedMapping;
   String _selectedSemester = '';
-  KitCourseInfo _selectedCourse = const KitCourseInfo(
+  CourseInfo _selectedCourse = const CourseInfo(
       code: '', name: 'No subject selected', year: '', semester: '');
-  List<KitCourseInfo> _facultyAssignedCourses = [];
+  List<CourseInfo> _facultyAssignedCourses = [];
   CourseCatalog? _catalog;
   Map<String, double> _progressByCode = {};
   bool _isLoadingCourses = true;
@@ -68,7 +73,7 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
     return sems;
   }
 
-  List<KitCourseInfo> get _availableCourses => _facultyAssignedCourses
+  List<CourseInfo> get _availableCourses => _facultyAssignedCourses
       .where((c) => c.semester == _selectedSemester)
       .toList();
 
@@ -85,16 +90,16 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
         final list = _availableCourses;
         _selectedCourse = list.isNotEmpty
             ? list.first
-            : const KitCourseInfo(
+            : const CourseInfo(
                 code: '', name: 'No subject selected', year: '', semester: '');
       }
     });
   }
 
-  void _onPortalCourse(KitCourseInfo c) => setState(() => _selectedCourse = c);
+  void _onPortalCourse(CourseInfo c) => setState(() => _selectedCourse = c);
 
   /// Opens [course]: saves the previous one, loads what was saved earlier for this one.
-  Future<void> _switchToCourse(KitCourseInfo course) async {
+  Future<void> _switchToCourse(CourseInfo course) async {
     setState(() {
       _selectedCourse = course;
       _selectedSemester = course.semester;
@@ -122,7 +127,7 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
     _switchToCourse(list.first);
   }
 
-  void _onCourseChanged(KitCourseInfo newCourse) => _switchToCourse(newCourse);
+  void _onCourseChanged(CourseInfo newCourse) => _switchToCourse(newCourse);
 
   void _toast(String msg, {bool error = false}) {
     if (!mounted) return;
@@ -179,6 +184,7 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
       setState(() {});
       return;
     }
+    _flushRecalc();
     final idx = _tabController.index;
     if (idx > _lastTabIndex && _hasStartedMapping && _repository.setupLocked) {
       for (int step = _lastTabIndex; step < idx; step++) {
@@ -200,6 +206,19 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
   }
 
   Future<void> _loadCatalog() async {
+    // Show the last known list at once; the fresh one replaces it when it arrives.
+    final cached = CopoRepository.cachedCatalog;
+    if (cached != null && _isLoadingCourses) {
+      setState(() {
+        _catalog = cached;
+        _facultyAssignedCourses = cached.courses;
+        _isLoadingCourses = false;
+        final sems = _availableSemesters;
+        if (!sems.contains(_selectedSemester)) {
+          _selectedSemester = sems.isNotEmpty ? sems.first : '';
+        }
+      });
+    }
     final catalog = await _repository.fetchCourseCatalog();
     if (!mounted) return;
     setState(() {
@@ -228,6 +247,7 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
 
   @override
   void dispose() {
+    _recalcTimer?.cancel();
     _repository.saveNow(); // flush anything not yet saved
     _tabController.removeListener(_onTabChanged);
     _tabController.dispose();
@@ -244,8 +264,28 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
 
   /// Recalculate after the faculty changed something, and save it.
   void _recalculate() {
+    _recalcTimer?.cancel();
+    _recalcTimer = null;
     _refreshReport();
     _repository.scheduleSave();
+  }
+
+  Timer? _recalcTimer;
+
+  /// For typing: the marks are stored at once, but the whole report is rebuilt only when the
+  /// faculty pauses (so typing in a 244-student sheet stays smooth).
+  void _recalculateSoon() {
+    _repository.scheduleSave();
+    _recalcTimer?.cancel();
+    _recalcTimer = Timer(const Duration(milliseconds: 500), () {
+      _recalcTimer = null;
+      if (mounted) _recalculate();
+    });
+  }
+
+  /// Makes sure a pending (typing) recalculation has happened before the report is used.
+  void _flushRecalc() {
+    if (_recalcTimer != null) _recalculate();
   }
 
   void _resetToSample() {
@@ -353,6 +393,7 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
         if (mounted) await _showUploadErrors(result.fileName, problems);
         return;
       }
+      _repository.absorbSheetDetails(result.details);
       int matched = 0;
       for (final parsed in result.rows) {
         final idx = exam.scores.indexWhere((s) =>
@@ -376,6 +417,73 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
     }
   }
 
+  /// Makes the exam's question list match the uploaded sheet: adds the questions the sheet has,
+  /// takes each question's maximum marks and CO from the sheet when it states them, and drops
+  /// default questions that the sheet does not have (only when no marks were typed for them).
+  /// Returns short notes for the faculty.
+  List<String> _syncQuestionsWithSheet(QuestionWiseExamData exam, ParsedSpreadsheetResult sheet) {
+    final notes = <String>[];
+    final added = <String>[];
+    final needCo = <String>[];
+    final coIds = _repository.coIds;
+
+    double observedMax(String qid) {
+      double m = 0;
+      for (final r in sheet.rows) {
+        final v = r.questionMarks[qid];
+        if (v != null && v > m) m = v;
+      }
+      return m;
+    }
+
+    final updated = <QuestionConfig>[];
+    for (final qid in sheet.detectedQuestions) {
+      final info = sheet.questionInfo[qid];
+      final existing = exam.questions.where((q) => q.questionId == qid).toList();
+      final q = existing.isNotEmpty
+          ? existing.first
+          : QuestionConfig(questionId: qid, coTag: '', maxMarks: 0);
+      if (existing.isEmpty) added.add(qid);
+      // CO from the sheet (only if the course really has that CO)
+      if (info?.coTag != null && coIds.contains(info!.coTag)) {
+        q.coTag = info.coTag!;
+      } else if (info?.coTag != null) {
+        notes.add('${info!.coTag} (for $qid) does not exist in this course.');
+      }
+      // Maximum marks from the sheet, else keep the set value, else the highest mark seen
+      if (info?.maxMarks != null) {
+        q.maxMarks = info!.maxMarks!;
+      } else if (existing.isEmpty || q.maxMarks <= 0) {
+        final seen = observedMax(qid);
+        q.maxMarks = seen > 0 ? seen.ceilToDouble() : 10;
+        notes.add('The sheet does not give the maximum marks of $qid; ${_fmtNum(q.maxMarks)} was used (change it if needed).');
+      }
+      if (q.coTag.isEmpty) needCo.add(qid);
+      updated.add(q);
+    }
+    // default questions that are not in the sheet
+    for (final q in exam.questions) {
+      if (sheet.detectedQuestions.contains(q.questionId)) continue;
+      final hasMarks = exam.studentScores.any((s) => s.scores[q.questionId] != null);
+      if (hasMarks) {
+        updated.add(q);
+      }
+    }
+    final before = exam.questions.length;
+    exam.questions
+      ..clear()
+      ..addAll(updated);
+    if (added.isNotEmpty) {
+      notes.insert(0, '${added.length} new question(s) created from the sheet: ${added.join(', ')}.');
+    } else if (before != updated.length) {
+      notes.insert(0, 'Questions now match the sheet (${updated.length}).');
+    }
+    if (needCo.isNotEmpty) {
+      notes.add('Map the CO for ${needCo.join(', ')}.');
+    }
+    return notes;
+  }
+
   Future<void> _handleUploadQuestionWiseMarks(QuestionWiseExamData exam) async {
     if (_repository.roster.isEmpty) {
       await _showAlert('Add students first',
@@ -386,12 +494,29 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
     try {
       final result = await CopoSpreadsheetService.pickAndParseMarksSheet();
       if (result == null) return;
+      // The sheet is read first; the questions, their maximum marks and COs follow the sheet.
+      // Nothing is changed when the sheet itself is unusable.
+      final pre = CopoSpreadsheetService.checkQuestionMarks(
+          result, exam.questions, _repository.roster, _examLabel(exam.examType));
+      if (pre.isNotEmpty) {
+        if (mounted) await _showUploadErrors(result.fileName, pre);
+        return;
+      }
+      final snapshot = [
+        for (final q in exam.questions)
+          QuestionConfig(questionId: q.questionId, coTag: q.coTag, maxMarks: q.maxMarks)
+      ];
+      final notes = _syncQuestionsWithSheet(exam, result);
       final problems = CopoSpreadsheetService.checkQuestionMarks(
           result, exam.questions, _repository.roster, _examLabel(exam.examType));
       if (problems.isNotEmpty) {
+        exam.questions
+          ..clear()
+          ..addAll(snapshot); // the sheet is rejected, so the question list stays as it was
         if (mounted) await _showUploadErrors(result.fileName, problems);
         return;
       }
+      _repository.absorbSheetDetails(result.details);
       int matched = 0;
       for (final parsed in result.rows) {
         final sc = _scoreFor(exam, parsed.rollNo);
@@ -405,7 +530,7 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
       _cellErrors.removeWhere((k) => k.startsWith('${exam.examType}|'));
       _marksEpoch++;
       _recalculate();
-      _toast('Question marks of $matched students added to ${_examLabel(exam.examType)}.');
+      _toast('Question marks of $matched students added to ${_examLabel(exam.examType)}.${notes.isEmpty ? '' : ' ${notes.join(' ')}'}');
     } catch (e) {
       _toast('Could not read the file: $e', error: true);
     } finally {
@@ -423,6 +548,7 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
         if (mounted) await _showUploadErrors(result.fileName, problems);
         return;
       }
+      _repository.absorbSheetDetails(result.details);
       final newRoster = <StudentRosterItem>[];
       for (int i = 0; i < result.rows.length; i++) {
         final row = result.rows[i];
@@ -605,6 +731,8 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
     return Scaffold(
       backgroundColor: AppColors.background,
       appBar: AppBar(
+        // Shown as a tab inside the main shell (a Scaffold already exists above) -> the shell header covers the status bar.
+        primary: Scaffold.maybeOf(context) == null,
         backgroundColor: AppColors.primary,
         foregroundColor: Colors.white,
         elevation: 1,
@@ -646,7 +774,7 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
               if (v == 'demo') {
                 _resetToSample();
                 setState(() {
-                  _selectedCourse = const KitCourseInfo(
+                  _selectedCourse = const CourseInfo(
                       code: 'CS201',
                       name: 'Data Structures & Algorithms (demo)',
                       year: 'S.Y. B.Tech',
@@ -665,7 +793,14 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
       ),
       body: SafeArea(
         child: _isLoadingCourses
-            ? const Center(child: CircularProgressIndicator())
+            ? const Center(
+                child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      CircularProgressIndicator(),
+                      SizedBox(height: 14),
+                      Text('Loading your subjects…'),
+                    ]))
             : SingleChildScrollView(
                 padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 24),
                 child: Center(
@@ -810,7 +945,7 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
     );
   }
 
-  Widget _buildSubjectCards(List<KitCourseInfo> courses) {
+  Widget _buildSubjectCards(List<CourseInfo> courses) {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -943,7 +1078,7 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
     );
   }
 
-  Future<void> _confirmDeleteCustom(KitCourseInfo course) async {
+  Future<void> _confirmDeleteCustom(CourseInfo course) async {
     final ok = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
@@ -974,7 +1109,7 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
         final list = _availableCourses;
         _selectedCourse = list.isNotEmpty
             ? list.first
-            : const KitCourseInfo(
+            : const CourseInfo(
                 code: '', name: 'No subject selected', year: '', semester: '');
       }
     });
@@ -1079,7 +1214,7 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
     String? error;
     bool saving = false;
 
-    final added = await showDialog<KitCourseInfo>(
+    final added = await showDialog<CourseInfo>(
       context: context,
       barrierDismissible: false,
       builder: (ctx) => StatefulBuilder(
@@ -1319,7 +1454,7 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
     for (final e in const ['ISE1', 'ISE2', 'MSE', 'ESE']) {
       final v = w[e] ?? 0.0;
       if (v > 0) {
-        parts.add('${e.replaceFirst('ISE', 'ISE ')} ${(v / total * 100).round()}%');
+        parts.add(e.replaceFirst('ISE', 'ISE '));
       }
     }
     return parts.join(' · ');
@@ -1373,7 +1508,7 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
     if (!r.isExamConducted(exam)) {
       sub = 'not conducted';
     } else {
-      sub = 'weight ${_fmtNum(r.examWeights[exam] ?? 0)}%';
+      sub = 'averaged';
     }
     return DataColumn(
       label: Column(
@@ -1392,7 +1527,7 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
 
   String _examCell(String exam, double? level) {
     if (!_repository.isExamConducted(exam)) return 'Not conducted';
-    return level == null ? '–' : level.toStringAsFixed(2);
+    return level == null ? '–' : level.fixed2;
   }
 
   Widget _buildReportNotes(CopoAttainmentReport report) {
@@ -1415,7 +1550,7 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
           Row(
             children: [
               Expanded(
-                child: Text('Exam weights: ${_weightsSummary(report)}',
+                child: Text('Direct = average of: ${_weightsSummary(report)}',
                     style: const TextStyle(
                         fontWeight: FontWeight.w600, fontSize: 12.5)),
               ),
@@ -1466,28 +1601,46 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
     return Scaffold(
       backgroundColor: AppColors.background,
       appBar: AppBar(
-        title: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(
-              'CO-PO Attainment Workbench',
-              style: AppTypography.h3.copyWith(
-                color: Colors.white,
-                fontWeight: FontWeight.bold,
-                fontSize: isDesktop ? 16 : 14,
+        // Shown as a tab inside the main shell (a Scaffold already exists above) -> the shell header covers the status bar.
+        primary: Scaffold.maybeOf(context) == null,
+        // Inside the main shell the module name is already in the navigation bar, so only the
+        // course is shown (one clean line, nothing to clip under the shell header).
+        toolbarHeight: Scaffold.maybeOf(context) != null ? 52 : kToolbarHeight + 8,
+        titleSpacing: 16,
+        title: Scaffold.maybeOf(context) != null
+            ? Text(
+                '${_repository.master.courseCode} · ${_repository.master.courseName}',
+                style: AppTypography.h3.copyWith(
+                  color: Colors.white,
+                  fontWeight: FontWeight.bold,
+                  fontSize: isDesktop ? 16 : 14,
+                ),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              )
+            : Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    'CO-PO Attainment Workbench',
+                    style: AppTypography.h3.copyWith(
+                      color: Colors.white,
+                      fontWeight: FontWeight.bold,
+                      fontSize: isDesktop ? 16 : 14,
+                    ),
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                  Text(
+                    '${_repository.master.courseCode} · ${_repository.master.courseName}',
+                    style: AppTypography.caption.copyWith(
+                      color: Colors.white.withValues(alpha: 0.85),
+                      fontSize: 11,
+                    ),
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ],
               ),
-              overflow: TextOverflow.ellipsis,
-            ),
-            Text(
-              '${_repository.master.courseCode} · ${_repository.master.courseName}',
-              style: AppTypography.caption.copyWith(
-                color: Colors.white.withValues(alpha: 0.85),
-                fontSize: 11,
-              ),
-              overflow: TextOverflow.ellipsis,
-            ),
-          ],
-        ),
         backgroundColor: AppColors.primary,
         elevation: 1,
         actions: [
@@ -1705,19 +1858,20 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
             Expanded(
               child: TabBarView(
                 controller: _tabController,
+                // Each tab is built only when it is on screen (Builder), not on every rebuild.
                 children: [
-                  _buildMasterMatrixTab(),
-                  _buildRollCallTab(),
-                  _buildSingleIseTab(
-                      report, _repository.ise1, report.ise1Stats, 2),
-                  _buildSingleQuestionWiseTab(report, _repository.mse,
-                      report.mseQuestionStats, report.mseCoLevels, 3),
-                  _buildSingleIseTab(
-                      report, _repository.ise2, report.ise2Stats, 4),
-                  _buildSingleQuestionWiseTab(report, _repository.ese,
-                      report.eseQuestionStats, report.eseCoLevels, 5),
-                  _buildExitSurveyTab(report),
-                  _buildAttainmentReportTab(report),
+                  Builder(builder: (_) => _buildMasterMatrixTab()),
+                  Builder(builder: (_) => _buildRollCallTab()),
+                  Builder(builder: (_) => _buildSingleIseTab(
+                      report, _repository.ise1, report.ise1Stats, 2)),
+                  Builder(builder: (_) => _buildSingleQuestionWiseTab(report, _repository.mse,
+                      report.mseQuestionStats, report.mseCoLevels, 3)),
+                  Builder(builder: (_) => _buildSingleIseTab(
+                      report, _repository.ise2, report.ise2Stats, 4)),
+                  Builder(builder: (_) => _buildSingleQuestionWiseTab(report, _repository.ese,
+                      report.eseQuestionStats, report.eseCoLevels, 5)),
+                  Builder(builder: (_) => _buildExitSurveyTab(report)),
+                  Builder(builder: (_) => _buildAttainmentReportTab(report)),
                 ],
               ),
             ),
@@ -1890,9 +2044,11 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
                     color: AppColors.primary,
                     borderRadius: BorderRadius.circular(6),
                   ),
-                  child: const Text(
-                    'KITCoEK NEP',
-                    style: TextStyle(
+                  child: Text(
+                    _repository.reportDetails['collegeName']?.trim().isNotEmpty == true
+                        ? _repository.reportDetails['collegeName']!
+                        : (InstitutionInfo.collegeName),
+                    style: const TextStyle(
                         color: Colors.white,
                         fontWeight: FontWeight.bold,
                         fontSize: 10.5),
@@ -2080,7 +2236,7 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
                         fontWeight: FontWeight.w500),
                   ),
                   Text(
-                    '${overall.toStringAsFixed(2)} / 3.00',
+                    '${overall.fixed2} / 3.00',
                     style: AppTypography.h3.copyWith(
                         fontWeight: FontWeight.bold, color: AppColors.primary),
                   ),
@@ -2320,7 +2476,7 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
                                     .copyWith(fontWeight: FontWeight.bold)),
                             const SizedBox(height: 4),
                             Text(
-                                'Click any cell to cycle values: 0 (-) → 1 (Low) → 2 (Medium) → 3 (High)',
+                                'Click a cell and type 0–3 (1 = Low, 2 = Medium, 3 = High). Drag the small + at the corner of a cell to copy its value down, like Excel.',
                                 style: AppTypography.caption
                                     .copyWith(color: AppColors.textSecondary)),
                           ],
@@ -2358,107 +2514,11 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
   }
 
   Widget _buildMatrixTable() {
-    return Table(
-      defaultColumnWidth: const FixedColumnWidth(54),
-      columnWidths: const {0: FixedColumnWidth(80)},
-      border: TableBorder.all(
-          color: AppColors.border,
-          width: 1,
-          borderRadius: BorderRadius.circular(8)),
-      children: [
-        // Header row
-        TableRow(
-          decoration: const BoxDecoration(color: AppColors.primarySoft),
-          children: [
-            const Padding(
-              padding: EdgeInsets.all(8.0),
-              child: Text('CO / PO',
-                  style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12)),
-            ),
-            for (final po in poColumnNames)
-              Padding(
-                padding: const EdgeInsets.all(8.0),
-                child: Center(
-                  child: Text(
-                    po,
-                    style: TextStyle(
-                      fontWeight: FontWeight.bold,
-                      fontSize: 11,
-                      color: po.startsWith('PSO')
-                          ? AppColors.secondary
-                          : AppColors.primary,
-                    ),
-                  ),
-                ),
-              ),
-          ],
-        ),
-        // One row per course outcome
-        for (int r = 0; r < _repository.coCount; r++)
-          TableRow(
-            children: [
-              Padding(
-                padding: const EdgeInsets.all(8.0),
-                child: Text('CO${r + 1}',
-                    style: const TextStyle(
-                        fontWeight: FontWeight.bold, fontSize: 12)),
-              ),
-              for (int c = 0; c < 14; c++)
-                InkWell(
-                  onTap: () {
-                    setState(() {
-                      _repository.matrix[r][c] =
-                          (_repository.matrix[r][c] + 1) % 4;
-                      _recalculate();
-                    });
-                  },
-                  child: Container(
-                    height: 38,
-                    alignment: Alignment.center,
-                    color: _getColorForMatrixVal(_repository.matrix[r][c]),
-                    child: Text(
-                      _repository.matrix[r][c] == 0
-                          ? '-'
-                          : '${_repository.matrix[r][c]}',
-                      style: TextStyle(
-                        fontWeight: FontWeight.bold,
-                        fontSize: 13,
-                        color: _repository.matrix[r][c] == 0
-                            ? AppColors.textTertiary
-                            : Colors.white,
-                      ),
-                    ),
-                  ),
-                ),
-            ],
-          ),
-        // Average Row
-        TableRow(
-          decoration: const BoxDecoration(color: AppColors.surface),
-          children: [
-            const Padding(
-              padding: EdgeInsets.all(8.0),
-              child: Text('Avg',
-                  style: TextStyle(
-                      fontWeight: FontWeight.bold,
-                      fontSize: 12,
-                      color: AppColors.primary)),
-            ),
-            for (int c = 0; c < 14; c++)
-              Container(
-                height: 34,
-                alignment: Alignment.center,
-                child: Text(
-                  _calculateColumnAvg(c).toStringAsFixed(1),
-                  style: const TextStyle(
-                      fontWeight: FontWeight.bold,
-                      fontSize: 11,
-                      color: AppColors.primary),
-                ),
-              ),
-          ],
-        ),
-      ],
+    return CopoMatrixGrid(
+      matrix: _repository.matrix,
+      coCount: _repository.coCount,
+      columnNames: poColumnNames,
+      onChanged: () => setState(_recalculate),
     );
   }
 
@@ -2678,47 +2738,48 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
                       ),
                     )
                   else
+                    // Lazy roster: rows are built only while visible (smooth for 200+ students).
                     SingleChildScrollView(
                       scrollDirection: Axis.horizontal,
-                      child: DataTable(
-                        headingRowColor:
-                            MaterialStateProperty.all(AppColors.primarySoft),
-                        columns: const [
-                          DataColumn(
-                              label: Text('Sr. No.',
-                                  style:
-                                      TextStyle(fontWeight: FontWeight.bold))),
-                          DataColumn(
-                              label: Text('Roll No.',
-                                  style:
-                                      TextStyle(fontWeight: FontWeight.bold))),
-                          DataColumn(
-                              label: Text('Student Name',
-                                  style:
-                                      TextStyle(fontWeight: FontWeight.bold))),
-                          DataColumn(
-                              label: Text('PRN',
-                                  style:
-                                      TextStyle(fontWeight: FontWeight.bold))),
-                        ],
-                        rows: roster.map((student) {
-                          return DataRow(cells: [
-                            DataCell(Text('${student.srNo}',
-                                style: const TextStyle(
-                                    fontWeight: FontWeight.bold))),
-                            DataCell(Text(student.rollNo,
-                                style: const TextStyle(
-                                    fontWeight: FontWeight.w600,
-                                    color: AppColors.primary))),
-                            DataCell(Text(student.name,
-                                style: AppTypography.bodyMedium
-                                    .copyWith(fontWeight: FontWeight.bold))),
-                            DataCell(Text(
-                                student.prn ?? '24250${student.rollNo}',
-                                style:
-                                    const TextStyle(fontFamily: 'monospace'))),
-                          ]);
-                        }).toList(),
+                      child: SizedBox(
+                        width: 680,
+                        height: (roster.length * 44.0 + 48).clamp(120.0, 480.0),
+                        child: Column(
+                          children: [
+                            Container(
+                              color: AppColors.primarySoft,
+                              height: 48,
+                              padding: const EdgeInsets.symmetric(horizontal: 16),
+                              child: const Row(children: [
+                                SizedBox(width: 70, child: Text('Sr. No.', style: TextStyle(fontWeight: FontWeight.bold))),
+                                SizedBox(width: 110, child: Text('Roll No.', style: TextStyle(fontWeight: FontWeight.bold))),
+                                SizedBox(width: 280, child: Text('Student Name', style: TextStyle(fontWeight: FontWeight.bold))),
+                                SizedBox(width: 160, child: Text('PRN', style: TextStyle(fontWeight: FontWeight.bold))),
+                              ]),
+                            ),
+                            Expanded(
+                              child: ListView.builder(
+                                itemCount: roster.length,
+                                itemExtent: 44,
+                                itemBuilder: (context, i) {
+                                  final student = roster[i];
+                                  return Container(
+                                    padding: const EdgeInsets.symmetric(horizontal: 16),
+                                    alignment: Alignment.centerLeft,
+                                    decoration: const BoxDecoration(
+                                        border: Border(bottom: BorderSide(color: AppColors.border, width: 0.5))),
+                                    child: Row(children: [
+                                      SizedBox(width: 70, child: Text('${student.srNo}', style: const TextStyle(fontWeight: FontWeight.bold))),
+                                      SizedBox(width: 110, child: Text(student.rollNo, style: const TextStyle(fontWeight: FontWeight.w600, color: AppColors.primary))),
+                                      SizedBox(width: 280, child: Text(student.name, maxLines: 1, overflow: TextOverflow.ellipsis, style: AppTypography.bodyMedium.copyWith(fontWeight: FontWeight.bold))),
+                                      SizedBox(width: 160, child: Text(student.prn ?? '', style: const TextStyle(fontFamily: 'monospace'))),
+                                    ]),
+                                  );
+                                },
+                              ),
+                            ),
+                          ],
+                        ),
                       ),
                     ),
                 ],
@@ -2736,6 +2797,7 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
   // ─── TAB 3 & TAB 5: SINGLE IN-SEM EVALUATIONS (ISE 1 & ISE 2) ────────────────
   Widget _buildSingleIseTab(CopoAttainmentReport report, IseExamData exam,
       ExamKpiStats stats, int stepIndex) {
+    final rosterByRoll = {for (final r in _repository.roster) r.rollNo: r};
     if (!_repository.isExamConducted(exam.examType)) {
       return _buildNotConductedTab(exam.examType, stepIndex);
     }
@@ -2990,20 +3052,20 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
                     child: Text('Add students in Roll Call first.',
                         style: TextStyle(color: AppColors.error)),
                   ),
-                ListView.separated(
-                  shrinkWrap: true,
-                  physics: const NeverScrollableScrollPhysics(),
+                // Lazy list with its own height: only the rows on screen are built, so
+                // a class of 240+ students scrolls smoothly and typing a mark stays instant.
+                SizedBox(
+                  height: (exam.scores.length * 56.0).clamp(120.0, 480.0),
+                  child: ListView.separated(
                   itemCount: exam.scores.length,
                   separatorBuilder: (_, __) => const Divider(height: 1),
                   itemBuilder: (context, idx) {
                     final scoreItem = exam.scores[idx];
-                    final student = _repository.roster.firstWhere(
-                      (s) => s.rollNo == scoreItem.rollNo,
-                      orElse: () => StudentRosterItem(
+                    final student = rosterByRoll[scoreItem.rollNo] ??
+                        StudentRosterItem(
                           srNo: idx + 1,
                           rollNo: scoreItem.rollNo,
-                          name: scoreItem.rollNo),
-                    );
+                          name: scoreItem.rollNo);
 
                     return LayoutBuilder(
                       builder: (context, rowConstraints) {
@@ -3131,6 +3193,7 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
                       },
                     );
                   },
+                ),
                 ),
               ],
             ),
@@ -3475,7 +3538,7 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
                                   ..sort();
                                 return markList
                                     .map((m) => DropdownMenuItem(
-                                        value: m, child: Text('${m.toInt()}M')))
+                                        value: m, child: Text('${_fmtNum(m)}M')))
                                     .toList();
                               }(),
                               onChanged: (val) {
@@ -3556,7 +3619,7 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
                           DataCell(Text(q.questionId,
                               style: const TextStyle(
                                   fontWeight: FontWeight.bold, fontSize: 13))),
-                          DataCell(Text('${q.maxMarks.toInt()} M')),
+                          DataCell(Text('${_fmtNum(q.maxMarks)} M')),
                           DataCell(Text('${q.stats.attemptedCount}')),
                           DataCell(Text('${q.stats.attemptedPercentage}%')),
                           DataCell(Text('${q.stats.scoring50Count}')),
@@ -3655,7 +3718,7 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
                               : 'No Questions assigned')),
                           DataCell(
                             Text(
-                              avgVal.toStringAsFixed(2),
+                              avgVal.fixed2,
                               style: TextStyle(
                                 fontWeight: FontWeight.bold,
                                 fontSize: 14,
@@ -3969,7 +4032,7 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
                 Text(
                     score == null
                         ? 'Indirect: –'
-                        : 'Indirect: ${score.toStringAsFixed(2)}',
+                        : 'Indirect: ${score.fixed2}',
                     style: AppTypography.h3.copyWith(
                         fontWeight: FontWeight.bold, color: AppColors.primary)),
               ],
@@ -4086,7 +4149,7 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
                                       fontWeight: FontWeight.bold),
                                 ),
                                 Text(
-                                  'Active Rules: Direct ${_repository.config.directWeightPercent.toInt()}% · Survey ${_repository.config.indirectWeightPercent.toInt()}% · Passing Cutoff ${_repository.config.passingThresholdPercent.toInt()}% · Target ${_repository.config.targetBenchmark.toStringAsFixed(2)}',
+                                  'Active Rules: Direct ${_repository.config.directWeightPercent.toInt()}% · Survey ${_repository.config.indirectWeightPercent.toInt()}% · Passing Cutoff ${_repository.config.passingThresholdPercent.toInt()}% · Target ${_repository.config.targetBenchmark.fixed2}',
                                   style: const TextStyle(
                                       color: Colors.white70, fontSize: 11.5),
                                 ),
@@ -4154,6 +4217,20 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
                       ),
                       onPressed: _downloadExcelReport,
                     ),
+                    OutlinedButton.icon(
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: Colors.white,
+                        side: const BorderSide(color: Colors.white60),
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 16, vertical: 12),
+                        shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(10)),
+                      ),
+                      icon: const Icon(Icons.edit_note_rounded, size: 18),
+                      label: const Text('Edit report details',
+                          style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12.5)),
+                      onPressed: () => _editReportDetails(report),
+                    ),
                   ],
                 ),
               ],
@@ -4178,7 +4255,7 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
                           color: AppColors.primary)),
                   const SizedBox(height: 4),
                   Text(
-                      'Level of every conducted exam for each CO (“–” = the exam did not test that CO). Direct attainment is the weighted average using the exam weights from the setup.',
+                      'Level of every conducted exam for each CO (“–” = the exam did not test that CO). Direct attainment is the plain average of these exam levels.',
                       style: AppTypography.caption
                           .copyWith(color: AppColors.textSecondary)),
                   const SizedBox(height: 16),
@@ -4222,7 +4299,7 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
                               ),
                               child: Text(
                                 co.hasDirectData
-                                    ? co.directAttainment.toStringAsFixed(2)
+                                    ? co.directAttainment.fixed2
                                     : 'No data',
                                 style: const TextStyle(
                                     fontWeight: FontWeight.bold,
@@ -4284,7 +4361,7 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
                           DataCell(Text('${x.agree2}')),
                           DataCell(Text('${x.neutral1}')),
                           DataCell(Text('$tot')),
-                          DataCell(Text(sc == null ? '–' : sc.toStringAsFixed(2), style: const TextStyle(fontWeight: FontWeight.bold))),
+                          DataCell(Text(sc == null ? '–' : sc.fixed2, style: const TextStyle(fontWeight: FontWeight.bold))),
                         ]);
                       }).toList(),
                     ),
@@ -4320,7 +4397,7 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
                           avatar: const Icon(Icons.lock_outline,
                               size: 14, color: AppColors.primary),
                           label: Text(
-                              'Target: ${_repository.config.targetBenchmark.toStringAsFixed(2)} / 3.00'),
+                              'Target: ${_repository.config.targetBenchmark.fixed2} / 3.00'),
                           backgroundColor: AppColors.primarySoft,
                           onPressed: _showAttainmentConfigDialog,
                         ),
@@ -4380,17 +4457,17 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
                               style: const TextStyle(
                                   fontWeight: FontWeight.bold, fontSize: 13))),
                           DataCell(
-                              Text(co.directAttainment.toStringAsFixed(2))),
+                              Text(co.directAttainment.fixed2)),
                           DataCell(Text(co.surveyCollected
-                              ? co.indirectAttainment.toStringAsFixed(2)
+                              ? co.indirectAttainment.fixed2
                               : 'not collected')),
-                          DataCell(Text(co.finalAttainment.toStringAsFixed(2),
+                          DataCell(Text(co.finalAttainment.fixed2,
                               style: const TextStyle(
                                   fontWeight: FontWeight.bold,
                                   fontSize: 13.5,
                                   color: AppColors.primary))),
                           DataCell(Text(_repository.config.targetBenchmark
-                              .toStringAsFixed(2))),
+                              .fixed2)),
                           DataCell(
                             Container(
                               padding: const EdgeInsets.symmetric(
@@ -4433,7 +4510,7 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
                           style: TextStyle(
                               fontWeight: FontWeight.bold, fontSize: 14)),
                       Text(
-                        '${report.overallCourseAttainment.toStringAsFixed(2)}  ',
+                        '${report.overallCourseAttainment.fixed2}  ',
                         style: TextStyle(
                           fontWeight: FontWeight.bold,
                           fontSize: 16,
@@ -4478,7 +4555,7 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
                           style: TextStyle(
                               fontWeight: FontWeight.bold, fontSize: 14)),
                       Text(
-                        _repository.config.targetBenchmark.toStringAsFixed(2),
+                        _repository.config.targetBenchmark.fixed2,
                         style: const TextStyle(
                             fontWeight: FontWeight.bold,
                             fontSize: 15,
@@ -4589,7 +4666,7 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
                           final val = po.poAttainment;
                           return DataCell(
                             Text(
-                              val != null ? val.toStringAsFixed(2) : '',
+                              val != null ? val.fixed2 : '',
                               style: TextStyle(
                                 fontWeight: FontWeight.bold,
                                 fontSize: 13,
@@ -4642,7 +4719,7 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
                   child: ActionChip(
                     avatar: const Icon(Icons.edit_rounded,
                         size: 14, color: AppColors.primary),
-                    label: Text('Target: ${target.toStringAsFixed(2)}'),
+                    label: Text('Target: ${target.fixed2}'),
                     backgroundColor: AppColors.primarySoft,
                     onPressed: _showAttainmentConfigDialog,
                   ),
@@ -4757,7 +4834,7 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
                                       borderRadius: BorderRadius.circular(4),
                                     ),
                                     child: Text(
-                                      'Target ${target.toStringAsFixed(2)}',
+                                      'Target ${target.fixed2}',
                                       style: const TextStyle(
                                           color: Colors.white,
                                           fontSize: 9.5,
@@ -4775,17 +4852,15 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
                               right: 0,
                               child: Row(
                                 crossAxisAlignment: CrossAxisAlignment.end,
-                                children: report.coAttainments.map((co) {
+                                children: report.coAttainments.asMap().entries.map((entry) {
+                                  final co = entry.value;
                                   final val = co.finalAttainment;
                                   final valRatio =
                                       (val / maxVal).clamp(0.0, 1.0);
                                   final barH = (valRatio * usableBarH)
                                       .clamp(4.0, usableBarH);
-                                  final barColor = val >= target
-                                      ? const Color(0xFF2563EB)
-                                      : (val >= 2.0
-                                          ? const Color(0xFFD97706)
-                                          : const Color(0xFFDC2626));
+                                  // every CO has its own colour (same as the legend and the printed report)
+                                  final barColor = Color(coChartColors[entry.key % coChartColors.length]);
                                   final barW = (constraints.maxWidth / 8)
                                       .clamp(16.0, 44.0);
 
@@ -4805,7 +4880,7 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
                                                   BorderRadius.circular(4),
                                             ),
                                             child: Text(
-                                              val.toStringAsFixed(2),
+                                              val >= target ? '${val.fixed2} ✓' : val.fixed2,
                                               style: const TextStyle(
                                                   color: Colors.white,
                                                   fontWeight: FontWeight.bold,
@@ -4869,6 +4944,33 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
                   ),
                 ],
               ),
+            ),
+            const SizedBox(height: 14),
+            // Legend: which colour is which CO (+ ✓ = target reached)
+            Wrap(
+              spacing: 14,
+              runSpacing: 6,
+              children: [
+                for (int i = 0; i < report.coAttainments.length; i++)
+                  Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Container(
+                        width: 12,
+                        height: 12,
+                        decoration: BoxDecoration(
+                          color: Color(coChartColors[i % coChartColors.length]),
+                          borderRadius: BorderRadius.circular(3),
+                        ),
+                      ),
+                      const SizedBox(width: 5),
+                      Text(report.coAttainments[i].coId,
+                          style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600)),
+                    ],
+                  ),
+                const Text('✓ = target reached',
+                    style: TextStyle(fontSize: 11.5, color: AppColors.textSecondary)),
+              ],
             ),
           ],
         ),
@@ -5188,7 +5290,7 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
                         _buildFormulaCard(
                           title: '5. Direct Attainment per CO',
                           formula:
-                              '• Direct Attainment(CO) = Weighted average of the levels of the exams that tested the CO (weights are set in Exam weights; equal by default)\n• An exam with no marks entered is skipped, not counted as Level 0',
+                              '• Direct Attainment(CO) = Average of the levels of all conducted exams that tested the CO\n• An exam with no marks entered is skipped, not counted as Level 0',
                           description:
                               'Aggregates all direct in-semester and end-semester assessments that tested that specific CO.',
                           color: const Color(0xFF0891B2),
@@ -5388,10 +5490,6 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
   Widget _buildSetupGate() {
     if (_sc == null) _initSetupForm();
     final names = CopoRepository.examNames;
-    double wsum = 0;
-    for (final e in names) {
-      if (_sOn[e] == true) wsum += _sNum('w_$e') ?? 0;
-    }
     final l3 = _sNum('l3'), l2 = _sNum('l2'), l1 = _sNum('l1');
     final pass = _sNum('pass');
     String rng(double? a, double? b) =>
@@ -5401,6 +5499,8 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
     return Scaffold(
       backgroundColor: AppColors.background,
       appBar: AppBar(
+        // Shown as a tab inside the main shell (a Scaffold already exists above) -> the shell header covers the status bar.
+        primary: Scaffold.maybeOf(context) == null,
         backgroundColor: AppColors.primary,
         foregroundColor: Colors.white,
         leading: IconButton(
@@ -5438,8 +5538,8 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
                     style: TextStyle(fontSize: 12.5, height: 1.35),
                   ),
                 ),
-                _setupCard('1', 'Exams conducted and their weight',
-                    'Switch off an exam that was not conducted. The weights of the conducted exams must add up to 100%.',
+                _setupCard('1', 'Exams conducted',
+                    'Switch off an exam that was not conducted. Direct attainment of a CO is the plain average of the levels of all conducted exams that tested it.',
                     Column(children: [
                       for (final e in names)
                         Padding(
@@ -5467,21 +5567,8 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
                                 ],
                               ),
                             ),
-                            _setupField('w_$e', 'Weight',
-                                width: 120, enabled: _sOn[e] == true),
                           ]),
                         ),
-                      Align(
-                        alignment: Alignment.centerRight,
-                        child: Text(
-                          'Total: ${_fmtNum(wsum)}% (must be 100%)',
-                          style: TextStyle(
-                              fontWeight: FontWeight.bold,
-                              color: (wsum - 100).abs() < 0.01
-                                  ? AppColors.success
-                                  : AppColors.error),
-                        ),
-                      ),
                     ])),
                 _setupCard('2', 'Pass mark (applies to ISE, MSE and ESE)',
                     'A student is counted as "passed" in a question or exam when marks are at least this % of the maximum marks.',
@@ -5576,7 +5663,10 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
 
   Future<void> _confirmSetup() async {
     final names = CopoRepository.examNames;
-    final weights = {for (final e in names) e: _sNum('w_$e')};
+    final nOn = names.where((e) => _sOn[e] == true).length;
+    final weights = <String, double?>{
+      for (final e in names) e: _sOn[e] == true && nOn > 0 ? 100.0 / nOn : 0.0,
+    };
     final msg = CopoRepository.validateSetup(
       conducted: _sOn,
       weights: weights,
@@ -5674,7 +5764,7 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
                 row('Pass mark', '≥ ${_fmtNum(cfg.passingThresholdPercent)}% of maximum marks'),
                 row('Levels (% of students)', _bandSummary()),
                 row('Direct / Indirect', '${_fmtNum(cfg.directWeightPercent)}% / ${_fmtNum(cfg.indirectWeightPercent)}%'),
-                row('Target', '${cfg.targetBenchmark.toStringAsFixed(2)} / 3'),
+                row('Target', '${cfg.targetBenchmark.fixed2} / 3'),
               ],
             ),
           ),
@@ -5747,7 +5837,7 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
       _cellErrors.remove(key);
       item.marks = n;
     }
-    _recalculate();
+    _recalculateSoon();
   }
 
   StudentQuestionScore _scoreFor(QuestionWiseExamData exam, String roll) {
@@ -5775,7 +5865,7 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
       _cellErrors.remove(key);
       sc.scores[q.questionId] = n;
     }
-    _recalculate();
+    _recalculateSoon();
   }
 
   Widget _buildMaxMarksField(IseExamData exam) {
@@ -5905,8 +5995,14 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
                                         fontWeight: FontWeight.bold))),
                         ]),
                       ),
-                      for (final st in roster)
-                        Padding(
+                      // Lazy rows: only the students visible on screen are built.
+                      SizedBox(
+                        height: (roster.length * 58.0).clamp(160.0, 520.0),
+                        child: ListView.builder(
+                          itemCount: roster.length,
+                          itemBuilder: (context, rowIdx) {
+                        final st = roster[rowIdx];
+                        return Padding(
                           padding: const EdgeInsets.symmetric(vertical: 3),
                           child: Row(
                             crossAxisAlignment: CrossAxisAlignment.start,
@@ -5961,7 +6057,10 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
                                 ),
                             ],
                           ),
+                        );
+                          },
                         ),
+                      ),
                     ],
                   ),
                 ),
@@ -5973,8 +6072,17 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
   }
 
   Future<void> _downloadExcelReport() async {
+    _flushRecalc();
+    final current = _cachedReport;
+    Map<String, String>? header;
+    if (current != null) {
+      final edited = await _confirmReportDetails(current);
+      if (edited == null || !mounted) return;
+      _repository.scheduleSave();
+      header = edited.toEditableMap();
+    }
     _toast('Preparing the Excel report…');
-    final (bytes, error) = await _repository.exportExcelBytes();
+    final (bytes, error) = await _repository.exportExcelBytes(header);
     if (!mounted) return;
     if (bytes == null) {
       _toast(error ?? 'Could not create the Excel report.', error: true);
@@ -5987,11 +6095,194 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
     _toast('Excel report downloaded (tables and charts).');
   }
 
-  void _exportPdfReport(CopoAttainmentReport report) {
+  /// Report details that must be known before a report is made.
+  static const List<String> _requiredDetailKeys = [
+    'collegeName', 'department', 'facultyName', 'academicYear', 'semester'
+  ];
+
+  /// Value from (1) what the faculty confirmed / edited, (2) the uploaded sheets,
+  /// (3) what the app reliably knows. Empty = not known.
+  String _knownDetail(String key) {
+    String v(String? x) => (x ?? '').trim();
+    final saved = v(_repository.reportDetails[key]);
+    if (saved.isNotEmpty) return saved;
+    final fromSheet = v(_repository.sheetDetails[key]);
+    if (fromSheet.isNotEmpty) return fromSheet;
+    switch (key) {
+      case 'collegeName':
+        return InstitutionInfo.collegeName == 'ENOSIS' ? '' : InstitutionInfo.collegeName;
+      case 'department':
+        final d = _departmentLine.trim();
+        return d.isEmpty ? '' : (d.toLowerCase().startsWith('department') ? d : 'Department of $d');
+      case 'facultyName':
+        return v(_repository.master.facultyInCharge).isNotEmpty
+            ? v(_repository.master.facultyInCharge)
+            : v(AuthSession.fullName);
+      case 'semester':
+        return v(_selectedCourse.semester);
+      case 'className':
+        return v(_selectedCourse.year);
+      case 'instructorName':
+        return _knownDetail('facultyName');
+    }
+    return '';
+  }
+
+  List<String> _missingDetailKeys() =>
+      [for (final k in _requiredDetailKeys) if (_knownDetail(k).isEmpty) k];
+
+  /// Builds the report header: confirmed edits > details found in the sheets > app defaults.
+  ReportHeader _buildReportHeader(CopoAttainmentReport report) {
+    final h = ReportHeader(
+      logoText: _knownDetail('logoText'),
+      collegeName: _knownDetail('collegeName'),
+      department: _knownDetail('department'),
+      tagline: _knownDetail('tagline'),
+      className: _knownDetail('className'),
+      // the academic year of the course record is only a guess until it is confirmed or found in a sheet
+      academicYear: _knownDetail('academicYear').isNotEmpty
+          ? _knownDetail('academicYear')
+          : _repository.master.academicYear,
+      semester: _knownDetail('semester'),
+      facultyName: _knownDetail('facultyName'),
+      instructorName: _knownDetail('instructorName'),
+      expert1: _knownDetail('expert1'),
+      expert2: _knownDetail('expert2'),
+      hodName: _knownDetail('hodName'),
+    );
+    final m = _repository;
+    h.ise1Cos = m.ise1.mappedCos.join(', ');
+    h.ise2Cos = m.ise2.mappedCos.join(', ');
+    h.ise1Max = m.ise1.maxMarks;
+    h.ise2Max = m.ise2.maxMarks;
+    h.conducted = Map<String, bool>.from(m.examConducted);
+    h.examWeights = Map<String, double>.from(m.examWeights);
+    return h;
+  }
+
+  /// The report preview dialog: shows every detail, marks what is still missing and lets the
+  /// faculty enter or confirm it. Returns null when cancelled.
+  Future<ReportHeader?> _showReportDetailsDialog(ReportHeader header, {List<String> missing = const []}) {
+    // key -> [label, value, required?]
+    final fields = <String, List<Object>>{
+      'collegeName': ['College name', header.collegeName, true],
+      'department': ['Department', header.department, true],
+      'tagline': ['Approval / affiliation line (optional)', header.tagline, false],
+      'className': ['Class (e.g. T.Y. CSE)', header.className, false],
+      'academicYear': ['Academic year', header.academicYear, true],
+      'semester': ['Semester', header.semester, true],
+      'facultyName': ['Faculty name', header.facultyName, true],
+      'instructorName': ['Course instructor name', header.instructorName, false],
+      'expert1': ['Course expert 1 (optional)', header.expert1, false],
+      'expert2': ['Course expert 2 (optional)', header.expert2, false],
+      'hodName': ['HOD name', header.hodName, false],
+      'logoText': ['Logo text (optional)', header.logoText, false],
+    };
+    final controllers = {
+      for (final e in fields.entries) e.key: TextEditingController(text: e.value[1] as String),
+    };
+    String? error;
+    return showDialog<ReportHeader>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDlg) => AlertDialog(
+          title: const Text('Report details'),
+          content: SizedBox(
+            width: 480,
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    missing.isEmpty
+                        ? 'Check the details printed on the report. Details found in your uploaded sheets are already filled in.'
+                        : 'Some details were not found in your sheets. Please enter them (marked *) so the report is complete.',
+                    style: const TextStyle(fontSize: 12.5),
+                  ),
+                  const SizedBox(height: 12),
+                  for (final e in fields.entries)
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 10),
+                      child: TextField(
+                        controller: controllers[e.key],
+                        onChanged: (_) {
+                          if (error != null) setDlg(() => error = null);
+                        },
+                        decoration: InputDecoration(
+                          labelText: (e.value[2] as bool) ? '${e.value[0]} *' : e.value[0] as String,
+                          border: const OutlineInputBorder(),
+                          isDense: true,
+                          errorText: (error != null &&
+                                  (e.value[2] as bool) &&
+                                  controllers[e.key]!.text.trim().isEmpty)
+                              ? 'Required'
+                              : null,
+                        ),
+                      ),
+                    ),
+                  if (error != null)
+                    Text(error!, style: const TextStyle(color: AppColors.error, fontSize: 12)),
+                ],
+              ),
+            ),
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
+            ElevatedButton(
+              onPressed: () {
+                final emptyRequired = [
+                  for (final e in fields.entries)
+                    if ((e.value[2] as bool) && controllers[e.key]!.text.trim().isEmpty) e.key
+                ];
+                if (emptyRequired.isNotEmpty) {
+                  setDlg(() => error = 'Please fill the fields marked *.');
+                  return;
+                }
+                header.applyEditableMap({
+                  for (final e in controllers.entries) e.key: e.value.text.trim(),
+                });
+                Navigator.pop(ctx, header);
+              },
+              child: const Text('Save & continue'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  /// Used by "Print / PDF" and "Download Excel": opens the dialog only when something is missing.
+  Future<ReportHeader?> _confirmReportDetails(CopoAttainmentReport report) async {
+    final header = _buildReportHeader(report);
+    final missing = _missingDetailKeys();
+    if (missing.isEmpty) return header;
+    final edited = await _showReportDetailsDialog(header, missing: missing);
+    if (edited != null) _repository.reportDetails = {..._repository.reportDetails, ...edited.toEditableMap()};
+    return edited;
+  }
+
+  /// The "Edit report details" button: always opens the dialog.
+  Future<void> _editReportDetails(CopoAttainmentReport report) async {
+    final edited = await _showReportDetailsDialog(_buildReportHeader(report));
+    if (edited == null || !mounted) return;
+    setState(() => _repository.reportDetails = {..._repository.reportDetails, ...edited.toEditableMap()});
+    _repository.scheduleSave();
+    _toast('Report details saved.');
+  }
+
+  Future<void> _exportPdfReport(CopoAttainmentReport staleReport) async {
+    _flushRecalc();
+    final report = _cachedReport ?? staleReport;
+    final edited = await _confirmReportDetails(report);
+    if (edited == null || !mounted) return;
+    _repository.scheduleSave();
     CopoPdfService.generateAndOpenReportPdf(
       report: report,
       config: _repository.config,
       course: _selectedCourse,
+      header: edited,
     );
     ScaffoldMessenger.of(context).showSnackBar(
       const SnackBar(

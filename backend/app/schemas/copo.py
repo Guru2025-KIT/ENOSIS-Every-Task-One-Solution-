@@ -104,6 +104,7 @@ class CopoCalculationRequest(BaseModel):
     mse: QuestionWiseExamData
     ese: QuestionWiseExamData
     survey: ExitSurveyData
+    report_header: Dict[str, str] = {}   # college / department / faculty text for report headers
 
 # ─── OUTPUT MODELS ────────────────────────────────────────────────────────────
 

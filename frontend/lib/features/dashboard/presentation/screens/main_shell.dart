@@ -246,7 +246,9 @@ class _MainShellState extends State<MainShell> {
       return Scaffold(
         backgroundColor: AppColors.background,
         appBar: PreferredSize(
-          preferredSize: const Size.fromHeight(104),
+          // + the status-bar inset: the header content sits inside a SafeArea, so without it the
+          // bottom of the header (the module pills) spills over the page below.
+          preferredSize: Size.fromHeight(104 + MediaQuery.of(context).padding.top),
           child: Material(
             color: AppColors.primary,
             elevation: 2,
@@ -527,7 +529,7 @@ class _MainShellState extends State<MainShell> {
     return Scaffold(
       backgroundColor: AppColors.background,
       appBar: PreferredSize(
-        preferredSize: const Size.fromHeight(64),
+        preferredSize: Size.fromHeight(64 + MediaQuery.of(context).padding.top),
         child: Material(
           color: AppColors.primary,
           elevation: 2,

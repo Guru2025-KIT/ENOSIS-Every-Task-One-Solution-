@@ -2,7 +2,7 @@ import uuid
 from fastapi import APIRouter, UploadFile, File, Form, HTTPException, Response, Depends
 from pydantic import BaseModel, Field
 from typing import Dict, Any, List, Optional
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, defer
 
 from app.api.deps import get_current_user, get_optional_current_user
 from app.models.copo import CopoCustomCourse, CopoCourseRecord
@@ -242,7 +242,8 @@ def _record_dict(r: CopoCourseRecord, with_payload: bool) -> Dict[str, Any]:
 @router.get("/records")
 def list_records(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
     """Everything this faculty member has saved, with how complete each course is."""
-    rows = db.query(CopoCourseRecord).filter(CopoCourseRecord.faculty_id == current_user.id) \
+    # the (large) saved marks are not needed for the progress list -> do not load them
+    rows = db.query(CopoCourseRecord).options(defer(CopoCourseRecord.payload)).filter(CopoCourseRecord.faculty_id == current_user.id) \
         .order_by(CopoCourseRecord.updated_at.desc()).all()
     return {"records": [_record_dict(r, False) for r in rows]}
 
@@ -578,11 +579,9 @@ def export_nba_audit_excel(req: CopoCalculationRequest):
             for idx, s in enumerate(req.ise1.scores, start=1):
                 roster.append(StudentRecord(sr_no=idx, roll_no=s.roll_no, name=f"Student {s.roll_no}", prn=f"PRN{s.roll_no}"))
 
+        from app.services.copo_excel_report import build_copo_workbook
         calc_report = CopoCalculator.calculate_report(req)
-        nba_report, direct_exams, survey_counts = NbaCopoPipeline.build_from_calculator(req, calc_report, roster)
-        excel_bytes = NbaCopoPipeline.export_report_to_excel(
-            report=nba_report, roster=roster, direct_exams=direct_exams, survey_counts=survey_counts,
-        )
+        excel_bytes = build_copo_workbook(req, calc_report, roster, req.report_header)
 
         safe_sem = req.master.semester.replace(" ", "_")
         filename = f"NBA_Attainment_{req.master.course_code}_{safe_sem}.xlsx"

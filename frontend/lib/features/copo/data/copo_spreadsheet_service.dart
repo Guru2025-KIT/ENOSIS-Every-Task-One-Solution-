@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart';
 import 'package:universal_html/html.dart' as html;
 import 'package:excel/excel.dart';
 import 'package:file_picker/file_picker.dart';
+import 'package:url_launcher/url_launcher.dart';
 import 'copo_repository.dart';
 
 class ParsedStudentRow {
@@ -24,11 +25,27 @@ class ParsedStudentRow {
   });
 }
 
+/// What the marks sheet says about one question column (taken from its heading or from
+/// "Max Marks" / "CO" rows under the heading). Null = the sheet does not say.
+class QuestionSheetInfo {
+  final String? coTag; // e.g. "CO2"
+  final double? maxMarks;
+  const QuestionSheetInfo({this.coTag, this.maxMarks});
+}
+
 class ParsedSpreadsheetResult {
   final String fileName;
   final int totalRows;
   final List<ParsedStudentRow> rows;
   final List<String> detectedQuestions;
+
+  /// CO / maximum marks of each question column, when the sheet states them.
+  final Map<String, QuestionSheetInfo> questionInfo;
+
+  /// College / department / faculty / year ... found in the lines above the table (may be empty).
+  /// Keys: collegeName, department, facultyName, instructorName, hodName, expert1, expert2,
+  /// academicYear, semester, className.
+  final Map<String, String> details;
 
   /// Problems that make the file unusable. When not empty the data must NOT be applied.
   final List<String> errors;
@@ -42,6 +59,8 @@ class ParsedSpreadsheetResult {
     required this.totalRows,
     required this.rows,
     required this.detectedQuestions,
+    this.questionInfo = const {},
+    this.details = const {},
     this.errors = const [],
     this.invalidCells = const [],
     this.hasMarkColumn = false,
@@ -68,6 +87,117 @@ class CopoSpreadsheetService {
     } catch (e) {
       return _failed('(no file)', 'The file could not be opened: $e');
     }
+  }
+
+  /// Understands question headings such as `Q1`, `Q.2`, `Q3 (CO2 | Max 8)`, `Q4 [CO1] /10`,
+  /// `Q5 - CO3 - 6 marks`. Returns (questionId, what the heading says) or null if it is not a question.
+  static (String, QuestionSheetInfo)? _questionHeading(String raw) {
+    final m = RegExp(r'^q\.?\s*([0-9]+[a-z]?)\b(.*)$', caseSensitive: false).firstMatch(raw.trim());
+    String id;
+    String rest;
+    if (m != null) {
+      id = 'Q${m.group(1)!.toUpperCase()}';
+      rest = m.group(2) ?? '';
+    } else {
+      final old = RegExp(r'^(q[\w.\-]*)\s*(\(.*\))?$', caseSensitive: false).firstMatch(raw.trim());
+      if (old == null) return null;
+      id = old.group(1)!;
+      rest = old.group(2) ?? '';
+    }
+    String? co;
+    final cm = RegExp(r'CO\s*[-_]?\s*(\d+)', caseSensitive: false).firstMatch(rest);
+    if (cm != null) co = 'CO${cm.group(1)}';
+    final noCo = rest.replaceAll(RegExp(r'CO\s*[-_]?\s*\d+', caseSensitive: false), ' ');
+    double? max;
+    for (final pat in [
+      r'max(?:imum)?(?:\s*marks?)?\s*[:=\-]?\s*(\d+(?:\.\d+)?)',
+      r'out\s*of\s*(\d+(?:\.\d+)?)',
+      r'/\s*(\d+(?:\.\d+)?)',
+      r'(\d+(?:\.\d+)?)\s*marks?',
+      r'\(\s*(\d+(?:\.\d+)?)\s*\)',
+      r'[|,\-]\s*(\d+(?:\.\d+)?)\s*[\)\]]?\s*$',
+    ]) {
+      final mm = RegExp(pat, caseSensitive: false).firstMatch(noCo);
+      if (mm != null) {
+        final v = double.tryParse(mm.group(1)!);
+        if (v != null && v > 0) {
+          max = v;
+          break;
+        }
+      }
+    }
+    return (id, QuestionSheetInfo(coTag: co, maxMarks: max));
+  }
+
+  /// Reads report details (college, department, faculty, HOD, year, semester ...) from the lines
+  /// that sit above the table heading of a marks / roll-call sheet. Anything not found is simply
+  /// left out, so the faculty is asked for it later.
+  static Map<String, String> extractDetails(List<List<String>> rows, int headerIdx) {
+    final out = <String, String>{};
+    final limit = headerIdx < 0 ? 0 : (headerIdx > 25 ? 25 : headerIdx);
+
+    String clean(String v) => v.replaceAll(RegExp(r'^[\s:\-–|]+|[\s:\-–|]+$'), '').trim();
+
+    void put(String key, String value) {
+      final v = clean(value);
+      if (v.isEmpty || out.containsKey(key)) return;
+      out[key] = v;
+    }
+
+    // Value of "Label : value" or of the next filled cell after the label.
+    String valueOf(List<String> cells, int i) {
+      final t = cells[i];
+      final colon = t.indexOf(':');
+      if (colon != -1 && colon < t.length - 1) return t.substring(colon + 1);
+      for (int j = i + 1; j < cells.length; j++) {
+        if (cells[j].trim().isNotEmpty) return cells[j];
+      }
+      return '';
+    }
+
+    for (int r = 0; r < limit; r++) {
+      final cells = rows[r].map((c) => c.trim()).where((c) => c.isNotEmpty).toList();
+      for (int i = 0; i < cells.length; i++) {
+        final t = cells[i];
+        final low = t.toLowerCase();
+        if (RegExp(r'^(department|dept)\b').hasMatch(low)) {
+          put('department', t.contains(':') ? t.substring(t.indexOf(':') + 1) : t);
+        } else if (RegExp(r'^course\s+expert\s*[-_]?\s*(1|i)\b').hasMatch(low)) {
+          put('expert1', valueOf(cells, i));
+        } else if (RegExp(r'^course\s+expert\s*[-_]?\s*(2|ii)\b').hasMatch(low)) {
+          put('expert2', valueOf(cells, i));
+        } else if (RegExp(r'\bhod\b|head of (the )?department').hasMatch(low) && low.length < 60) {
+          put('hodName', valueOf(cells, i));
+        } else if (RegExp(r'instructor').hasMatch(low) && low.length < 60) {
+          put('instructorName', valueOf(cells, i));
+        } else if (RegExp(r'faculty|teacher|in-?charge').hasMatch(low) && low.length < 60) {
+          put('facultyName', valueOf(cells, i));
+        } else if (RegExp(r'^(academic\s*year|a\.?\s?y\.?)\b').hasMatch(low)) {
+          put('academicYear', valueOf(cells, i));
+        } else if (RegExp(r'^sem(ester)?\b').hasMatch(low) && low.length < 30) {
+          final v = t.contains(':') ? t.substring(t.indexOf(':') + 1) : t;
+          // a bare label ("Semester") says nothing; the number is picked up below or in the next cell
+          if (!RegExp(r'^sem(ester)?\s*[:\-]?$', caseSensitive: false).hasMatch(v.trim())) {
+            put('semester', v);
+          } else if (i + 1 < cells.length) {
+            put('semester', cells[i + 1]);
+          }
+        } else if (RegExp(r'^class\b').hasMatch(low)) {
+          put('className', valueOf(cells, i));
+        } else if (!out.containsKey('collegeName') &&
+            RegExp(r'college|institute|institution|university|polytechnic|school of').hasMatch(low) &&
+            !low.contains(':') &&
+            t.length >= 8) {
+          put('collegeName', t);
+        }
+        // Year / semester written inside another line, e.g. "Course Attainment 2024-25 (Sem-V)".
+        final y = RegExp(r'(20\d\d)\s*[-–/]\s*(20)?(\d{2})\b').firstMatch(t);
+        if (y != null) put('academicYear', y.group(0)!);
+        final sm = RegExp(r'\bsem(?:ester)?[\s.\-:]*([ivx]+|\d+)\b', caseSensitive: false).firstMatch(t);
+        if (sm != null) put('semester', 'Semester ${sm.group(1)!.toUpperCase()}');
+      }
+    }
+    return out;
   }
 
   static ParsedSpreadsheetResult _failed(String name, String message) =>
@@ -124,10 +254,13 @@ class CopoSpreadsheetService {
     int headerIdx = -1;
     int rollCol = -1, nameCol = -1, prnCol = -1, markCol = -1;
     final Map<String, int> questionCols = {};
+    final Map<String, QuestionSheetInfo> qInfo = {};
+    final helperRows = <int>{};
 
     for (int i = 0; i < rawRows.length && i < 8; i++) {
       int roll = -1, nm = -1, prn = -1, mk = -1;
       final qc = <String, int>{};
+      final qi = <String, QuestionSheetInfo>{};
       for (int c = 0; c < rawRows[i].length; c++) {
         final raw = rawRows[i][c].trim();
         final val = raw.toLowerCase();
@@ -138,8 +271,10 @@ class CopoSpreadsheetService {
           prn = c;
         } else if (val.contains('name') || val.contains('student')) {
           nm = c;
-        } else if (RegExp(r'^q\s*\d+[a-z]?(\s*\(.*\))?$').hasMatch(val)) {
-          qc[raw.contains('(') ? raw.split('(')[0].trim() : raw] = c;
+        } else if (_questionHeading(raw) != null) {
+          final h = _questionHeading(raw)!;
+          qc[h.$1] = c;
+          qi[h.$1] = h.$2;
         } else if (val.contains('mark') || val.contains('total') || val.contains('score')) {
           mk = c;
         }
@@ -151,6 +286,7 @@ class CopoSpreadsheetService {
         prnCol = prn;
         markCol = mk;
         questionCols.addAll(qc);
+        qInfo.addAll(qi);
         break;
       }
     }
@@ -158,6 +294,29 @@ class CopoSpreadsheetService {
     if (headerIdx == -1) {
       return _failed(fileName,
           'Wrong file format: no "Roll No" column was found in the first rows. Please download the template from this page and keep its column headings.');
+    }
+
+    // Optional rows right under the heading, e.g. "Max Marks | 8 | 8 | 10" and "CO | CO1 | CO2 | CO3".
+    for (int r = headerIdx + 1; r < rawRows.length && r <= headerIdx + 4; r++) {
+      final row = rawRows[r];
+      final label = row.firstWhere((c) => c.trim().isNotEmpty, orElse: () => '').trim().toLowerCase();
+      final isMax = RegExp(r'^(max(imum)?(\s*marks?)?|out of|full marks)').hasMatch(label);
+      final isCo = RegExp(r'^(co(\s*(mapping|tag|mapped))?|course outcome)$').hasMatch(label);
+      if (!isMax && !isCo) continue;
+      helperRows.add(r);
+      for (final e in questionCols.entries) {
+        if (e.value >= row.length) continue;
+        final cell = row[e.value].trim();
+        if (cell.isEmpty) continue;
+        final old = qInfo[e.key];
+        if (isMax) {
+          final v = double.tryParse(cell);
+          if (v != null && v > 0) qInfo[e.key] = QuestionSheetInfo(coTag: old?.coTag, maxMarks: v);
+        } else {
+          final m = RegExp(r'(\d+)').firstMatch(cell);
+          if (m != null) qInfo[e.key] = QuestionSheetInfo(coTag: 'CO${m.group(1)}', maxMarks: old?.maxMarks);
+        }
+      }
     }
 
     final rows = <ParsedStudentRow>[];
@@ -178,6 +337,7 @@ class CopoSpreadsheetService {
 
     for (int r = headerIdx + 1; r < rawRows.length; r++) {
       final row = rawRows[r];
+      if (helperRows.contains(r)) continue;
       if (row.every((c) => c.isEmpty)) continue;
       if (rollCol >= row.length) continue;
       final roll = row[rollCol].trim();
@@ -219,6 +379,8 @@ class CopoSpreadsheetService {
       totalRows: rows.length,
       rows: rows,
       detectedQuestions: questionCols.keys.toList(),
+      questionInfo: qInfo,
+      details: extractDetails(rawRows, headerIdx),
       errors: errors,
       invalidCells: bad,
       hasMarkColumn: markCol != -1,
@@ -256,19 +418,13 @@ class CopoSpreadsheetService {
     return out;
   }
 
+  /// The marks sheet decides which questions exist (the screen creates / updates them from the
+  /// sheet before this check), so only real problems are reported here.
   static List<String> checkQuestionMarks(ParsedSpreadsheetResult r,
       List<QuestionConfig> questions, List<StudentRosterItem> roster, String exam) {
     final out = <String>[...r.errors];
-    final want = questions.map((q) => q.questionId).toList();
-    final missing = want.where((q) => !r.detectedQuestions.contains(q)).toList();
     if (r.rows.isNotEmpty && r.detectedQuestions.isEmpty) {
       out.add('Wrong file format: no question columns (Q1, Q2 …) were found. $exam needs one column per question.');
-    } else if (missing.isNotEmpty) {
-      out.add('Question column(s) missing: ${missing.join(', ')}. The sheet must have exactly the questions set for $exam (${want.join(', ')}).');
-    }
-    final extra = r.detectedQuestions.where((q) => !want.contains(q)).toList();
-    if (extra.isNotEmpty) {
-      out.add('The file has question(s) that are not set up for $exam: ${extra.join(', ')}. Add them in "Add question" first.');
     }
     out.addAll(_limited(r.invalidCells));
     final known = {for (final s in roster) s.rollNo.trim().toLowerCase()};
@@ -304,10 +460,16 @@ class CopoSpreadsheetService {
       final bytes = utf8.encode(content);
       final blob = html.Blob([bytes], 'text/csv');
       final url = html.Url.createObjectUrlFromBlob(blob);
-      final anchor = html.AnchorElement(href: url)
+      html.AnchorElement(href: url)
         ..setAttribute('download', filename)
         ..click();
       html.Url.revokeObjectUrl(url);
+    } else {
+      // Android / desktop: hand the file to the system as a data link.
+      launchUrl(
+        Uri.dataFromString(content, mimeType: 'text/csv', encoding: utf8),
+        mode: LaunchMode.externalApplication,
+      ).catchError((_) => false);
     }
   }
 
@@ -352,7 +514,12 @@ class CopoSpreadsheetService {
     final qs = questions.isNotEmpty
         ? questions
         : [QuestionConfig(questionId: 'Q1', coTag: '', maxMarks: 10)];
-    final qHeaders = qs.map((q) => q.questionId).join(',');
+    String fmt(double v) => v % 1 == 0 ? v.toStringAsFixed(0) : v.toString();
+    // "Q1 (CO2 | Max 8)": the bracket is information for the faculty; the upload reads only "Q1".
+    final qHeaders = qs
+        .map((q) =>
+            '${q.questionId} (${q.coTag.isEmpty ? 'CO not mapped' : q.coTag} | Max ${fmt(q.maxMarks)})')
+        .join(',');
     buffer.writeln('Sr.No,Roll No,Student Name,PRN,$qHeaders');
     for (final s in roster) {
       buffer.writeln('${s.srNo},${s.rollNo},${s.name},${s.prn ?? ''},${List.filled(qs.length, '').join(',')}');

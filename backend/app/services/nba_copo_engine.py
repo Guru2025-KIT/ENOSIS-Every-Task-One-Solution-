@@ -876,7 +876,7 @@ if __name__ == "__main__":
             sr_no=i,
             roll_no=f"CS{i:03d}",
             name=f"Student {i:02d}",
-            prn=f"2025KITCSE{i:04d}",
+            prn=f"2025CSE{i:04d}",
         )
         for i in range(1, 61)
     ]
