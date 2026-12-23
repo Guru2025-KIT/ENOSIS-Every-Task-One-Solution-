@@ -111,3 +111,13 @@ def test_no_college_specific_text_in_the_copo_module_sources():
             if re.search(r"\bKITS?\b|K\.I\.T|Kolhapur", line):
                 bad.append(f"{f.name}:{i}")
     assert not bad, bad
+
+
+def test_excel_summary_shows_maximum_marks_and_course_total():
+    qs = [QuestionConfig(question_id="Q1", co_tag="CO1", max_marks=12),
+          QuestionConfig(question_id="Q2", co_tag="CO2", max_marks=8)]
+    body = _request(qs).model_dump()
+    wb = openpyxl.load_workbook(io.BytesIO(client.post("/api/copo/export-excel", json=body).content))
+    texts = " ".join(str(c.value) for row in wb["Summary"].iter_rows() for c in row if c.value)
+    assert "Maximum marks:" in texts and "MSE /20" in texts and "ISE 1 /10" in texts
+    assert "Course total /" in texts

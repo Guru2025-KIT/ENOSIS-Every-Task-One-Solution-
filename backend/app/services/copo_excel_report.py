@@ -175,7 +175,17 @@ class _Book:
     def rules_text(self) -> str:
         c, m = self.calc, self.req.master
         on = [_exam_label(k) for k, v in c.exam_weights_used.items() if v > 0]
+        maxima = {
+            "ISE1": float(self.req.ise1.max_marks),
+            "ISE2": float(self.req.ise2.max_marks),
+            "MSE": float(sum(q.max_marks for q in self.req.mse.questions)),
+            "ESE": float(sum(q.max_marks for q in self.req.ese.questions)),
+        }
+        shown = [k for k in ("ISE1", "MSE", "ISE2", "ESE") if c.exam_weights_used.get(k, 0) > 0]
+        marks = ", ".join(f"{_exam_label(k)} /{maxima[k]:g}" for k in shown)
+        total = sum(maxima[k] for k in shown)
         return (
+            f"Maximum marks: {marks or '-'} | Course total /{total:g} | "
             f"Pass mark {m.passing_threshold_percent:g}% of max marks | Level 3: more than {m.level3_cutoff_percent:g}% of students, "
             f"Level 2: more than {m.level2_cutoff_percent:g}%, Level 1: {m.level1_cutoff_percent:g}% or more | "
             f"Direct = average of {', '.join(on) or 'no exam'} | "

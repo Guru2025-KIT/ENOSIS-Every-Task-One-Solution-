@@ -138,18 +138,40 @@ void main() {
       expect(r.ok, isFalse);
     });
 
-    test('setup validation needs weights = 100, ordered levels and direct+indirect = 100', () {
-      String? check({double w = 100, double l3 = 81, double l2 = 61, double l1 = 40, double d = 80, double i = 20}) =>
+    test('setup validation: exam marks must add up to the course total, ordered levels, direct+indirect = 100', () {
+      String? check({double total = 100, double m = 100, double l3 = 81, double l2 = 61, double l1 = 40, double d = 80, double i = 20}) =>
           CopoRepository.validateSetup(
             conducted: {'ISE1': true, 'MSE': false, 'ISE2': false, 'ESE': false},
-            weights: {'ISE1': w},
+            totalMarks: total,
+            examMarks: {'ISE1': m},
             passPct: 50, l3Min: l3, l2Min: l2, l1Min: l1,
             directPct: d, indirectPct: i, target: 2,
           );
       expect(check(), isNull);
-      expect(check(w: 90), contains('100'));
+      expect(check(total: 50, m: 50), isNull); // any course total, not only 100
+      expect(check(m: 90), contains('add up to the course total of 100'));
+      expect(check(total: 0), contains('more than 0'));
       expect(check(l2: 85), contains('Level 3 must start higher'));
       expect(check(d: 70), contains('Direct + Indirect'));
+    });
+
+    test('locking the setup applies the typed maximum marks to the exams', () {
+      final repo = CopoRepository();
+      repo.selectCourse(offlineSampleCourses.first);
+      repo.initializeEmptyData();
+      repo.lockSetup(
+        conducted: {'ISE1': true, 'MSE': true, 'ISE2': true, 'ESE': true},
+        totalMarks: 50,
+        examMarks: {'ISE1': 5, 'MSE': 15, 'ISE2': 5, 'ESE': 25},
+        passPct: 50, l3Min: 81, l2Min: 61, l1Min: 40,
+        directPct: 80, indirectPct: 20, target: 2,
+      );
+      expect(repo.courseTotalMarks, 50);
+      expect(repo.ise1.maxMarks, 5);
+      expect(repo.examMaxMarks('MSE'), 15);
+      expect(repo.examMaxMarks('ESE'), 25);
+      expect(repo.examMarksTotal, 50);
+      expect(repo.questionSumProblem('MSE'), isNull);
     });
 
     test('unmapped questions do not count towards any CO and survey is optional', () {

@@ -948,10 +948,52 @@ class CopoRepository {
 
   bool isExamConducted(String exam) => examConducted[exam] ?? true;
 
+  /// Maximum total marks of the whole course, entered by the faculty in the course setup
+  /// (0 = not asked yet, e.g. a course saved before this was introduced).
+  double courseTotalMarks = 0;
+
+  /// Maximum marks of one exam as it is used in the calculation:
+  /// ISE = its max marks, MSE / ESE = the sum of the question marks. 0 when not conducted.
+  double examMaxMarks(String exam) {
+    if (!isExamConducted(exam)) return 0;
+    switch (exam) {
+      case 'ISE1':
+        return ise1.maxMarks;
+      case 'ISE2':
+        return ise2.maxMarks;
+      case 'MSE':
+        return mse.questions.fold<double>(0, (a, q) => a + q.maxMarks);
+      case 'ESE':
+        return ese.questions.fold<double>(0, (a, q) => a + q.maxMarks);
+    }
+    return 0;
+  }
+
+  /// Total of the conducted exams' maximum marks.
+  double get examMarksTotal =>
+      examNames.fold<double>(0, (a, e) => a + examMaxMarks(e));
+
+  /// Plain-language problem when the question marks of MSE / ESE do not add up to the exam
+  /// maximum chosen in the setup (null = fine or nothing to compare).
+  String? questionSumProblem(String exam) {
+    if (!isExamConducted(exam) || (exam != 'MSE' && exam != 'ESE')) return null;
+    final target = _setupExamMax[exam] ?? 0;
+    if (target <= 0) return null;
+    final sum = examMaxMarks(exam);
+    if ((sum - target).abs() < 0.001) return null;
+    String f(double v) => v % 1 == 0 ? v.toInt().toString() : v.toStringAsFixed(1);
+    return '$exam is set to ${f(target)} marks in the course rules, but its questions add up to ${f(sum)}. '
+        'Change the question marks so they total ${f(target)}.';
+  }
+
+  /// Exam maximum marks as typed in the setup (used to check the question totals).
+  Map<String, double> _setupExamMax = {};
+
   /// Returns a plain-language problem with the setup values, or null when they are valid.
   static String? validateSetup({
     required Map<String, bool> conducted,
-    required Map<String, double?> weights,
+    required double? totalMarks,
+    required Map<String, double?> examMarks,
     required double? passPct,
     required double? l3Min,
     required double? l2Min,
@@ -962,14 +1004,17 @@ class CopoRepository {
   }) {
     final on = examNames.where((e) => conducted[e] == true).toList();
     if (on.isEmpty) return 'Switch on at least one exam that was conducted.';
+    String f(double v) => v % 1 == 0 ? v.toInt().toString() : v.toStringAsFixed(2);
+    if (totalMarks == null) return 'Enter the maximum total marks of the course.';
+    if (totalMarks <= 0) return 'The maximum total marks must be more than 0.';
     for (final e in on) {
-      final w = weights[e];
-      if (w == null) return 'Enter the weight (%) of $e.';
-      if (w <= 0) return 'The weight of $e must be more than 0.';
+      final m = examMarks[e];
+      if (m == null) return 'Enter the maximum marks of $e.';
+      if (m <= 0) return 'The maximum marks of $e must be more than 0.';
     }
-    final wsum = on.fold<double>(0, (a, e) => a + (weights[e] ?? 0));
-    if ((wsum - 100).abs() > 0.01) {
-      return 'Exam weights must add up to 100% (now ${wsum.toStringAsFixed(wsum % 1 == 0 ? 0 : 1)}%).';
+    final msum = on.fold<double>(0, (a, e) => a + (examMarks[e] ?? 0));
+    if ((msum - totalMarks).abs() > 0.001) {
+      return 'The exam marks must add up to the course total of ${f(totalMarks)} (now ${f(msum)}).';
     }
     if (passPct == null) return 'Enter the pass mark (% of maximum marks).';
     if (passPct <= 0 || passPct > 100) return 'Pass mark must be between 1 and 100.';
@@ -994,7 +1039,8 @@ class CopoRepository {
   /// Locks the rules for this course. Call [validateSetup] first.
   void lockSetup({
     required Map<String, bool> conducted,
-    required Map<String, double?> weights,
+    required double totalMarks,
+    required Map<String, double?> examMarks,
     required double passPct,
     required double l3Min,
     required double l2Min,
@@ -1004,9 +1050,15 @@ class CopoRepository {
     required double target,
   }) {
     examConducted = {for (final e in examNames) e: conducted[e] == true};
+    final nOn = examNames.where((e) => examConducted[e]!).length;
     examWeights = {
-      for (final e in examNames) e: examConducted[e]! ? (weights[e] ?? 0) : 0.0,
+      for (final e in examNames) e: examConducted[e]! && nOn > 0 ? 100.0 / nOn : 0.0,
     };
+    courseTotalMarks = totalMarks;
+    _setupExamMax = {
+      for (final e in examNames) e: examConducted[e]! ? (examMarks[e] ?? 0) : 0.0,
+    };
+    _applyExamMax();
     bandL3Min = l3Min;
     bandL2Min = l2Min;
     bandL1Min = l1Min;
@@ -1024,6 +1076,39 @@ class CopoRepository {
     scheduleSave();
   }
 
+  /// Puts the exam maxima typed in the setup into the exams. ISE: the max marks.
+  /// MSE / ESE: the questions are scaled to the new total when no marks are entered yet
+  /// (otherwise they are left alone and a warning asks the faculty to fix them).
+  void _applyExamMax() {
+    if ((_setupExamMax['ISE1'] ?? 0) > 0) ise1.maxMarks = _setupExamMax['ISE1']!;
+    if ((_setupExamMax['ISE2'] ?? 0) > 0) ise2.maxMarks = _setupExamMax['ISE2']!;
+    for (final pair in [('MSE', mse), ('ESE', ese)]) {
+      final target = _setupExamMax[pair.$1] ?? 0;
+      final exam = pair.$2;
+      final sum = exam.questions.fold<double>(0, (a, q) => a + q.maxMarks);
+      final hasMarks = exam.studentScores.any((s) => s.scores.values.any((v) => v != null));
+      if (target <= 0 || exam.questions.isEmpty || (sum - target).abs() < 0.001 || hasMarks) continue;
+      if (sum <= 0) continue;
+      var used = 0.0;
+      for (var i = 0; i < exam.questions.length; i++) {
+        final q = exam.questions[i];
+        if (i == exam.questions.length - 1) {
+          q.maxMarks = target - used;
+        } else {
+          q.maxMarks = ((q.maxMarks * target / sum) * 2).round() / 2;
+          used += q.maxMarks;
+        }
+      }
+      if (exam.questions.last.maxMarks <= 0) {
+        // rounding left nothing for the last question: spread evenly instead
+        final each = target / exam.questions.length;
+        for (final q in exam.questions) {
+          q.maxMarks = double.parse(each.toStringAsFixed(2));
+        }
+      }
+    }
+  }
+
   /// Unlocks the setup. Marks stay; the report is blocked until the setup is confirmed again.
   void resetSetup() {
     setupLocked = false;
@@ -1035,6 +1120,8 @@ class CopoRepository {
   void lockDemoSetup() {
     examConducted = {for (final e in examNames) e: true};
     examWeights = {'ISE1': 20, 'MSE': 30, 'ISE2': 20, 'ESE': 30};
+    _setupExamMax = {'ISE1': ise1.maxMarks, 'ISE2': ise2.maxMarks, 'MSE': examMaxMarks('MSE'), 'ESE': examMaxMarks('ESE')};
+    courseTotalMarks = _setupExamMax.values.fold<double>(0, (a, b) => a + b);
     bandL3Min = 81;
     bandL2Min = 61;
     bandL1Min = 40;
@@ -1157,6 +1244,8 @@ class CopoRepository {
   void initializeWithSampleData() {
     isSampleData = true;
     examWeights = {};
+    courseTotalMarks = 0;
+    _setupExamMax = {};
     weightsConfirmed = false;
     setupLocked = false;
     master = CourseMaster(
@@ -1285,6 +1374,8 @@ class CopoRepository {
   void initializeEmptyData() {
     isSampleData = false;
     examWeights = {};
+    courseTotalMarks = 0;
+    _setupExamMax = {};
     weightsConfirmed = false;
     setupLocked = false;
     examConducted = {for (final e in examNames) e: true};
@@ -1436,6 +1527,8 @@ class CopoRepository {
         'report_details': reportDetails,
         'sheet_details': sheetDetails,
         'exam_conducted': examConducted,
+        'course_total_marks': courseTotalMarks,
+        'setup_exam_max': _setupExamMax,
         'bands': {'l3_min': bandL3Min, 'l2_min': bandL2Min, 'l1_min': bandL1Min},
         'config': {
           'passing_threshold_percent': config.passingThresholdPercent,
@@ -1562,6 +1655,8 @@ class CopoRepository {
       setupLocked = j['setup_locked'] == true;
       final ec = ((j['exam_conducted'] as Map?) ?? {});
       examConducted = {for (final e in examNames) e: ec[e] != false};
+      courseTotalMarks = _d(j['course_total_marks'], 0.0);
+      _setupExamMax = ((j['setup_exam_max'] as Map?) ?? {}).map((k, v) => MapEntry('$k', _d(v, 0.0)));
       final b = (j['bands'] as Map?)?.cast<String, dynamic>();
       bandL3Min = _d(b?['l3_min']);
       bandL2Min = _d(b?['l2_min']);
@@ -1858,6 +1953,10 @@ class CopoRepository {
     }
     if (!matrix.any((row) => row.any((v) => v > 0))) {
       warnings.add('The CO-PO matrix is empty, so no PO/PSO attainment can be calculated.');
+    }
+    for (final e in const ['MSE', 'ESE']) {
+      final problem = questionSumProblem(e);
+      if (problem != null) warnings.add(problem);
     }
 
     return CopoAttainmentReport(

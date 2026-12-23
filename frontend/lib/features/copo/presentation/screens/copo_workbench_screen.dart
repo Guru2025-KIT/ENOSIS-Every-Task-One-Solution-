@@ -3578,6 +3578,8 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
           const SizedBox(height: 12),
           if (exam.questions.any((q) => q.coTag.isEmpty))
             _mapCoWarning('Map the CO for ${exam.questions.where((q) => q.coTag.isEmpty).map((q) => q.questionId).join(', ')}. You cannot go to the next step until every question is mapped.'),
+          if (_repository.questionSumProblem(exam.examType) != null)
+            _mapCoWarning(_repository.questionSumProblem(exam.examType)!),
           _buildQuestionMarksEntry(exam),
           const SizedBox(height: 18),
 
@@ -5430,8 +5432,9 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
     final cfg = r.config;
     _sOn = {for (final e in CopoRepository.examNames) e: r.isExamConducted(e)};
     _sc = {
+      'total': TextEditingController(text: pre(r.courseTotalMarks)),
       for (final e in CopoRepository.examNames)
-        'w_$e': TextEditingController(text: pre(r.examWeights[e] ?? 0)),
+        'm_$e': TextEditingController(text: pre(r.examMaxMarks(e))),
       'pass': TextEditingController(text: pre(cfg.passingThresholdPercent)),
       'l3': TextEditingController(text: pre(r.bandL3Min)),
       'l2': TextEditingController(text: pre(r.bandL2Min)),
@@ -5538,9 +5541,15 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
                     style: TextStyle(fontSize: 12.5, height: 1.35),
                   ),
                 ),
-                _setupCard('1', 'Exams conducted',
-                    'Switch off an exam that was not conducted. Direct attainment of a CO is the plain average of the levels of all conducted exams that tested it.',
+                _setupCard('1', 'Maximum marks',
+                    'Enter the total marks of this course, then the maximum marks of each exam. The exam marks must add up to the course total. Switch off an exam that was not conducted (its marks are then left out). Direct attainment of a CO is the plain average of the levels of all conducted exams that tested it.',
                     Column(children: [
+                      Align(
+                        alignment: Alignment.centerLeft,
+                        child: _setupField('total', 'Course total marks',
+                            suffix: 'marks', hint: 'e.g. 100', width: 220),
+                      ),
+                      const SizedBox(height: 14),
                       for (final e in names)
                         Padding(
                           padding: const EdgeInsets.only(bottom: 10),
@@ -5567,8 +5576,32 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
                                 ],
                               ),
                             ),
+                            _setupField('m_$e', 'Max marks',
+                                suffix: 'marks',
+                                hint: 'e.g. 20',
+                                width: 140,
+                                enabled: _sOn[e] == true),
                           ]),
                         ),
+                      Builder(builder: (_) {
+                        final total = _sNum('total');
+                        final sum = names
+                            .where((e) => _sOn[e] == true)
+                            .fold<double>(0, (a, e) => a + (_sNum('m_$e') ?? 0));
+                        final ok = total != null && total > 0 && (sum - total).abs() < 0.001;
+                        return Container(
+                          width: double.infinity,
+                          padding: const EdgeInsets.all(10),
+                          decoration: BoxDecoration(
+                            color: ok ? AppColors.surfaceVariant : AppColors.warningLight,
+                            borderRadius: BorderRadius.circular(8),
+                          ),
+                          child: Text(
+                              'Exam marks added up: ${_fmtNum(sum)} / ${total == null ? '…' : _fmtNum(total)}'
+                              '${ok ? '  ✓' : '  (must equal the course total)'}',
+                              style: const TextStyle(fontWeight: FontWeight.w600)),
+                        );
+                      }),
                     ])),
                 _setupCard('2', 'Pass mark (applies to ISE, MSE and ESE)',
                     'A student is counted as "passed" in a question or exam when marks are at least this % of the maximum marks.',
@@ -5663,13 +5696,13 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
 
   Future<void> _confirmSetup() async {
     final names = CopoRepository.examNames;
-    final nOn = names.where((e) => _sOn[e] == true).length;
-    final weights = <String, double?>{
-      for (final e in names) e: _sOn[e] == true && nOn > 0 ? 100.0 / nOn : 0.0,
+    final examMarks = <String, double?>{
+      for (final e in names) e: _sOn[e] == true ? _sNum('m_$e') : 0.0,
     };
     final msg = CopoRepository.validateSetup(
       conducted: _sOn,
-      weights: weights,
+      totalMarks: _sNum('total'),
+      examMarks: examMarks,
       passPct: _sNum('pass'),
       l3Min: _sNum('l3'),
       l2Min: _sNum('l2'),
@@ -5703,7 +5736,8 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
     setState(() {
       _repository.lockSetup(
         conducted: _sOn,
-        weights: weights,
+        totalMarks: _sNum('total')!,
+        examMarks: examMarks,
         passPct: _sNum('pass')!,
         l3Min: _sNum('l3')!,
         l2Min: _sNum('l2')!,
@@ -5757,9 +5791,10 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
+                row('Course total', '${_fmtNum(r.courseTotalMarks > 0 ? r.courseTotalMarks : r.examMarksTotal)} marks'),
                 for (final e in CopoRepository.examNames)
                   row(_examLabel(e),
-                      r.isExamConducted(e) ? 'Weight ${_fmtNum(r.examWeights[e] ?? 0)}%' : 'Not conducted'),
+                      r.isExamConducted(e) ? '${_fmtNum(r.examMaxMarks(e))} marks' : 'Not conducted'),
                 const Divider(),
                 row('Pass mark', '≥ ${_fmtNum(cfg.passingThresholdPercent)}% of maximum marks'),
                 row('Levels (% of students)', _bandSummary()),
@@ -5876,8 +5911,12 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
         initialValue: _fmtNum(exam.maxMarks),
         keyboardType: const TextInputType.numberWithOptions(decimal: true),
         inputFormatters: [FilteringTextInputFormatter.allow(RegExp(r'[0-9.]'))],
-        decoration: const InputDecoration(
-            labelText: 'Max marks', isDense: true, border: OutlineInputBorder()),
+        readOnly: _repository.setupLocked && !_repository.isSampleData,
+        decoration: InputDecoration(
+            labelText: 'Max marks',
+            helperText: _repository.setupLocked && !_repository.isSampleData ? 'Set in course rules' : null,
+            isDense: true,
+            border: const OutlineInputBorder()),
         onChanged: (v) {
           final n = double.tryParse(v.trim());
           if (n != null && n > 0) {
@@ -6156,7 +6195,8 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
     h.ise1Max = m.ise1.maxMarks;
     h.ise2Max = m.ise2.maxMarks;
     h.conducted = Map<String, bool>.from(m.examConducted);
-    h.examWeights = Map<String, double>.from(m.examWeights);
+    h.examWeights = {for (final e in CopoRepository.examNames) e: m.examMaxMarks(e)};
+    h.courseTotalMarks = m.courseTotalMarks > 0 ? m.courseTotalMarks : m.examMarksTotal;
     return h;
   }
 

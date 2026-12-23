@@ -25,7 +25,8 @@ class ReportHeader {
   double ise1Max = 10;
   double ise2Max = 10;
   Map<String, bool> conducted = const {'ISE1': true, 'MSE': true, 'ISE2': true, 'ESE': true};
-  Map<String, double> examWeights = const {};
+  Map<String, double> examWeights = const {}; // maximum marks of each exam
+  double courseTotalMarks = 0;
 
   ReportHeader({
     this.logoText = '',
@@ -500,9 +501,9 @@ class CopoPdfService {
     </div>
 
     <div class="rules-callout">
-      <span><strong>Attainment rules (fixed for this course):</strong> Pass mark = <strong>$passingCutoff%</strong> of max marks | Exam weights: ${[
+      <span><strong>Attainment rules (fixed for this course):</strong> Pass mark = <strong>$passingCutoff%</strong> of max marks | Course total: <strong>${fmt(header.courseTotalMarks)}</strong> marks | Exam marks: ${[
       for (final k in ['ISE1', 'MSE', 'ISE2', 'ESE'])
-        if (on(k)) '${k == 'ISE1' ? 'ISE 1' : (k == 'ISE2' ? 'ISE 2' : k)} ${fmt(header.examWeights[k] ?? 0)}%'
+        if (on(k)) '${k == 'ISE1' ? 'ISE 1' : (k == 'ISE2' ? 'ISE 2' : k)} ${fmt(header.examWeights[k] ?? 0)}'
     ].join(', ')} | Direct <strong>$directPct%</strong> · Indirect <strong>$indirectPct%</strong> | Levels (% of students at/above pass mark): L3 ${config.level3CutoffPercent.toInt() + 1}-100%, L2 ${config.level2CutoffPercent.toInt() + 1}-${config.level3CutoffPercent.toInt()}%, L1 ${config.level1CutoffPercent.toInt()}-${config.level2CutoffPercent.toInt()}%</span>
       <span style="font-weight:700;">Formula: Final CO = ($directPct% × Direct) + ($indirectPct% × Indirect)</span>
     </div>
