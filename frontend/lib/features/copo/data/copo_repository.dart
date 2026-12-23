@@ -973,17 +973,17 @@ class CopoRepository {
   double get examMarksTotal =>
       examNames.fold<double>(0, (a, e) => a + examMaxMarks(e));
 
-  /// Plain-language problem when the question marks of MSE / ESE do not add up to the exam
-  /// maximum chosen in the setup (null = fine or nothing to compare).
+  /// Plain-language problem when the question marks of MSE / ESE are less than the exam
+  /// maximum chosen in the setup (sum > target is allowed for optional questions).
   String? questionSumProblem(String exam) {
     if (!isExamConducted(exam) || (exam != 'MSE' && exam != 'ESE')) return null;
     final target = _setupExamMax[exam] ?? 0;
     if (target <= 0) return null;
     final sum = examMaxMarks(exam);
-    if ((sum - target).abs() < 0.001) return null;
+    if (sum >= target - 0.001) return null;
     String f(double v) => v % 1 == 0 ? v.toInt().toString() : v.toStringAsFixed(1);
-    return '$exam is set to ${f(target)} marks in the course rules, but its questions add up to ${f(sum)}. '
-        'Change the question marks so they total ${f(target)}.';
+    return '$exam is set to ${f(target)} marks in the course rules, but its questions only add up to ${f(sum)}. '
+        'Add or adjust question marks to reach at least ${f(target)}.';
   }
 
   /// Exam maximum marks as typed in the setup (used to check the question totals).
