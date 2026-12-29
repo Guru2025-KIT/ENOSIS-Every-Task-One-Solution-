@@ -27,6 +27,11 @@ class ReportHeader {
   Map<String, bool> conducted = const {'ISE1': true, 'MSE': true, 'ISE2': true, 'ESE': true};
   Map<String, double> examWeights = const {}; // maximum marks of each exam
   double courseTotalMarks = 0;
+  // Everything the faculty's own workbook shows, carried into the printed report.
+  List<String> coDescriptions = const []; // 'CO1: statement'
+  List<StudentRosterItem> roster = const [];
+  List<ExitSurveyCoData> survey = const [];
+  Map<String, String> questionTexts = const {}; // 'MSE|Q1' -> question text
 
   ReportHeader({
     this.logoText = '',
@@ -79,6 +84,15 @@ class ReportHeader {
 /// of the entire NBA Course Outcome (CO) and Program Outcome (PO) attainment.
 class CopoPdfService {
   CopoPdfService._();
+
+  /// The printable report as HTML (also used by the tests).
+  static String buildReportHtml({
+    required CopoAttainmentReport report,
+    required AttainmentConfig config,
+    required CourseInfo course,
+    required ReportHeader header,
+  }) =>
+      _buildHtmlReport(report, config, course, header);
 
   static void generateAndOpenReportPdf({
     required CopoAttainmentReport report,
@@ -139,8 +153,14 @@ class CopoPdfService {
 
     // CO Descriptions rows
     final coDescHtml = StringBuffer();
-    for (int i = 0; i < course.cos.length; i++) {
-      coDescHtml.write('<tr><td style="font-weight:600; width:60px;">CO${i + 1}</td><td>${course.cos[i]}</td></tr>');
+    final coTexts = header.coDescriptions.isNotEmpty ? header.coDescriptions : course.cos;
+    for (int i = 0; i < coTexts.length; i++) {
+      var t = coTexts[i];
+      final colon = t.indexOf(':');
+      if (colon > 0 && t.substring(0, colon).trim().toUpperCase() == 'CO${i + 1}') {
+        t = t.substring(colon + 1);
+      }
+      coDescHtml.write('<tr><td style="font-weight:600; width:60px;">CO${i + 1}</td><td style="text-align:left;">${e(t.trim())}</td></tr>');
     }
 
     // Correlation matrix headers
@@ -196,51 +216,81 @@ class CopoPdfService {
     String fmt(double v) => v % 1 == 0 ? v.toStringAsFixed(0) : v.toString();
     bool on(String x) => header.conducted[x] != false;
 
-    // Direct Attainment ISE Rows (only exams that were conducted)
-    final iseRows = StringBuffer();
-    void iseRow(String key, String label, String cos, double max, ExamKpiStats st) {
-      if (!on(key)) return;
-      iseRows.write('''
+    // Exam rows (only exams that were conducted): attempted, passed, level, and the question text
+    double passMarkOf(double max) => (max * config.passingThresholdPercent / 100).roundHalfUp(2);
+    final examRows = StringBuffer();
+    void examRow(String label, String question, String cos, double max, ExamKpiStats st) {
+      examRows.write('''
       <tr>
-        <td style="font-weight:600;">${e(label)}</td>
+        <td style="font-weight:600; white-space:nowrap;">${e(label)}</td>
+        <td style="text-align:left; font-size:8px;">${e(question)}</td>
         <td>${e(cos.isEmpty ? '-' : cos)}</td>
         <td>${fmt(max)}</td>
-        <td>${st.attemptedPercentage}%</td>
-        <td>${st.scoring50Percentage}%</td>
+        <td>${fmt(passMarkOf(max))}</td>
+        <td>${st.attemptedCount} (${st.attemptedPercentage.fixed2}%)</td>
+        <td>${st.scoring50Count} (${st.scoring50Percentage.fixed2}%)</td>
         <td><span class="badge badge-blue">Level ${st.attainmentLevel}</span></td>
       </tr>''');
     }
-    iseRow('ISE1', 'ISE 1', header.ise1Cos, header.ise1Max, report.ise1Stats);
-    iseRow('ISE2', 'ISE 2', header.ise2Cos, header.ise2Max, report.ise2Stats);
 
-    // MSE Question rows
-    final mseRows = StringBuffer();
-    for (final q in (on('MSE') ? report.mseQuestionStats : <QuestionStatItem>[])) {
-      mseRows.write('''
-        <tr>
-          <td>MSE ${q.questionId}</td>
-          <td>${q.coTag.isEmpty ? '-' : q.coTag}</td>
-          <td>${q.maxMarks}</td>
-          <td>${q.stats.attemptedPercentage}%</td>
-          <td>${q.stats.scoring50Percentage}%</td>
-          <td><span class="badge badge-blue">Level ${q.stats.attainmentLevel}</span></td>
-        </tr>
-      ''');
+    if (on('ISE1')) examRow('ISE 1', '', header.ise1Cos, header.ise1Max, report.ise1Stats);
+    if (on('MSE')) {
+      for (final q in report.mseQuestionStats) {
+        examRow('MSE ${q.questionId}', header.questionTexts['MSE|${q.questionId}'] ?? '', q.coTag, q.maxMarks, q.stats);
+      }
+    }
+    if (on('ISE2')) examRow('ISE 2', '', header.ise2Cos, header.ise2Max, report.ise2Stats);
+    if (on('ESE')) {
+      for (final q in report.eseQuestionStats) {
+        examRow('ESE ${q.questionId}', header.questionTexts['ESE|${q.questionId}'] ?? '', q.coTag, q.maxMarks, q.stats);
+      }
     }
 
-    // ESE Question rows
-    final eseRows = StringBuffer();
-    for (final q in (on('ESE') ? report.eseQuestionStats : <QuestionStatItem>[])) {
-      eseRows.write('''
-        <tr>
-          <td>ESE ${q.questionId}</td>
-          <td>${q.coTag.isEmpty ? '-' : q.coTag}</td>
-          <td>${q.maxMarks}</td>
-          <td>${q.stats.attemptedPercentage}%</td>
-          <td>${q.stats.scoring50Percentage}%</td>
-          <td><span class="badge badge-blue">Level ${q.stats.attainmentLevel}</span></td>
-        </tr>
-      ''');
+    // CO-wise attainment of the question-wise exams (levels of the questions -> average per CO)
+    String coWise(String name, List<QuestionStatItem> items, Map<String, double> levels) {
+      if (items.isEmpty) return '';
+      final rows = StringBuffer();
+      for (final co in report.coIds) {
+        final qs = items.where((q) => q.coTag == co).toList();
+        if (qs.isEmpty) continue;
+        rows.write('<tr><td style="font-weight:700;">$co</td>'
+            '<td style="text-align:left;">${qs.map((q) => '${q.questionId}: L${q.stats.attainmentLevel}').join(', ')}</td>'
+            '<td style="font-weight:700;">${(levels[co] ?? 0.0).fixed2}</td></tr>');
+      }
+      return '<h4 class="sub-title">$name: CO-wise attainment (average of the levels of its questions)</h4>'
+          '<table class="data-table" style="width:60%;"><thead><tr><th>CO</th><th>Questions (level)</th><th>Attainment</th></tr></thead>'
+          '<tbody>$rows</tbody></table>';
+    }
+
+    final coWiseHtml = (on('MSE') ? coWise('MSE', report.mseQuestionStats, report.mseCoLevels) : '') +
+        (on('ESE') ? coWise('ESE', report.eseQuestionStats, report.eseCoLevels) : '');
+
+    // Course exit survey (indirect attainment): counts, points and score per CO
+    final surveyRows = StringBuffer();
+    for (final co in report.coAttainments) {
+      final r = header.survey.where((x) => x.coId == co.coId).toList();
+      final c3 = r.isEmpty ? 0 : r.first.stronglyAgree3;
+      final c2 = r.isEmpty ? 0 : r.first.agree2;
+      final c1 = r.isEmpty ? 0 : r.first.neutral1;
+      final tot = c3 + c2 + c1;
+      surveyRows.write('<tr><td style="font-weight:700;">${co.coId}</td>'
+          '<td>$c3</td><td>${3 * c3}</td><td>$c2</td><td>${2 * c2}</td><td>$c1</td><td>$c1</td>'
+          '<td>$tot</td><td>${3 * c3 + 2 * c2 + c1}</td>'
+          '<td style="font-weight:700;">${tot == 0 ? '-' : ((3 * c3 + 2 * c2 + c1) / tot).fixed2}</td></tr>');
+    }
+
+    // Roll call (two columns side by side so a class of 240+ fits on a few pages)
+    final rollCall = StringBuffer();
+    if (header.roster.isNotEmpty) {
+      final half = (header.roster.length + 1) ~/ 2;
+      String cells(StudentRosterItem? st) => st == null
+          ? '<td></td><td></td><td></td><td></td>'
+          : '<td>${st.srNo}</td><td>${e(st.rollNo)}</td><td style="text-align:left;">${e(st.name)}</td><td>${e(st.prn ?? '')}</td>';
+      for (int i = 0; i < half; i++) {
+        final left = header.roster[i];
+        final right = i + half < header.roster.length ? header.roster[i + half] : null;
+        rollCall.write('<tr>${cells(left)}<td class="gap-cell"></td>${cells(right)}</tr>');
+      }
     }
 
     // Final CO Attainment rows
@@ -364,6 +414,11 @@ class CopoPdfService {
       align-items: center;
     }
 
+    h4.sub-title { font-size: 11px; margin: 10px 0 4px; color: #0f172a; }
+    p.note { font-size: 9.5px; color: #475569; margin: 6px 0 12px; }
+    table.roll-table { font-size: 8px; }
+    table.roll-table td, table.roll-table th { padding: 2px 3px; }
+    .gap-cell { width: 10px; background: #fff !important; border: none !important; }
     h3.section-title {
       font-size: 12.5px;
       font-weight: 700;
@@ -514,6 +569,11 @@ class CopoPdfService {
       <span style="font-size:10px; color:#64748b; font-weight:normal;">1: Slight, 2: Moderate, 3: Substantial</span>
     </h3>
     
+    <table class="data-table" style="margin-bottom:10px;">
+      <thead><tr><th>CO</th><th>Course Outcome: at the end of the course the student will be able to</th></tr></thead>
+      <tbody>${coDescHtml.toString()}</tbody>
+    </table>
+
     <table class="data-table">
       <thead>
         <tr>
@@ -536,17 +596,42 @@ class CopoPdfService {
       <thead>
         <tr>
           <th>Assessment Component</th>
+          <th>Question</th>
           <th>Mapped CO</th>
           <th>Max Marks</th>
-          <th>Attempted %</th>
-          <th>% Scoring ≥ $passingCutoff%</th>
+          <th>Pass Marks</th>
+          <th>Attempted (%)</th>
+          <th>Passed ≥ $passingCutoff% (% of attempted)</th>
           <th>Attainment Level</th>
         </tr>
       </thead>
       <tbody>
-        ${iseRows.toString()}
-        ${mseRows.toString()}
-        ${eseRows.toString()}
+        ${examRows.toString()}
+      </tbody>
+    </table>
+    $coWiseHtml
+    <p class="note">Level 3: more than ${config.level3CutoffPercent.toStringAsFixed(0)}% of students passed | Level 2: more than ${config.level2CutoffPercent.toStringAsFixed(0)}% | Level 1: ${config.level1CutoffPercent.toStringAsFixed(0)}% or more | Level 0: below ${config.level1CutoffPercent.toStringAsFixed(0)}%. Pass mark = $passingCutoff% of the maximum marks.</p>
+
+    <!-- 2b. COURSE EXIT SURVEY -->
+    <h3 class="section-title">
+      <span>2b. Course Exit Survey (Indirect Assessment)</span>
+      <span style="font-size:10px; color:#64748b; font-weight:normal;">Strongly Agree = 3, Agree = 2, Neutral = 1</span>
+    </h3>
+    <table class="data-table">
+      <thead>
+        <tr>
+          <th rowspan="2">CO</th>
+          <th colspan="2">Strongly Agree (3)</th>
+          <th colspan="2">Agree (2)</th>
+          <th colspan="2">Neutral (1)</th>
+          <th rowspan="2">Total Responses</th>
+          <th rowspan="2">Total Points</th>
+          <th rowspan="2">Indirect Attainment</th>
+        </tr>
+        <tr><th>Count</th><th>Points</th><th>Count</th><th>Points</th><th>Count</th><th>Points</th></tr>
+      </thead>
+      <tbody>
+        ${surveyRows.toString()}
       </tbody>
     </table>
 
@@ -571,6 +656,7 @@ class CopoPdfService {
         ${finalCoRows.toString()}
       </tbody>
     </table>
+    <p class="note" style="font-size:11px;"><strong>Course Outcome Attainment</strong> (average of all COs) = <strong>${report.overallCourseAttainment.fixed2}</strong> &nbsp;|&nbsp; <strong>Target Attainment</strong> = <strong>$target</strong> &nbsp;|&nbsp; <strong>${report.overallCourseAttainment >= config.targetBenchmark ? 'Attained' : 'Not Attained'}</strong></p>
 
     <!-- 4. FINAL CO-PO ATTAINMENT MATRIX -->
     <h3 class="section-title">
@@ -621,6 +707,17 @@ class CopoPdfService {
       </tr>
     </table>
   </div>
+
+  ${header.roster.isEmpty ? '' : '''
+  <div class="page" style="page-break-before: always;">
+    <h3 class="section-title">Roll Call: ${e(course.code)} · ${e(course.name)} (${header.roster.length} students)</h3>
+    <table class="data-table roll-table">
+      <thead>
+        <tr><th>Sr.</th><th>Roll No.</th><th>Name</th><th>PRN</th><th class="gap-cell"></th><th>Sr.</th><th>Roll No.</th><th>Name</th><th>PRN</th></tr>
+      </thead>
+      <tbody>${rollCall.toString()}</tbody>
+    </table>
+  </div>'''}
 
   <script>
     // Auto trigger print after short delay

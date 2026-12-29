@@ -673,17 +673,20 @@ class QuestionConfig {
   String questionId; // e.g. "Q1", "Q2"
   String coTag; // "CO1" .. "CO5"
   double maxMarks;
+  String text; // the question as printed on the paper (optional, shown in the report)
 
   QuestionConfig({
     required this.questionId,
     required this.coTag,
     required this.maxMarks,
+    this.text = '',
   });
 
   Map<String, dynamic> toJson() => {
     'question_id': questionId,
     'co_tag': coTag,
     'max_marks': maxMarks,
+    'text': text,
   };
 }
 
@@ -973,19 +976,6 @@ class CopoRepository {
   double get examMarksTotal =>
       examNames.fold<double>(0, (a, e) => a + examMaxMarks(e));
 
-  /// Plain-language problem when the question marks of MSE / ESE are less than the exam
-  /// maximum chosen in the setup (sum > target is allowed for optional questions).
-  String? questionSumProblem(String exam) {
-    if (!isExamConducted(exam) || (exam != 'MSE' && exam != 'ESE')) return null;
-    final target = _setupExamMax[exam] ?? 0;
-    if (target <= 0) return null;
-    final sum = examMaxMarks(exam);
-    if (sum >= target - 0.001) return null;
-    String f(double v) => v % 1 == 0 ? v.toInt().toString() : v.toStringAsFixed(1);
-    return '$exam is set to ${f(target)} marks in the course rules, but its questions only add up to ${f(sum)}. '
-        'Add or adjust question marks to reach at least ${f(target)}.';
-  }
-
   /// Exam maximum marks as typed in the setup (used to check the question totals).
   Map<String, double> _setupExamMax = {};
 
@@ -1078,7 +1068,8 @@ class CopoRepository {
 
   /// Puts the exam maxima typed in the setup into the exams. ISE: the max marks.
   /// MSE / ESE: the questions are scaled to the new total when no marks are entered yet
-  /// (otherwise they are left alone and a warning asks the faculty to fix them).
+  /// (otherwise they are left alone). Question marks are never forced to add up to the exam
+  /// maximum, because a paper can have optional questions (attempt any N).
   void _applyExamMax() {
     if ((_setupExamMax['ISE1'] ?? 0) > 0) ise1.maxMarks = _setupExamMax['ISE1']!;
     if ((_setupExamMax['ISE2'] ?? 0) > 0) ise2.maxMarks = _setupExamMax['ISE2']!;
@@ -1566,6 +1557,7 @@ class CopoRepository {
                 questionId: '${(e as Map)['question_id']}',
                 coTag: '${e['co_tag']}',
                 maxMarks: _d(e['max_marks'], 10.0),
+                text: '${e['text'] ?? ''}',
               ))
           .toList(),
       studentScores: ((j['student_scores'] as List?) ?? []).map((e) {
@@ -1954,10 +1946,6 @@ class CopoRepository {
     if (!matrix.any((row) => row.any((v) => v > 0))) {
       warnings.add('The CO-PO matrix is empty, so no PO/PSO attainment can be calculated.');
     }
-    for (final e in const ['MSE', 'ESE']) {
-      final problem = questionSumProblem(e);
-      if (problem != null) warnings.add(problem);
-    }
 
     return CopoAttainmentReport(
       master: master,
@@ -1995,6 +1983,7 @@ class CopoRepository {
       'mse': mse.toJson(),
       'ese': ese.toJson(),
       'survey': {'responses': surveyResponses.map((r) => r.toJson()).toList()},
+      'co_descriptions': coDescriptions,
       'report_header': header ?? reportDetails,
     };
     try {
