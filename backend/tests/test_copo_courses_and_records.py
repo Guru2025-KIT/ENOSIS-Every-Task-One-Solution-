@@ -156,8 +156,9 @@ def test_excel_export_uses_the_same_numbers_as_the_calculation():
     rep = client.post("/api/copo/calculate", json=body).json()
     r = client.post("/api/copo/export-excel", json=body)
     assert r.status_code == 200, r.text
-    ws = openpyxl.load_workbook(io.BytesIO(r.content))["Final CO Attainment"]
-    rows = {row[0]: row for row in ws.iter_rows(values_only=True) if row[0] in ("CO1", "CO2", "CO3", "CO4", "CO5")}
+    from tests.xl_recalc import recalculated
+    ws = recalculated(r.content)["Final CO Attainment"]          # the cells are formulas: recalculate first
+    rows = {row[1]: row for row in ws.iter_rows(values_only=True) if row[1] in ("CO1", "CO2", "CO3", "CO4", "CO5")}
     assert set(rows) == {"CO1", "CO2", "CO3"}                          # 3 COs, not a fixed 5
-    assert rows["CO1"][3] == rep["co_attainments"][0]["final_attainment"]
+    assert rows["CO1"][4] == rep["co_attainments"][0]["final_attainment"]
     assert rows["CO2"][6] == "No data"
