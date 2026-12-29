@@ -75,6 +75,7 @@ class QuestionConfig(BaseModel):
     question_id: str  # e.g., "Q1a", "Q1b", "Q2"
     co_tag: str  # "CO1" .. "CO5"
     max_marks: float
+    text: str = ""  # the question as printed on the paper (optional)
 
 class StudentQuestionScore(BaseModel):
     roll_no: str
@@ -104,6 +105,7 @@ class CopoCalculationRequest(BaseModel):
     mse: QuestionWiseExamData
     ese: QuestionWiseExamData
     survey: ExitSurveyData
+    co_descriptions: List[str] = Field(default_factory=list)  # 'CO1: statement', ...
     report_header: Dict[str, str] = {}   # college / department / faculty text for report headers
 
 # ─── OUTPUT MODELS ────────────────────────────────────────────────────────────
