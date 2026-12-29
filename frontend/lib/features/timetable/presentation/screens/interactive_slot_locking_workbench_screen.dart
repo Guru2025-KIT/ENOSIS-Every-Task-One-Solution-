@@ -177,6 +177,51 @@ class _InteractiveSlotLockingWorkbenchScreenState
     });
   }
 
+  static const _unassignedFaculty = {
+    '', '-', '.', 'tba', 'tbd', 'staff', 'unassigned', 'unassigned faculty', 'n/a', 'na', 'none', 'visiting',
+  };
+
+  Set<String> _canonFacultySet(String raw) {
+    final out = <String>{};
+    for (final part in raw.split(RegExp(r'\s*[|&]\s*'))) {
+      var s = part.trim().replaceAll(RegExp(r'\b(dr|prof|mr|mrs|ms|miss|shri|smt|sir|madam)\b\.?', caseSensitive: false), ' ');
+      s = s.toLowerCase().replaceAll(RegExp(r'[^a-z0-9]+'), ' ').replaceAll(RegExp(r'\s+'), ' ').trim();
+      if (!_unassignedFaculty.contains(s)) {
+        out.add(s);
+      }
+    }
+    return out;
+  }
+
+  List<String> _detectLockedClashes() {
+    final clashes = <String>[];
+    final byFacSlot = <String, List<Map<String, dynamic>>>{};
+    for (final entry in _lockedSlots.values) {
+      final day = (entry['day'] ?? '').toString();
+      final slot = entry['slot'];
+      final facRaw = (entry['faculty'] ?? '').toString();
+      for (final f in _canonFacultySet(facRaw)) {
+        byFacSlot.putIfAbsent('${f}_${day}_$slot', () => []).add(entry);
+      }
+    }
+    byFacSlot.forEach((k, list) {
+      if (list.length < 2) return;
+      final first = list.first;
+      final firstCat = (first['category'] ?? '').toString().toLowerCase();
+      final firstSub = (first['subject'] ?? '').toString().trim().toLowerCase();
+      final isShared = firstCat.contains('institutional') || firstCat.contains('departmental');
+      final allSameShared = isShared && list.every((e) =>
+          (e['subject'] ?? '').toString().trim().toLowerCase() == firstSub &&
+          ((e['category'] ?? '').toString().toLowerCase().contains('institutional') ||
+           (e['category'] ?? '').toString().toLowerCase().contains('departmental')));
+      if (!allSameShared) {
+        final divs = list.map((e) => e['className']).toSet().join(', ');
+        clashes.add('${first['faculty']} on ${first['day']} Period ${first['slot']} ($divs)');
+      }
+    });
+    return clashes;
+  }
+
   void _lockSlot(String div, String day, int slot, Map<String, dynamic> subjectData) {
     final provider = context.read<TimetableProvider>();
     final subjectName = subjectData['subjectName'] ?? subjectData['subject'] ?? 'Subject';
@@ -194,6 +239,50 @@ class _InteractiveSlotLockingWorkbenchScreenState
           d == div ||
           provider.assignments.any((a) => a.subjectName.trim().toLowerCase() == sub && norm(a.className) == norm(d))).toList();
       if (targetDivs.isEmpty) targetDivs = [div];
+    }
+
+    // Check for faculty clash against already-locked slots in other divisions at the same day & period
+    final newFacs = _canonFacultySet(facultyName.toString());
+    if (newFacs.isNotEmpty) {
+      final targetSet = targetDivs.toSet();
+      final isSharedSubject = subjectCategory == 'institutional' || subjectCategory == 'departmental';
+      for (final existing in _lockedSlots.values) {
+        if ((existing['day'] ?? '') != day || existing['slot'] != slot) continue;
+        final otherDiv = (existing['className'] ?? '').toString();
+        if (targetSet.contains(otherDiv)) continue;
+
+        final existingFacs = _canonFacultySet((existing['faculty'] ?? '').toString());
+        final overlap = newFacs.intersection(existingFacs);
+        if (overlap.isEmpty) continue;
+
+        final otherSubj = (existing['subject'] ?? '').toString();
+        final otherCat = (existing['category'] ?? '').toString().toLowerCase();
+        final bothSameShared = isSharedSubject &&
+            (otherCat.contains('institutional') || otherCat.contains('departmental')) &&
+            otherSubj.trim().toLowerCase() == subjectName.toString().trim().toLowerCase();
+        if (!bothSameShared) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Row(
+                children: [
+                  const Icon(Icons.warning_amber_rounded, color: Color(0xFFFCA5A5), size: 22),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Text(
+                      'Faculty Clash: $facultyName is already locked for "$otherSubj" in $otherDiv on $day Period $slot. Unlock that slot or choose another period.',
+                      style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w600, fontSize: 12.5),
+                    ),
+                  ),
+                ],
+              ),
+              backgroundColor: const Color(0xFF7F1D1D),
+              behavior: SnackBarBehavior.floating,
+              duration: const Duration(seconds: 5),
+            ),
+          );
+          return;
+        }
+      }
     }
 
     setState(() {
@@ -349,6 +438,22 @@ class _InteractiveSlotLockingWorkbenchScreenState
   }
 
   Future<void> _saveAndExecuteSolver() async {
+    final clashes = _detectLockedClashes();
+    if (clashes.isNotEmpty) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            'Cannot generate with clashing locks: ${clashes.join("; ")}. Unlock one of the conflicting slots first.',
+            style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w600),
+          ),
+          backgroundColor: const Color(0xFF7F1D1D),
+          behavior: SnackBarBehavior.floating,
+          duration: const Duration(seconds: 5),
+        ),
+      );
+      return;
+    }
     await _saveLockedSlots(showSuccessMessage: false);
 
     // Navigate to GenerateTimetableScreen to run CP-SAT with locked anchors
