@@ -97,5 +97,40 @@ void main() {
       expect(m[3][3], 0);
       expect(changes, greaterThanOrEqualTo(2));
     });
+
+    testWidgets('click + / - and quick chips change the selected cell', (tester) async {
+      final m = List.generate(5, (_) => List.filled(14, 0));
+      await tester.pumpWidget(MaterialApp(
+        home: Scaffold(
+          body: SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: CopoMatrixGrid(
+              matrix: m,
+              coCount: 5,
+              columnNames: [for (int i = 1; i <= 12; i++) 'PO$i', 'PSO1', 'PSO2'],
+              onChanged: () {},
+            ),
+          ),
+        ),
+      ));
+      await tester.tap(find.byKey(const Key('matrix_cell_1_2')));
+      await tester.pump();
+      await tester.tap(find.byKey(const Key('matrix_plus')));
+      await tester.pump();
+      await tester.tap(find.byKey(const Key('matrix_plus')));
+      await tester.pump();
+      expect(m[1][2], 2);
+      await tester.tap(find.byKey(const Key('matrix_minus')));
+      await tester.pump();
+      expect(m[1][2], 1);
+      await tester.tap(find.byKey(const Key('matrix_set_3')));
+      await tester.pump();
+      expect(m[1][2], 3);
+      // + stops at 3
+      expect(tester.widget<IconButton>(find.byKey(const Key('matrix_plus'))).onPressed, isNull);
+      await tester.tap(find.byKey(const Key('matrix_set_0')));
+      await tester.pump();
+      expect(m[1][2], 0);
+    });
   });
 }
