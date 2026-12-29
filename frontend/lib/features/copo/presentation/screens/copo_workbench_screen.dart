@@ -504,7 +504,7 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
       }
       final snapshot = [
         for (final q in exam.questions)
-          QuestionConfig(questionId: q.questionId, coTag: q.coTag, maxMarks: q.maxMarks)
+          QuestionConfig(questionId: q.questionId, coTag: q.coTag, maxMarks: q.maxMarks, text: q.text)
       ];
       final notes = _syncQuestionsWithSheet(exam, result);
       final problems = CopoSpreadsheetService.checkQuestionMarks(
@@ -3550,6 +3550,21 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
                                 }
                               },
                             ),
+                            const SizedBox(width: 4),
+                            InkWell(
+                              key: Key('question_text_${exam.examType}_${q.questionId}'),
+                              onTap: () => _editQuestionText(q),
+                              child: Tooltip(
+                                message: q.text.isEmpty
+                                    ? 'Add the question text (shown in the report)'
+                                    : q.text,
+                                child: Icon(Icons.notes,
+                                    size: 16,
+                                    color: q.text.isEmpty
+                                        ? AppColors.textTertiary
+                                        : AppColors.primary),
+                              ),
+                            ),
                             if (exam.questions.length > 1) ...[
                               const SizedBox(width: 4),
                               InkWell(
@@ -3578,8 +3593,6 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
           const SizedBox(height: 12),
           if (exam.questions.any((q) => q.coTag.isEmpty))
             _mapCoWarning('Map the CO for ${exam.questions.where((q) => q.coTag.isEmpty).map((q) => q.questionId).join(', ')}. You cannot go to the next step until every question is mapped.'),
-          if (_repository.questionSumProblem(exam.examType) != null)
-            _mapCoWarning(_repository.questionSumProblem(exam.examType)!),
           _buildQuestionMarksEntry(exam),
           const SizedBox(height: 18),
 
@@ -6110,6 +6123,37 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
     );
   }
 
+  /// Lets the faculty type the question as printed on the paper (optional, printed in the report).
+  Future<void> _editQuestionText(QuestionConfig q) async {
+    final ctl = TextEditingController(text: q.text);
+    final saved = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text('Question ${q.questionId} text'),
+        content: SizedBox(
+          width: 520,
+          child: TextField(
+            controller: ctl,
+            autofocus: true,
+            minLines: 3,
+            maxLines: 8,
+            decoration: const InputDecoration(
+                hintText: 'Type or paste the question (optional)',
+                border: OutlineInputBorder()),
+          ),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
+          FilledButton(onPressed: () => Navigator.pop(ctx, ctl.text.trim()), child: const Text('Save')),
+        ],
+      ),
+    );
+    ctl.dispose();
+    if (saved == null || !mounted) return;
+    setState(() => q.text = saved);
+    _repository.scheduleSave();
+  }
+
   Future<void> _downloadExcelReport() async {
     _flushRecalc();
     final current = _cachedReport;
@@ -6197,6 +6241,20 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
     h.conducted = Map<String, bool>.from(m.examConducted);
     h.examWeights = {for (final e in CopoRepository.examNames) e: m.examMaxMarks(e)};
     h.courseTotalMarks = m.courseTotalMarks > 0 ? m.courseTotalMarks : m.examMarksTotal;
+    h.coDescriptions = List<String>.from(m.coDescriptions);
+    h.roster = List<StudentRosterItem>.from(m.roster);
+    h.survey = [
+      for (final r in m.surveyResponses)
+        ExitSurveyCoData(
+            coId: r.coId,
+            stronglyAgree3: r.stronglyAgree3,
+            agree2: r.agree2,
+            neutral1: r.neutral1)
+    ];
+    h.questionTexts = {
+      for (final q in m.mse.questions) 'MSE|${q.questionId}': q.text,
+      for (final q in m.ese.questions) 'ESE|${q.questionId}': q.text,
+    };
     return h;
   }
 

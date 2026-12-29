@@ -6,6 +6,8 @@ import '../../../../core/theme/app_colors.dart';
 /// Excel-like CO-PO / PSO correlation grid.
 ///
 /// * Tap a cell to select it and simply type 0, 1, 2 or 3 (0 / Delete / Backspace clears it).
+/// * Or use the bar above the grid: the - / + buttons (and quick 0-3 chips) change the selected
+///   cell by clicking. Tapping a cell that is already selected also adds 1 (3 wraps back to 0).
 /// * Arrow keys, Enter and Tab move the selection.
 /// * A small "+" handle sits at the bottom-right corner of the selected cell. Drag it down
 ///   (or up / left / right) and the selected cell's value is copied into every cell it passes,
@@ -105,6 +107,69 @@ class _CopoMatrixGridState extends State<CopoMatrixGrid> {
   void _set(int r, int c, int v) {
     widget.matrix[r][c] = v.clamp(0, 3);
     widget.onChanged();
+  }
+
+  /// Changes the selected cell by [delta] (clicking). With [wrap] 3 + 1 goes back to 0.
+  void _step(int delta, {bool wrap = false}) {
+    if (_selR < 0) return;
+    var v = _valueAt(_selR, _selC) + delta;
+    if (v > 3) v = wrap ? 0 : 3;
+    if (v < 0) v = 0;
+    _set(_selR, _selC, v);
+    setState(_syncText);
+    _node.requestFocus();
+  }
+
+  void _setValue(int v) {
+    if (_selR < 0) return;
+    _set(_selR, _selC, v);
+    setState(_syncText);
+    _node.requestFocus();
+  }
+
+  Widget _stepperBar() {
+    final has = _selR >= 0 && _selR < widget.coCount && _selC < _cols;
+    final v = has ? _valueAt(_selR, _selC) : 0;
+    final label = has ? 'CO${_selR + 1} × ${widget.columnNames[_selC]}' : 'Tap a cell to edit it';
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 10),
+      child: Wrap(
+        spacing: 10,
+        runSpacing: 8,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        children: [
+          Text(label, style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13)),
+          IconButton.outlined(
+            key: const Key('matrix_minus'),
+            tooltip: 'Decrease',
+            visualDensity: VisualDensity.compact,
+            onPressed: has && v > 0 ? () => _step(-1) : null,
+            icon: const Icon(Icons.remove),
+          ),
+          Container(
+            width: 40,
+            alignment: Alignment.center,
+            child: Text(has && v > 0 ? '$v' : '-',
+                key: const Key('matrix_value'),
+                style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 18)),
+          ),
+          IconButton.filled(
+            key: const Key('matrix_plus'),
+            tooltip: 'Increase',
+            visualDensity: VisualDensity.compact,
+            onPressed: has && v < 3 ? () => _step(1) : null,
+            icon: const Icon(Icons.add),
+          ),
+          for (final n in const [0, 1, 2, 3])
+            ChoiceChip(
+              key: Key('matrix_set_$n'),
+              label: Text(n == 0 ? 'Clear' : '$n'),
+              selected: has && v == n,
+              onSelected: has ? (_) => _setValue(n) : null,
+            ),
+        ],
+      ),
+    );
   }
 
   KeyEventResult _onKey(FocusNode node, KeyEvent e) {
@@ -219,7 +284,12 @@ class _CopoMatrixGridState extends State<CopoMatrixGrid> {
     final handleLeft = _labelW + (_selC + 1) * _cellW - 7;
     final handleTop = _headH + (_selR + 1) * _cellH - 7;
 
-    return SizedBox(
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        _stepperBar(),
+        SizedBox(
       width: width + 8,
       height: height + 8,
       child: Stack(
@@ -332,6 +402,8 @@ class _CopoMatrixGridState extends State<CopoMatrixGrid> {
             ),
         ],
       ),
+        ),
+      ],
     );
   }
 
@@ -342,7 +414,7 @@ class _CopoMatrixGridState extends State<CopoMatrixGrid> {
     final shownValue = preview ? _valueAt(_selR, _selC) : v;
     Widget content;
     if (selected) {
-      content = TextField(
+      content = IgnorePointer(child: TextField(
         controller: _ctl,
         focusNode: _node,
         autofocus: true,
@@ -359,7 +431,7 @@ class _CopoMatrixGridState extends State<CopoMatrixGrid> {
           LengthLimitingTextInputFormatter(2),
         ],
         onChanged: _onTyped,
-      );
+      ));
     } else {
       content = Text(
         shownValue == 0 ? '-' : '$shownValue',
@@ -372,7 +444,13 @@ class _CopoMatrixGridState extends State<CopoMatrixGrid> {
     return GestureDetector(
       key: Key('matrix_cell_${r}_$c'),
       behavior: HitTestBehavior.opaque,
-      onTap: () => _select(r, c),
+      onTap: () {
+        if (selected) {
+          _step(1, wrap: true);
+        } else {
+          _select(r, c);
+        }
+      },
       child: Container(
         width: _cellW,
         height: _cellH,
