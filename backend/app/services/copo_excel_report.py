@@ -647,7 +647,11 @@ class _Book:
         self.survey_sheet()
         self.final_sheet()
         self.matrix_sheet()
-        order = [self.name[k] for k in ("master", "roll", "ISE1", "ISE2", "MSE", "ESE", "direct", "survey", "final", "matrix")] + ["Rules"]
+        plan = getattr(self.req, "action_plan", None)
+        if plan and plan.get("items"):
+            from app.services.copo_action_plan_sheet import add_action_plan_sheet
+            add_action_plan_sheet(self.wb, plan, self.subject_line())
+        order = [self.name[k] for k in ("master", "roll", "ISE1", "ISE2", "MSE", "ESE", "direct", "survey", "final", "matrix")] + ["CO Action Plan", "Rules"]
         self.wb._sheets.sort(key=lambda w: order.index(w.title) if w.title in order else 99)
         self.wb.active = 0
         self.wb.calculation = CalcProperties(fullCalcOnLoad=True)

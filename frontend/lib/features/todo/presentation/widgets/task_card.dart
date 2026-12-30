@@ -510,13 +510,15 @@ class _TaskCardState extends State<TaskCard> {
                                 Row(
                                   mainAxisAlignment: MainAxisAlignment.spaceBetween,
                                   children: [
-                                    Text(
+                                    Flexible(
+                                        child: Text(
                                       'Subtasks Checklist',
+                                      overflow: TextOverflow.ellipsis,
                                       style: AppTypography.captionBold.copyWith(
                                         color: AppColors.textPrimary,
                                         fontSize: 11.5,
                                       ),
-                                    ),
+                                    )),
                                     Text(
                                       '${task.completedSubtasksCount} of ${task.subtasks.length} done',
                                       style: AppTypography.caption.copyWith(fontSize: 11),

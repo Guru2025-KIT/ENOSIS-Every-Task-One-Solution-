@@ -92,8 +92,9 @@ class CopoCalculator:
         strength = max(total_strength, attempted, 1)
         attempted_pct = round_half_up((attempted * 100.0) / strength, 2)
 
-        thresh_pass = (passing_pct / 100.0) * max_marks
-        thresh_55 = 0.55 * max_marks
+        # rounded to 10 decimals so 55% of 7 is 3.85 (not 3.8500000000000005) and a mark of 3.85 passes, as in Excel
+        thresh_pass = round((passing_pct / 100.0) * max_marks, 10)
+        thresh_55 = round(0.55 * max_marks, 10)
 
         c_pass = sum(1 for s in valid_scores if s >= thresh_pass)
         c55 = sum(1 for s in valid_scores if s >= thresh_55)
@@ -280,7 +281,8 @@ class CopoCalculator:
                     col_correlations.append(0)
 
             corr_sum = sum(col_correlations)
-            avg_corr = round_half_up(corr_sum / n_co, 2)
+            mapped = sum(1 for c in col_correlations if c > 0)      # average of the numbers present, not of all COs
+            avg_corr = round_half_up(corr_sum / mapped, 2) if mapped else 0.0
 
             usable = [(c, b.final_attainment) for c, b in zip(col_correlations, co_breakdowns) if c > 0 and b.has_direct_data]
             usable_sum = sum(c for c, _ in usable)

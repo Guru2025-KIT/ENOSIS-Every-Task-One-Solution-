@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import '../../../defaulter_letters/presentation/screens/defaulter_letters_screen.dart';
 import 'package:provider/provider.dart';
 import '../../../../core/auth/auth_session.dart';
 import '../../../../core/theme/app_colors.dart';
@@ -157,6 +158,14 @@ class _DashboardScreenState extends State<DashboardScreen> {
         Navigator.of(context).push(
           MaterialPageRoute(builder: (_) => const CareerAdvancementScreen()),
         );
+        break;
+      case 'Defaulter Letters':
+        if (widget.onNavigateTab != null) {
+          widget.onNavigateTab!(7); // Defaulter Letters tab
+        } else {
+          Navigator.of(context).push(
+              MaterialPageRoute(builder: (_) => const DefaulterLettersScreen()));
+        }
         break;
       default:
         break;
@@ -1314,6 +1323,13 @@ class _DashboardScreenState extends State<DashboardScreen> {
         actionLabel: 'View Growth',
         icon: Icons.workspace_premium_outlined,
         accentColor: Color(0xFF8B5CF6),
+      ),
+      const WorkspaceActionItem(
+        title: 'Defaulter Letters',
+        subtitle: 'Attendance letters to parents from Excel',
+        actionLabel: 'Generate Letters',
+        icon: Icons.mail_outline,
+        accentColor: Color(0xFFB45309),
       ),
     ];
     final yourWorkspaceSection = Column(

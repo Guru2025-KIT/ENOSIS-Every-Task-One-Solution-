@@ -543,8 +543,6 @@ def parse_cell(cell: Any) -> List[Dict[str, str]]:
     facs, rooms, batches = align(facs), align(rooms), align(batches)
     out = []
     for i in range(n):
-        if subs[i].lower() in FREE_WORDS or subs[i].lower() == "break":
-            continue
         b = batches[i]
         out.append({"subject": subs[i], "faculty": facs[i], "room": rooms[i],
                     "batch": "" if b.lower() in ("all", "-", "") or b.lower().startswith("track") else b})
@@ -552,7 +550,7 @@ def parse_cell(cell: Any) -> List[Dict[str, str]]:
 
 
 def _sig(items: List[Dict[str, str]]) -> Tuple:
-    return tuple(sorted((i["subject"], i["faculty"], i["room"], i["batch"]) for i in items))
+    return tuple((i["subject"], i["faculty"], i["room"], i["batch"]) for i in items)
 
 
 def teaching_columns(time_slots: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -908,7 +906,7 @@ def draw_page(c: canvas.Canvas, *, grid: Dict[str, List[str]], days: List[str], 
             c.rect(tx, ly - leg_row_h, tbl_w, leg_row_h, stroke=0, fill=1)
             c.setFillColor(colors.white)
             c.setFont("Helvetica-Bold", fs)
-            for hx, ht in ((tx, "Short form"), (tx + w1, "Subject"), (tx + w1 + w2, "Faculty")):
+            for hx, ht in ((tx, "Short form"), (tx + w1, "Subject"), (tx + w1 + w2, legend_other_label)):
                 c.drawString(hx + 3, ly - leg_row_h + 3.4, ht)
             for ri, e in enumerate(chunk):
                 ry = ly - (ri + 2) * leg_row_h
@@ -920,7 +918,10 @@ def draw_page(c: canvas.Canvas, *, grid: Dict[str, List[str]], days: List[str], 
                 c.line(tx + w1, ry, tx + w1, ry + leg_row_h)
                 c.line(tx + w1 + w2, ry, tx + w1 + w2, ry + leg_row_h)
                 sa = subj_ab.get(e["subject"], e["subject"])
-                facs = "; ".join(f"{fac_ab.get(f, short_person(f))} - {f}" for f in e["faculty"])
+                if legend_other_label == "Faculty":
+                    facs = "; ".join(f"{fac_ab.get(f, short_person(f))} - {f}" for f in e["faculty"])
+                else:                                   # faculty view: the 2nd field is the class, shown in full
+                    facs = "; ".join(e["faculty"])
                 c.setFillColor(colors.HexColor("#0F172A"))
                 c.setFont("Helvetica-Bold", fs)
                 c.drawString(tx + 3, ry + 3.2, _fit(sa, "Helvetica-Bold", w1 - 6))
@@ -988,13 +989,19 @@ def render_pdf(*, views: "OrderedDict[str, Dict[str, List[str]]]", days: List[st
                 seen_s.append(it["subject"])
                 seen_f.extend(f for f in re.split(r",\s*", it["faculty"]) if f)
     subj_ab, fac_ab = subject_abbrevs(seen_s), person_abbrevs(seen_f)
+    other_label = "Faculty"
+    if view_type == "faculty":
+        # a teacher's page lists the CLASS in the second line: keep class names whole, label the key column "Class"
+        fac_ab = {f: f for f in seen_f}
+        other_label = "Class"
     for name, grid in views.items():
         label = {"class": "Class", "faculty": "Faculty", "room": "Room"}.get(view_type, "")
         draw_page(c, grid=grid, days=days, time_slots=trim_unused_tail(grid, days, time_slots), header=header,
                   view_line=f"{label}: {name}" if label else name,
                   class_teacher=class_teachers.get(name, "") if view_type == "class" else "",
                   signatures=signatures, combined_keys=combined.get(name, set()),
-                  show_room_line=(view_type == "class"), subj_ab=subj_ab, fac_ab=fac_ab)
+                  show_room_line=(view_type == "class"), subj_ab=subj_ab, fac_ab=fac_ab,
+                  legend_other_label=other_label)
         c.showPage()          # exactly one page per view
     c.save()
     return buf.getvalue()

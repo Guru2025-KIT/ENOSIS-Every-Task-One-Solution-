@@ -107,6 +107,7 @@ class CopoCalculationRequest(BaseModel):
     survey: ExitSurveyData
     co_descriptions: List[str] = Field(default_factory=list)  # 'CO1: statement', ...
     report_header: Dict[str, str] = {}   # college / department / faculty text for report headers
+    action_plan: Optional[Dict[str, Any]] = None  # non-attainment analysis shown on the 'CO Action Plan' sheet
 
 # ─── OUTPUT MODELS ────────────────────────────────────────────────────────────
 

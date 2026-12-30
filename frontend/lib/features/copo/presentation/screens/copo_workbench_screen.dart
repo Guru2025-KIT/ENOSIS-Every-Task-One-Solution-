@@ -1,4 +1,6 @@
 import 'dart:async';
+import 'dart:convert';
+import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../../../../core/auth/auth_session.dart';
@@ -11,6 +13,12 @@ import '../../data/copo_number_format.dart';
 import '../../data/copo_repository.dart';
 import '../../data/copo_spreadsheet_service.dart';
 import '../widgets/copo_matrix_grid.dart';
+import '../widgets/copo_question_setup_grid.dart';
+import '../widgets/copo_screenshot_card.dart';
+import '../widgets/copo_subject_picture_import.dart';
+import '../widgets/copo_survey_import_dialog.dart';
+import 'package:file_picker/file_picker.dart';
+import '../widgets/copo_action_plan_stage.dart';
 
 class CopoWorkbenchScreen extends StatefulWidget {
   final bool initialMappingStarted;
@@ -51,6 +59,7 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
   int _lastTabIndex = 0;
   bool _reverting = false;
   bool _alertOpen = false;
+  int _coEpoch = 0; // bumps when the CO texts are replaced from a picture
   int _marksEpoch = 0; // bumps whenever marks change from outside the text boxes
   final Map<String, String> _surveyErrors = {};
   final Set<String> _cellErrors = {};
@@ -147,10 +156,11 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
     'ESE',
     'Exit Survey',
     'Attainment Report',
+    'Action Plan',
   ];
 
   void _goToTab(int index) {
-    if (index >= 0 && index < 8) {
+    if (index >= 0 && index < 9) {
       _tabController.animateTo(index);
     }
   }
@@ -158,7 +168,7 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
   @override
   void initState() {
     super.initState();
-    _tabController = TabController(length: 8, vsync: this);
+    _tabController = TabController(length: 9, vsync: this);
     _tabController.addListener(_onTabChanged);
     _repository.ensureInitialized();
     final active = _repository.activeCourse;
@@ -288,19 +298,6 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
     if (_recalcTimer != null) _recalculate();
   }
 
-  void _resetToSample() {
-    setState(() {
-      _repository.initializeWithSampleData();
-      _recalculate();
-    });
-    ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(
-        content:
-            Text('Loaded standard DBE sample course dataset with 30 students.'),
-        behavior: SnackBarBehavior.floating,
-      ),
-    );
-  }
 
   Future<void> _syncSliIndirectData() async {
     ScaffoldMessenger.of(context).showSnackBar(
@@ -767,27 +764,6 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
               _loadCatalog();
             },
           ),
-          PopupMenuButton<String>(
-            tooltip: 'More',
-            icon: const Icon(Icons.more_vert, size: 20),
-            onSelected: (v) {
-              if (v == 'demo') {
-                _resetToSample();
-                setState(() {
-                  _selectedCourse = const CourseInfo(
-                      code: 'CS201',
-                      name: 'Data Structures & Algorithms (demo)',
-                      year: 'S.Y. B.Tech',
-                      semester: 'Semester IV');
-                  _hasStartedMapping = true;
-                });
-              }
-            },
-            itemBuilder: (_) => const [
-              PopupMenuItem(
-                  value: 'demo', child: Text('Try with demo marks (not saved)')),
-            ],
-          ),
           const SizedBox(width: 4),
         ],
       ),
@@ -1213,6 +1189,9 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
     int credits = 3;
     String? error;
     bool saving = false;
+    List<List<int>>? picMatrix;
+    Uint8List? picBytes;
+    String? picName;
 
     final added = await showDialog<CourseInfo>(
       context: context,
@@ -1232,6 +1211,35 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
                       'Use this for a subject that is not in your workload sheet. It is added to your own list only.',
                       style: TextStyle(
                           fontSize: 12.5, color: AppColors.textSecondary),
+                    ),
+                    const SizedBox(height: 14),
+                    CopoSubjectPictureImport(
+                      repository: _repository,
+                      columnNames: poColumnNames,
+                      matrix: picMatrix,
+                      fileName: picName,
+                      onMatrixEdited: () => setDlg(() {}),
+                      onCleared: () => setDlg(() {
+                        picMatrix = null;
+                        picBytes = null;
+                        picName = null;
+                      }),
+                      onRead: (r) => setDlg(() {
+                        for (final c in coCtls) {
+                          c.dispose();
+                        }
+                        coCtls
+                          ..clear()
+                          ..addAll([
+                            for (final t in r.statements.take(10)) TextEditingController(text: t)
+                          ]);
+                        if (nameCtl.text.trim().isEmpty && r.courseTitle.isNotEmpty) nameCtl.text = r.courseTitle;
+                        if (codeCtl.text.trim().isEmpty && r.courseCode.isNotEmpty) codeCtl.text = r.courseCode;
+                        picMatrix = r.matrix;
+                        picBytes = r.bytes;
+                        picName = r.fileName;
+                        error = null;
+                      }),
                     ),
                     const SizedBox(height: 14),
                     TextField(
@@ -1390,9 +1398,13 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
                     : () async {
                         final name = nameCtl.text.trim();
                         final cos = <String>[];
+                        final keptRows = <int>[]; // picture matrix rows that belong to the kept outcomes
                         for (int i = 0; i < coCtls.length; i++) {
                           final t = coCtls[i].text.trim();
-                          if (t.isNotEmpty) cos.add('CO${cos.length + 1}: $t');
+                          if (t.isNotEmpty) {
+                            cos.add('CO${cos.length + 1}: $t');
+                            keptRows.add(i);
+                          }
                         }
                         if (name.length < 2) {
                           setDlg(() => error = 'Enter the subject name.');
@@ -1423,6 +1435,16 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
                             saving = false;
                           });
                           return;
+                        }
+                        if (picMatrix != null && picBytes != null) {
+                          _repository.pendingImports[course.code] = {
+                            'matrix': [
+                              for (final i in keptRows)
+                                if (i < picMatrix!.length) picMatrix![i] else List<int>.filled(14, 0)
+                            ],
+                            'b64': base64Encode(picBytes!),
+                            'name': picName ?? '',
+                          };
                         }
                         Navigator.pop(ctx, course);
                       },
@@ -1675,9 +1697,9 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
                     borderRadius: BorderRadius.circular(8)),
               ),
               icon: const Icon(Icons.picture_as_pdf_outlined, size: 14),
-              label: const Text('Export PDF',
+              label: const Text('Action Plan & Export',
                   style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold)),
-              onPressed: () => _exportPdfReport(report),
+              onPressed: () => _goToTab(8),
             ),
             const SizedBox(width: 6),
             OutlinedButton.icon(
@@ -1711,7 +1733,7 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
                     _showAttainmentConfigDialog();
                     break;
                   case 'pdf':
-                    _exportPdfReport(report);
+                    _goToTab(8);
                     break;
                   case 'switch':
                     setState(() => _hasStartedMapping = false);
@@ -1740,7 +1762,7 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
                       Icon(Icons.picture_as_pdf_outlined,
                           size: 18, color: AppColors.primary),
                       SizedBox(width: 10),
-                      Text('Export PDF Report'),
+                      Text('Action Plan & Export'),
                     ],
                   ),
                 ),
@@ -1778,8 +1800,8 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
             IconButton(
               icon: const Icon(Icons.picture_as_pdf_outlined,
                   color: Colors.white, size: 20),
-              tooltip: 'Export PDF Report',
-              onPressed: () => _exportPdfReport(report),
+              tooltip: 'Action Plan & Export',
+              onPressed: () => _goToTab(8),
             ),
             IconButton(
               icon: const Icon(Icons.swap_horiz_rounded,
@@ -1843,6 +1865,9 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
                 Tab(
                     icon: Icon(Icons.analytics_outlined, size: 15),
                     text: '8. Attainment Report'),
+                Tab(
+                    icon: Icon(Icons.checklist_rtl_rounded, size: 15),
+                    text: '9. Action Plan'),
               ],
             ),
           ),
@@ -1872,6 +1897,16 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
                       report.eseQuestionStats, report.eseCoLevels, 5)),
                   Builder(builder: (_) => _buildExitSurveyTab(report)),
                   Builder(builder: (_) => _buildAttainmentReportTab(report)),
+                  Builder(builder: (_) => CopoActionPlanStage(
+                        repository: _repository,
+                        report: report,
+                        onChanged: () {
+                          setState(() {});
+                          _repository.scheduleSave();
+                        },
+                        onExportPdf: () => _exportPdfReport(report),
+                        onExportExcel: _downloadExcelReport,
+                      )),
                 ],
               ),
             ),
@@ -1883,7 +1918,7 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
 
   Widget _buildCategorizedCategoryBar() {
     final currentIdx = _tabController.index;
-    final activeCat = currentIdx <= 5 ? 0 : (currentIdx == 6 ? 1 : 2);
+    final activeCat = currentIdx <= 5 ? 0 : (currentIdx == 6 ? 1 : 2); // 7 and 8: summary + action plan
 
     return Container(
       width: double.infinity,
@@ -2308,6 +2343,20 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
+          CopoScreenshotCard(
+            key: ValueKey('shot_${_repository.master.courseCode}'),
+            repository: _repository,
+            columnNames: poColumnNames,
+            onPictureChanged: () => _repository.scheduleSave(),
+            onApplied: () {
+              setState(() {
+                _coEpoch++;
+                _recalculate();
+              });
+              _repository.scheduleSave();
+            },
+          ),
+          const SizedBox(height: 16),
           // ─── STEP 1A: COURSE OUTCOME DEFINITIONS (CO1 - CO5) ────────────────
           Card(
             shape:
@@ -2391,7 +2440,7 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
                           Expanded(
                             child: TextFormField(
                               key: ValueKey(
-                                  'co_${_repository.master.courseCode}_${_repository.coCount}_$i'),
+                                  'co_${_repository.master.courseCode}_${_repository.coCount}_${_coEpoch}_$i'),
                               initialValue:
                                   i < _repository.coDescriptions.length
                                       ? _repository.coDescriptions[i]
@@ -2524,11 +2573,16 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
 
   double _calculateColumnAvg(int col) {
     double sum = 0.0;
+    int mapped = 0;
     final n = _repository.coCount;
     for (int r = 0; r < n; r++) {
-      sum += _repository.matrix[r][col];
+      final v = _repository.matrix[r][col];
+      if (v > 0) {
+        sum += v;
+        mapped++;
+      }
     }
-    return n > 0 ? sum / n : 0.0;
+    return mapped > 0 ? sum / mapped : 0.0;
   }
 
   Color _getColorForMatrixVal(int val) {
@@ -2720,16 +2774,6 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
                                   foregroundColor: Colors.white,
                                   padding: const EdgeInsets.symmetric(
                                       horizontal: 18, vertical: 10),
-                                ),
-                              ),
-                              OutlinedButton.icon(
-                                onPressed: _resetToSample,
-                                icon: const Icon(Icons.playlist_add_check,
-                                    size: 16),
-                                label: const Text('Load Demo Dataset'),
-                                style: OutlinedButton.styleFrom(
-                                  padding: const EdgeInsets.symmetric(
-                                      horizontal: 16, vertical: 10),
                                 ),
                               ),
                             ],
@@ -3392,7 +3436,8 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
                     ),
                   ),
                   ElevatedButton.icon(
-                    onPressed: _isProcessing
+                    onPressed: _isProcessing ||
+                            !CopoQuestionSetupGrid.isComplete(exam.questions)
                         ? null
                         : () => _handleUploadQuestionWiseMarks(exam),
                     icon: const Icon(Icons.upload_file, size: 16),
@@ -3433,12 +3478,12 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
                           Text(
-                              'Step 1: ${exam.examType} Questions & CO Mapping',
+                              'Step 1: ${exam.examType} Question Set-up (do this before uploading the marks sheet)',
                               style: AppTypography.h3
                                   .copyWith(fontWeight: FontWeight.bold)),
                           const SizedBox(height: 4),
                           Text(
-                              'Add the questions, set max marks and map EVERY question to a Course Outcome (CO). Each CO is calculated separately from its own questions, then averaged.',
+                              'Enter the number of questions, map each question to a Course Outcome (CO) and type its maximum marks. Drag the corner square of a cell to fill the next questions. The marks sheet can be uploaded once every question has a CO and marks.',
                               style: AppTypography.caption
                                   .copyWith(color: AppColors.textSecondary)),
                         ],
@@ -3470,121 +3515,22 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
                     },
                   ),
                   const SizedBox(height: 14),
-                  Wrap(
-                    spacing: 12,
-                    runSpacing: 10,
-                    children: exam.questions.map((q) {
-                      return Container(
-                        padding: const EdgeInsets.symmetric(
-                            horizontal: 12, vertical: 8),
-                        decoration: BoxDecoration(
-                          color: AppColors.surfaceVariant,
-                          borderRadius: BorderRadius.circular(8),
-                          border: Border.all(
-                              color: q.coTag.isEmpty
-                                  ? AppColors.error
-                                  : AppColors.primary.withValues(alpha: 0.3)),
-                        ),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Text(q.questionId,
-                                style: const TextStyle(
-                                    fontWeight: FontWeight.bold,
-                                    fontSize: 13,
-                                    color: AppColors.primary)),
-                            const SizedBox(width: 8),
-                            DropdownButton<String>(
-                              value: q.coTag.isEmpty ? null : q.coTag,
-                              hint: const Text('Map CO',
-                                  style: TextStyle(
-                                      color: AppColors.error,
-                                      fontWeight: FontWeight.bold,
-                                      fontSize: 12)),
-                              isDense: true,
-                              underline: const SizedBox(),
-                              style: const TextStyle(
-                                  fontWeight: FontWeight.bold,
-                                  color: AppColors.primary,
-                                  fontSize: 12),
-                              items: _repository.coIds
-                                  .map((co) => DropdownMenuItem(
-                                      value: co, child: Text(co)))
-                                  .toList(),
-                              onChanged: (val) {
-                                if (val != null) {
-                                  setState(() {
-                                    q.coTag = val;
-                                    _recalculate();
-                                  });
-                                }
-                              },
-                            ),
-                            const SizedBox(width: 8),
-                            DropdownButton<double>(
-                              value: q.maxMarks,
-                              isDense: true,
-                              underline: const SizedBox(),
-                              style: const TextStyle(
-                                  fontSize: 12,
-                                  color: AppColors.textPrimary,
-                                  fontWeight: FontWeight.w600),
-                              items: () {
-                                final markList = <double>{
-                                  ...List.generate(
-                                      20, (i) => (i + 1).toDouble()),
-                                  q.maxMarks,
-                                }.toList()
-                                  ..sort();
-                                return markList
-                                    .map((m) => DropdownMenuItem(
-                                        value: m, child: Text('${_fmtNum(m)}M')))
-                                    .toList();
-                              }(),
-                              onChanged: (val) {
-                                if (val != null) {
-                                  setState(() {
-                                    q.maxMarks = val;
-                                    _recalculate();
-                                  });
-                                }
-                              },
-                            ),
-                            const SizedBox(width: 4),
-                            InkWell(
-                              key: Key('question_text_${exam.examType}_${q.questionId}'),
-                              onTap: () => _editQuestionText(q),
-                              child: Tooltip(
-                                message: q.text.isEmpty
-                                    ? 'Add the question text (shown in the report)'
-                                    : q.text,
-                                child: Icon(Icons.notes,
-                                    size: 16,
-                                    color: q.text.isEmpty
-                                        ? AppColors.textTertiary
-                                        : AppColors.primary),
-                              ),
-                            ),
-                            if (exam.questions.length > 1) ...[
-                              const SizedBox(width: 4),
-                              InkWell(
-                                onTap: () {
-                                  setState(() {
-                                    exam.questions.remove(q);
-                                    _cellErrors.removeWhere((k) =>
-                                        k.endsWith('|${q.questionId}') &&
-                                        k.startsWith('${exam.examType}|'));
-                                    _recalculate();
-                                  });
-                                },
-                                child: const Icon(Icons.close,
-                                    size: 16, color: AppColors.error),
-                              ),
-                            ],
-                          ],
-                        ),
-                      );
-                    }).toList(),
+                  CopoQuestionSetupGrid(
+                    key: ValueKey('qsetup_${exam.examType}_${_repository.master.courseCode}'),
+                    examType: exam.examType,
+                    questions: exam.questions,
+                    coIds: _repository.coIds,
+                    onEditText: _editQuestionText,
+                    onChanged: () {
+                      setState(() {
+                        final ids = exam.questions.map((q) => q.questionId).toSet();
+                        _cellErrors.removeWhere((k) {
+                          if (!k.startsWith('${exam.examType}|')) return false;
+                          return !ids.contains(k.split('|').last);
+                        });
+                        _recalculate();
+                      });
+                    },
                   ),
                 ],
               ),
@@ -3977,6 +3923,47 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
               ],
             ),
           ),
+          const SizedBox(height: 12),
+          Card(
+            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+            child: Padding(
+              padding: const EdgeInsets.all(16),
+              child: Wrap(
+                spacing: 14,
+                runSpacing: 10,
+                alignment: WrapAlignment.spaceBetween,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: 620),
+                    child: const Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text('Import Google Forms responses (Excel)',
+                            style: TextStyle(fontWeight: FontWeight.bold, fontSize: 14)),
+                        SizedBox(height: 2),
+                        Text(
+                            'Upload the .xlsx / .xls file downloaded from your Google Form. The questions are found '
+                            'automatically and the Strongly Agree, Agree and Neutral answers are counted. You see a '
+                            'preview and confirm before anything is filled in.',
+                            style: TextStyle(fontSize: 12, color: AppColors.textSecondary)),
+                      ],
+                    ),
+                  ),
+                  OutlinedButton.icon(
+                    key: const Key('survey_excel_import'),
+                    onPressed: (_isProcessing ||
+                            _repository.roster.isEmpty ||
+                            _repository.config.indirectWeightPercent <= 0)
+                        ? null
+                        : _importSurveyExcel,
+                    icon: const Icon(Icons.upload_file, size: 18),
+                    label: const Text('Import Excel responses'),
+                  ),
+                ],
+              ),
+            ),
+          ),
           const SizedBox(height: 20),
           Text('Course Exit Survey (Indirect Attainment)',
               style: AppTypography.h3.copyWith(fontWeight: FontWeight.bold)),
@@ -4094,6 +4081,45 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
     );
   }
 
+  Future<void> _importSurveyExcel() async {
+    setState(() => _isProcessing = true);
+    try {
+      final file = await FilePicker.pickFile(
+        type: FileType.custom,
+        allowedExtensions: ['xlsx', 'xls', 'csv'],
+      );
+      if (file == null) return;
+      final bytes = await file.readAsBytes();
+      final (result, error) = await _repository.parseSurveySheet(bytes, file.name);
+      if (result == null) {
+        _toast(error ?? 'The survey file could not be read.', error: true);
+        return;
+      }
+      if (!mounted) return;
+      final picked = await CopoSurveyImportDialog.show(context,
+          result: result, coIds: _repository.coIds, studentCount: _repository.roster.length);
+      if (picked == null || picked.isEmpty) return;
+      setState(() {
+        for (final resp in _repository.surveyResponses) {
+          final c = picked[resp.coId];
+          if (c == null) continue;
+          resp.stronglyAgree3 = c.stronglyAgree;
+          resp.agree2 = c.agree;
+          resp.neutral1 = c.neutral;
+        }
+        _surveyErrors.clear();
+        _marksEpoch++;
+      });
+      _recalculate();
+      _repository.scheduleSave();
+      _toast('Survey counts imported for ${picked.keys.join(', ')}. You can still edit the numbers by hand.');
+    } catch (e) {
+      _toast('The survey file could not be opened.', error: true);
+    } finally {
+      if (mounted) setState(() => _isProcessing = false);
+    }
+  }
+
   double? _surveyScore(ExitSurveyCoData resp) {
     final tot = resp.stronglyAgree3 + resp.agree2 + resp.neutral1;
     if (tot == 0) return null;
@@ -4197,6 +4223,7 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
                   runSpacing: 10,
                   children: [
                     ElevatedButton.icon(
+                      key: const Key('report_to_action_plan'),
                       style: ElevatedButton.styleFrom(
                         backgroundColor: AppColors.secondary,
                         foregroundColor: Colors.white,
@@ -4206,31 +4233,13 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
                         shape: RoundedRectangleBorder(
                             borderRadius: BorderRadius.circular(10)),
                       ),
-                      icon: const Icon(Icons.print_rounded, size: 18),
+                      icon: const Icon(Icons.arrow_forward_rounded, size: 18),
                       label: const Text(
-                        'Print / Save as PDF Report',
+                        'Report ready: continue to Action Plan',
                         style: TextStyle(
                             fontWeight: FontWeight.bold, fontSize: 13),
                       ),
-                      onPressed: () => _exportPdfReport(report),
-                    ),
-                    ElevatedButton.icon(
-                      style: ElevatedButton.styleFrom(
-                        backgroundColor: Colors.white.withValues(alpha: 0.18),
-                        foregroundColor: Colors.white,
-                        elevation: 0,
-                        padding: const EdgeInsets.symmetric(
-                            horizontal: 16, vertical: 12),
-                        shape: RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(10)),
-                      ),
-                      icon: const Icon(Icons.table_chart_outlined, size: 18),
-                      label: const Text(
-                        'Download Excel (with charts)',
-                        style: TextStyle(
-                            fontWeight: FontWeight.bold, fontSize: 12.5),
-                      ),
-                      onPressed: _downloadExcelReport,
+                      onPressed: () => _goToTab(8),
                     ),
                     OutlinedButton.icon(
                       style: OutlinedButton.styleFrom(
@@ -5020,7 +5029,7 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
               borderRadius: BorderRadius.circular(6),
             ),
             child: Text(
-              'STAGE ${currentStep + 1} OF 8',
+              'STAGE ${currentStep + 1} OF 9',
               style: const TextStyle(
                 color: AppColors.secondary,
                 fontWeight: FontWeight.w800,
@@ -5049,7 +5058,7 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
   Widget _buildWorkbenchBottomBar(CopoAttainmentReport report) {
     final currentIndex = _tabController.index;
     final hasPrev = currentIndex > 0;
-    final hasNext = currentIndex < 7;
+    final hasNext = currentIndex < 8;
     final prevTitle =
         hasPrev ? _stepNames[currentIndex - 1] : 'Course Selection';
     final nextTitle = hasNext ? _stepNames[currentIndex + 1] : 'Recalculate';
@@ -5122,7 +5131,7 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
                   ScaffoldMessenger.of(context).showSnackBar(
                     const SnackBar(
                       content: Text(
-                          'Attainment report is fully computed across all 8 stages.'),
+                          'Attainment report and action plan are ready across all 9 stages.'),
                       backgroundColor: AppColors.success,
                       behavior: SnackBarBehavior.floating,
                     ),
@@ -5136,7 +5145,7 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
               children: [
                 Row(
                   mainAxisSize: MainAxisSize.min,
-                  children: List.generate(8, (i) {
+                  children: List.generate(9, (i) {
                     final isCurrent = i == currentIndex;
                     final isPast = i < currentIndex;
                     return InkWell(
@@ -5161,7 +5170,7 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
                 ),
                 const SizedBox(width: 8),
                 Text(
-                  '${currentIndex + 1}/8',
+                  '${currentIndex + 1}/9',
                   style: const TextStyle(
                     fontWeight: FontWeight.bold,
                     fontSize: 12,
@@ -6243,6 +6252,7 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
     h.courseTotalMarks = m.courseTotalMarks > 0 ? m.courseTotalMarks : m.examMarksTotal;
     h.coDescriptions = List<String>.from(m.coDescriptions);
     h.roster = List<StudentRosterItem>.from(m.roster);
+    h.actionPlan = m.actionPlanIsCurrent ? m.actionPlan : null;
     h.survey = [
       for (final r in m.surveyResponses)
         ExitSurveyCoData(

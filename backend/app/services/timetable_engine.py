@@ -76,7 +76,6 @@ class TimetableEngine:
         self.virtual_class_names: List[str] = []
         self.virtual_lab_names: List[str] = []
         self._lock_extra = defaultdict(set)
-        self._lock_categories: Dict[str, str] = {}
 
     # ------------------------------------------------------------------ #
     # public                                                               #
@@ -309,7 +308,6 @@ class TimetableEngine:
 
         S = self.S
         self._lock_extra = defaultdict(set)
-        self._lock_categories: Dict[str, str] = {}
         atoms: List[Constraint] = []
         for c in active:
             if c.intent not in ("fixed", "force"):
@@ -501,7 +499,6 @@ class TimetableEngine:
                         subj_day_used.add((c, s.subject, s.batch, slot[0]))
                 fixed_map[s.session_id] = (a.days[0], a.slot_numbers[0])
                 self._lock_rank[s.session_id] = atom_rank.get(id(a), 10**6)
-                self._lock_categories[s.session_id] = str(getattr(a, "category", "") or "")
                 bound.add(s.session_id)
             if groups:
                 continue
@@ -516,7 +513,6 @@ class TimetableEngine:
                                    batch="-", classes=[cls], duration=1, session_index=0)
                 extra.append(ex)
                 self._lock_rank[sid] = atom_rank.get(id(a), 10**6)
-                self._lock_categories[sid] = str(getattr(a, "category", "") or "")
                 fixed_map[sid] = (a.days[0], a.slot_numbers[0])
         # identical sessions (same subject, teacher and classes) cannot meet twice in one slot: they are
         # the weekly repeats of one lecture, so a repeated lock on the same slot binds only the first
@@ -566,19 +562,6 @@ class TimetableEngine:
             buckets[(slot, fac, x.type, x.batch if x.type == "Lab" else "-", x.duration)].append(sid)
         drop: Set[str] = set()
         merged: Dict[str, Any] = {}
-        _SHARED_SUBJ_RE = re.compile(
-            r"\b(mdm|oe|open\s*elective|pe[-\s]*[ivx0-9]*|elective|tpo|hons|honors|minor|audit|constitution|co[-\s]*curricular|shared)\b",
-            re.IGNORECASE,
-        )
-
-        def _is_combined_eligible(x) -> bool:
-            if getattr(x, "joint_group_id", None):
-                return True
-            cat = (getattr(self, "_lock_categories", {}).get(x.session_id, "") or "").lower()
-            if any(k in cat for k in ("institutional", "departmental", "elective", "shared", "combined")):
-                return True
-            return bool(_SHARED_SUBJ_RE.search(x.subject or ""))
-
         for ids in buckets.values():
             if len(ids) < 2:
                 continue
@@ -593,8 +576,6 @@ class TimetableEngine:
             for cl in clusters:
                 if len(cl) < 2:
                     continue
-                if not any(_is_combined_eligible(by_id[i]) for i in cl):
-                    continue  # regular class-level subject: do not merge, let _lock_collisions report the clash
                 keep = by_id[cl[0]]
                 classes = sorted({c for i in cl for c in by_id[i].classes})
                 merged[keep.session_id] = replace(keep, classes=classes, joint_group_id=keep.joint_group_id or f"locked_{cl[0]}")

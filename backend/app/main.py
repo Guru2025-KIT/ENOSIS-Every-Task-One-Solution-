@@ -1,7 +1,7 @@
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.api.routes import auth, timetable, users, todo, documents, ai_assistant, notifications, achievements, voice, sli, sli_analytics, sli_integration, sli_ml, attendance, dashboard, copo, admin
+from app.api.routes import auth, timetable, users, todo, documents, ai_assistant, notifications, achievements, voice, sli, sli_analytics, sli_integration, sli_ml, attendance, dashboard, copo, admin, defaulter_letters
 from app.core.config import settings
 from app.db.base import Base, engine
 
@@ -17,6 +17,7 @@ from app.models import (  # noqa: F401
     sli as sli_models,  # Student Learning Intelligence tables
     attendance as attendance_models,  # Lecture Attendance tables
     copo as copo_models,  # CO-PO custom courses + saved course records
+    defaulter as defaulter_models,  # Defaulter Letters: saved Word templates
 )
 
 # Creates tables if they don't already exist with retry logic so server doesn't crash
@@ -69,6 +70,7 @@ app.include_router(attendance.router)
 app.include_router(dashboard.router)
 app.include_router(copo.router)
 app.include_router(admin.router)
+app.include_router(defaulter_letters.router)
 
 
 @app.get("/")

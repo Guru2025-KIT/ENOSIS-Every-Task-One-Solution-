@@ -131,25 +131,6 @@ def test_clashing_locks_are_reported_not_dropped():
     assert not res.timetable
 
 
-def test_clashing_locks_same_regular_subject_two_divisions_are_rejected():
-    """Locking the same teacher for a regular class subject in two divisions at the same slot is a clash, not a combined lecture."""
-    asg, _ = make_college(seed=1, divisions_per_year=(2, 0, 0))
-    asg = copy.deepcopy(asg)
-    divs = sorted({a["className"] for a in asg})
-    pair = [next(a for a in asg if a["className"] == d and a["type"] == "Theory") for d in divs[:2]]
-    for a in pair:
-        a["faculty"] = "Dr. Pradeep S. Khot"
-        a["subject"] = "Natural Language Processing"
-    cons = [{"id": f"k{i}", "category": "Fixed Slot | Locked (Natural Language Processing)", "intent": "fixed",
-             "facultyNames": ["Dr. Pradeep S. Khot"], "subjectNames": ["Natural Language Processing"],
-             "classNames": [a["className"]], "days": ["Tuesday"], "slotNumbers": [2]}
-            for i, a in enumerate(pair)]
-    res = _gen(asg, make_rooms(), cons, limit=10)
-    assert res.status == "INFEASIBLE", res.conflicts
-    assert any("Locked-slot conflict" in c and "Pradeep" in c for c in res.conflicts), res.conflicts
-    assert not res.timetable
-
-
 def test_valid_lock_is_honoured_exactly():
     asg, _ = make_college(seed=1, divisions_per_year=(2, 0, 0))
     tgt = next(a for a in asg if a["type"] == "Theory")

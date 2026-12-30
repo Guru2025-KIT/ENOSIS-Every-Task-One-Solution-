@@ -7,6 +7,7 @@ import '../../../ai_assistant/presentation/screens/ai_assistant_screen.dart';
 import '../../../career/presentation/screens/career_advancement_screen.dart';
 import '../../../copo/presentation/screens/copo_attainment_screen.dart';
 import '../../../copo/presentation/screens/copo_mapping_screen.dart';
+import '../../../defaulter_letters/presentation/screens/defaulter_letters_screen.dart';
 import '../../../faculty_insights/presentation/screens/faculty_insights_screen.dart';
 import '../../../timetable/presentation/screens/generate_timetable_screen.dart';
 import '../../../timetable/presentation/screens/timetable_display_screen.dart';
@@ -66,6 +67,9 @@ class ModulesScreen extends StatelessWidget {
       case 'Career Advancement':
         Navigator.of(context).push(MaterialPageRoute(builder: (_) => const CareerAdvancementScreen()));
         break;
+      case 'Defaulter Letters':
+        Navigator.of(context).push(MaterialPageRoute(builder: (_) => const DefaulterLettersScreen()));
+        break;
       case 'CO-PO Mapping':
         Navigator.of(context).push(MaterialPageRoute(builder: (_) => const CopoMappingScreen()));
         break;
@@ -108,6 +112,11 @@ class ModulesScreen extends StatelessWidget {
         icon: Icons.psychology_outlined,
         label: 'Faculty Insights',
         subtitle: 'Student Learning Intelligence',
+      ),
+      const ModuleItem(
+        icon: Icons.mail_outline,
+        label: 'Defaulter Letters',
+        subtitle: 'Attendance letters to parents',
       ),
       const ModuleItem(
         icon: Icons.workspace_premium_outlined,

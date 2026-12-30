@@ -134,18 +134,23 @@ class _MyDayScreenState extends State<MyDayScreen> {
           Row(
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
-              Row(
-                children: [
-                  const Icon(Icons.insights_rounded, size: 18, color: AppColors.primary),
-                  const SizedBox(width: 8),
-                  Text(
-                    'Overall Productivity',
-                    style: AppTypography.body.copyWith(
-                      fontWeight: FontWeight.bold,
-                      color: AppColors.primary,
+              Flexible(
+                child: Row(
+                  children: [
+                    const Icon(Icons.insights_rounded, size: 18, color: AppColors.primary),
+                    const SizedBox(width: 8),
+                    Flexible(
+                      child: Text(
+                        'Overall Productivity',
+                        overflow: TextOverflow.ellipsis,
+                        style: AppTypography.body.copyWith(
+                          fontWeight: FontWeight.bold,
+                          color: AppColors.primary,
+                        ),
+                      ),
                     ),
-                  ),
-                ],
+                  ],
+                ),
               ),
               Container(
                 padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
@@ -179,7 +184,7 @@ class _MyDayScreenState extends State<MyDayScreen> {
           ),
           const SizedBox(height: 8),
           Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Text(
                 '$completed of $total completed',
@@ -188,12 +193,17 @@ class _MyDayScreenState extends State<MyDayScreen> {
                   color: AppColors.textSecondary,
                 ),
               ),
-              Text(
-                motivationalText,
-                style: AppTypography.caption.copyWith(
-                  color: AppColors.textTertiary,
-                  fontStyle: FontStyle.italic,
-                  fontSize: 11,
+              const SizedBox(width: 12),
+              // Flexible: the sentence wraps instead of pushing the row 1px past the card edge
+              Flexible(
+                child: Text(
+                  motivationalText,
+                  textAlign: TextAlign.right,
+                  style: AppTypography.caption.copyWith(
+                    color: AppColors.textTertiary,
+                    fontStyle: FontStyle.italic,
+                    fontSize: 11,
+                  ),
                 ),
               ),
             ],
@@ -415,7 +425,7 @@ class _MyDayScreenState extends State<MyDayScreen> {
         child: RefreshIndicator(
           onRefresh: () => provider.loadTasks(),
           child: ResponsiveCenter(
-            maxWidth: Responsive.maxContentWidth,
+            maxWidth: 860, // the shared 500px phone width left a narrow strip on desktop
             child: ListView(
               padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
               children: [
@@ -661,7 +671,7 @@ class _MyDayScreenState extends State<MyDayScreen> {
                           ),
                           const SizedBox(width: 8),
                           if (provider.selectedCategory != null)
-                            Container(
+                            Flexible(child: Container(
                               padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
                               decoration: BoxDecoration(
                                 color: AppColors.primarySoft,
@@ -669,12 +679,13 @@ class _MyDayScreenState extends State<MyDayScreen> {
                               ),
                               child: Text(
                                 provider.selectedCategory!,
+                                overflow: TextOverflow.ellipsis,
                                 style: AppTypography.captionBold.copyWith(
                                   color: AppColors.primary,
                                   fontSize: 11,
                                 ),
                               ),
-                            ),
+                            )),
                         ],
                       ),
                     ),

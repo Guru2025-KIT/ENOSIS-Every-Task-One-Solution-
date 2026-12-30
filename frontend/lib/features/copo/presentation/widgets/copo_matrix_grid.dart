@@ -268,12 +268,18 @@ class _CopoMatrixGridState extends State<CopoMatrixGrid> {
     }
   }
 
-  double _avg(int c) {
+  /// Average of the numbers present in the column (sum / mapped cells); null when nothing is mapped.
+  double? _avg(int c) {
     double s = 0;
+    int mapped = 0;
     for (int r = 0; r < widget.coCount; r++) {
-      s += widget.matrix[r][c];
+      final v = widget.matrix[r][c];
+      if (v > 0) {
+        s += v;
+        mapped++;
+      }
     }
-    return widget.coCount > 0 ? s / widget.coCount : 0;
+    return mapped > 0 ? s / mapped : null;
   }
 
   @override
@@ -358,7 +364,7 @@ class _CopoMatrixGridState extends State<CopoMatrixGrid> {
                       SizedBox(
                           width: _cellW,
                           child: Center(
-                              child: Text(_avg(c).toStringAsFixed(1),
+                              child: Text(_avg(c)?.toStringAsFixed(1) ?? '-',
                                   style: const TextStyle(
                                       fontWeight: FontWeight.bold, fontSize: 11, color: AppColors.primary)))),
                   ]),

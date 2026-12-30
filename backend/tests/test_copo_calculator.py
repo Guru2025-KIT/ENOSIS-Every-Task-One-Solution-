@@ -246,3 +246,4 @@ def test_round_half_up_matches_excel_display_and_po_formula():
     assert round_half_up(po2, 2) == 2.14
     # No rounding of the intermediate value may push a 2.1449.. up to 2.15 (double rounding)
     assert round_half_up(round_half_up(2.14496, 10), 2) == 2.14
+

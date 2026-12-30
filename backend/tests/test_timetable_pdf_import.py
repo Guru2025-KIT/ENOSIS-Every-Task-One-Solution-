@@ -145,3 +145,13 @@ def test_upload_works_with_the_apps_own_slot_numbering_and_the_result_can_be_edi
     assert res["ok"] is True
     changed = {c["key"]: c["cell"] for c in res["changed"] if c["class"] == cls}
     assert changed["Wednesday_2"][0] == before["Tuesday_2"][0]      # the lecture really moved (and the other one swapped)
+
+
+def test_faculty_view_pdf_shows_whole_class_names_and_a_class_key():
+    import io
+    import pdfplumber
+    grid = {"Monday_1": ["Data Structures", "SY-AIML-B", "Room 302", ""], "Monday_2": ["Free", "", "", ""]}
+    pdf = render_pdf(views=OrderedDict([("Dr. Some Teacher", grid)]), days=DAYS, time_slots=_slots(), header={}, view_type="faculty")
+    text = pdfplumber.open(io.BytesIO(pdf)).pages[0].extract_text()
+    assert "Faculty: Dr. Some Teacher" in text and "SY-AIML-B" in text
+    assert "Short form" in text and "Class" in text and "Faculty" not in text.split("Short form", 1)[1]

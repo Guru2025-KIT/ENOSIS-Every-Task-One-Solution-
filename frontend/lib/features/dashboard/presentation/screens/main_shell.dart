@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import '../../../defaulter_letters/presentation/screens/defaulter_letters_screen.dart';
 import '../../../../core/auth/auth_session.dart';
 import '../../../../core/theme/app_colors.dart';
 import '../../../../core/theme/app_typography.dart';
@@ -38,6 +39,7 @@ class MainShell extends StatefulWidget {
 
 class _MainShellState extends State<MainShell> {
   int _currentIndex = 0;
+  bool _defaulterOpened = false; // the letters screen is built on first visit, then kept (uploaded sheet stays)
 
   // Tabs for the main layout stack (indexed 0 to 6)
   List<Widget> get _tabs => [
@@ -50,11 +52,17 @@ class _MainShellState extends State<MainShell> {
     const MyDayScreen(),                           // 4: To-Do List
     const FacultyInsightsScreen(),                 // 5: Faculty Insights (ML)
     const ProfileScreen(),                         // 6: Profile
+    _defaulterOpened
+        ? const DefaulterLettersScreen()
+        : const SizedBox.shrink(),                 // 7: Defaulter Letters
   ];
 
   void _setTabIndex(int index) {
     if (index >= 0 && index < _tabs.length) {
-      setState(() => _currentIndex = index);
+      setState(() {
+        _currentIndex = index;
+        if (index == 7) _defaulterOpened = true;
+      });
       if (index == 0) {
         try {
           context.read<DashboardProvider>().loadDashboard();
@@ -172,6 +180,26 @@ class _MainShellState extends State<MainShell> {
                   onTap: () {
                     Navigator.of(sheetContext).pop();
                     _setTabIndex(3);
+                  },
+                ),
+                ListTile(
+                  leading: Container(
+                    padding: const EdgeInsets.all(8),
+                    decoration: BoxDecoration(
+                      color: AppColors.primarySoft,
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                    child: const Icon(Icons.mail_outline,
+                        color: AppColors.primary),
+                  ),
+                  title: Text('Defaulter Letters',
+                      style: AppTypography.bodyMedium
+                          .copyWith(fontWeight: FontWeight.w600)),
+                  subtitle: Text('Attendance letters to parents from Excel',
+                      style: AppTypography.caption),
+                  onTap: () {
+                    Navigator.of(sheetContext).pop();
+                    _setTabIndex(7);
                   },
                 ),
                 ListTile(
@@ -407,6 +435,12 @@ class _MainShellState extends State<MainShell> {
                             onTap: () => _setTabIndex(5),
                           ),
                           _MobileNavPill(
+                            icon: Icons.mail_outline,
+                            label: 'Defaulter Letters',
+                            isActive: _currentIndex == 7,
+                            onTap: () => _setTabIndex(7),
+                          ),
+                          _MobileNavPill(
                             icon: Icons.person_outline,
                             label: 'Profile',
                             isActive: _currentIndex == 6,
@@ -494,6 +528,15 @@ class _MainShellState extends State<MainShell> {
                       label: 'Insights',
                       isActive: _currentIndex == 5,
                       onTap: () => _setTabIndex(5),
+                    ),
+                  ),
+                  Expanded(
+                    child: _NavIconButton(
+                      icon: Icons.mail_outline,
+                      activeIcon: Icons.mail,
+                      label: 'Letters',
+                      isActive: _currentIndex == 7,
+                      onTap: () => _setTabIndex(7),
                     ),
                   ),
                   Expanded(
@@ -636,6 +679,12 @@ class _MainShellState extends State<MainShell> {
                             label: 'Faculty Insights',
                             isActive: _currentIndex == 5,
                             onTap: () => _setTabIndex(5),
+                          ),
+                          _WebTabButton(
+                            icon: Icons.mail_outline,
+                            label: 'Defaulter Letters',
+                            isActive: _currentIndex == 7,
+                            onTap: () => _setTabIndex(7),
                           ),
                           _WebTabButton(
                             icon: Icons.person_outline,

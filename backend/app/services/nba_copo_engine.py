@@ -325,7 +325,8 @@ class MatrixMapper:
                     col_correlations.append(0)
 
             corr_sum = sum(col_correlations)
-            avg_corr = round(corr_sum / 5.0, 2)
+            mapped = sum(1 for c in col_correlations if c > 0)   # average of the numbers present
+            avg_corr = round(corr_sum / mapped, 2) if mapped else 0.0
 
             if corr_sum > 0:
                 weighted_product = sum(
