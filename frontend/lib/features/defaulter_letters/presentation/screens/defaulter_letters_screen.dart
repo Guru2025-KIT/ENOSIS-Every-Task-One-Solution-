@@ -156,31 +156,6 @@ class _DefaulterLettersScreenState extends State<DefaulterLettersScreen> {
     }
   }
 
-  Future<void> _uploadTemplate() async {
-    final file = await FilePicker.pickFile(type: FileType.custom, allowedExtensions: ['docx']);
-    if (file == null) return;
-    final bytes = await file.readAsBytes();
-    final t = await _run('Reading the Word template…',
-        () => DefaulterRepository.uploadTemplate(bytes, file.name));
-    if (t != null) {
-      setState(() {
-        _template = t;
-        _templateError = null;
-        _syncExtraControllers();
-      });
-      _toast('Template "${file.name}" uploaded.');
-      _afterTemplateChanged();
-    }
-  }
-
-  Future<void> _downloadTemplate() async {
-    final bytes = await _run('Preparing the template…', DefaulterRepository.downloadTemplate);
-    if (bytes == null) return;
-    final ok = DefaulterRepository.saveFile('defaulter_letter_template.docx', bytes,
-        'application/vnd.openxmlformats-officedocument.wordprocessingml.document');
-    _toast(ok ? 'Template downloaded.' : 'Downloads work in the web app.', error: !ok);
-  }
-
   Future<void> _resetTemplate() async {
     final ok = await showDialog<bool>(
       context: context,
@@ -471,9 +446,10 @@ class _DefaulterLettersScreenState extends State<DefaulterLettersScreen> {
     return _card(
       _next(),
       'Choose your letter',
-      'Start with the ready-made letter, edit it in the designer, or upload your own Word (.docx) letter. '
-          'Student name, parent name, address, mobile and attendance are filled in for every student automatically; '
-          'the rest of the letter stays as you wrote it. Every letter is fitted on one page.',
+      'Customise your letter in the designer (logo, college name, body text, date, and signatures). '
+          'Your designed template is saved for your account and can be edited anytime. '
+          'Student name, parent name, address, mobile and attendance are filled in for every student automatically, '
+          'and every letter is auto-sized to fit on one page.',
       Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
         Text(sourceText, style: const TextStyle(fontWeight: FontWeight.w600)),
         const SizedBox(height: 8),
@@ -498,19 +474,9 @@ class _DefaulterLettersScreenState extends State<DefaulterLettersScreen> {
           ElevatedButton.icon(
             onPressed: _busy ? null : _openDesigner,
             icon: const Icon(Icons.edit_note, size: 18),
-            label: const Text('Design template'),
+            label: Text(source == 'designer' ? 'Edit template' : 'Design template'),
             style: ElevatedButton.styleFrom(
                 backgroundColor: AppColors.primary, foregroundColor: Colors.white),
-          ),
-          OutlinedButton.icon(
-            onPressed: _busy ? null : _uploadTemplate,
-            icon: const Icon(Icons.upload_file, size: 18),
-            label: const Text('Upload Word template'),
-          ),
-          OutlinedButton.icon(
-            onPressed: _busy ? null : _downloadTemplate,
-            icon: const Icon(Icons.download_outlined, size: 18),
-            label: const Text('Download template (.docx)'),
           ),
           if (source != 'default')
             TextButton(onPressed: _busy ? null : _resetTemplate, child: const Text('Use starter')),

@@ -54,6 +54,7 @@ class LetterPaper extends StatelessWidget {
               TextSpan(
                 text: (r['text'] ?? '').toString(),
                 style: TextStyle(
+                    fontSize: (r['size'] as num?)?.toDouble(),
                     fontWeight: r['bold'] == true ? FontWeight.bold : FontWeight.normal),
               ),
           ],

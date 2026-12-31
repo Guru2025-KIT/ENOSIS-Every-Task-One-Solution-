@@ -1000,13 +1000,23 @@ def build_template_docx(design: Optional[Dict[str, Any]]) -> bytes:
             lp.add_run().add_picture(io.BytesIO(logo), width=Cm(logo_w), height=Cm(logo_h))
         rp = right.paragraphs[0]
         rp.alignment = WD_ALIGN_PARAGRAPH.CENTER
-        hsize = float(d["font_size"])
-        if d["header_title"]:
-            _font(rp.add_run(d["header_title"]), latin, deva, hsize + 2, True)
+        # Auto-resize college name & subtitle proportionally to the planned letter font size and title length
+        title_str = d["header_title"]
+        title_len = len(title_str)
+        base_h = max(9.5, min(float(d["font_size"]), size + 1.0))
+        if title_len > 60:
+            title_size = max(10.0, base_h - 0.5)
+        elif title_len > 42:
+            title_size = base_h + 1.0
+        else:
+            title_size = base_h + 2.5
+        if title_str:
+            _font(rp.add_run(title_str), latin, deva, title_size, True)
         if d["header_subtitle"]:
-            sp = right.add_paragraph() if d["header_title"] else rp
+            sub_size = max(9.0, min(base_h, title_size - 1.5))
+            sp = right.add_paragraph() if title_str else rp
             sp.alignment = WD_ALIGN_PARAGRAPH.CENTER
-            _font(sp.add_run(d["header_subtitle"]), latin, deva, hsize, True)
+            _font(sp.add_run(d["header_subtitle"]), latin, deva, sub_size, True)
         first._p.getparent().remove(first._p)
         rule = hdr.add_paragraph()
         rule.paragraph_format.space_before = Pt(0)
@@ -1085,7 +1095,11 @@ def _describe_paragraph(p: Paragraph, part=None) -> Dict[str, Any]:
     runs = []
     for r in p.runs:
         if r.text:
-            runs.append({"text": r.text.replace("\t", "    "), "bold": bool(r.bold)})
+            runs.append({
+                "text": r.text.replace("\t", "    "),
+                "bold": bool(r.bold),
+                "size": round(r.font.size.pt, 1) if r.font.size else None,
+            })
     a = p.alignment
     align = a.name.lower() if a is not None else "left"
     if align not in ("left", "center", "right", "justify"):
