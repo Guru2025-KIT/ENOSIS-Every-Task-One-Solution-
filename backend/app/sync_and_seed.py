@@ -11,10 +11,31 @@ import app.models.sli
 import app.models.attendance
 import app.models.todo
 
+def _widen_binary_columns():
+    """MySQL only: tables created earlier have a 64 KB BLOB for the saved letter template; make it LONGBLOB."""
+    try:
+        if engine.dialect.name != "mysql":
+            return
+        insp = inspect(engine)
+        if "defaulter_templates" not in insp.get_table_names():
+            return
+        with engine.begin() as conn:
+            row = conn.execute(text(
+                "SELECT DATA_TYPE FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() "
+                "AND TABLE_NAME = 'defaulter_templates' AND COLUMN_NAME = 'docx'")).fetchone()
+            if row and str(row[0]).lower() != "longblob":
+                conn.execute(text("ALTER TABLE defaulter_templates MODIFY docx LONGBLOB NOT NULL"))
+                print("defaulter_templates.docx widened to LONGBLOB")
+    except Exception as err:  # never stop the server for this
+        print(f"Could not widen defaulter_templates.docx: {err}")
+
+
 def sync_database_schema():
     print("=== 1. ENSURING ALL TABLES EXIST ===")
     Base.metadata.create_all(bind=engine)
     
+    _widen_binary_columns()
+
     print("=== 2. ADDING MISSING COLUMNS TO EXISTING TABLES IF NEEDED ===")
     inspector = inspect(engine)
     

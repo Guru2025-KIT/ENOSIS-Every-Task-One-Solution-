@@ -10,6 +10,7 @@ import uuid
 from datetime import datetime, timezone
 
 from sqlalchemy import Column, String, DateTime, ForeignKey, JSON, LargeBinary
+from sqlalchemy.dialects.mysql import LONGBLOB
 
 from app.db.base import Base
 
@@ -26,5 +27,6 @@ class DefaulterTemplate(Base):
     source = Column(String(20), nullable=False, default="designer")
     filename = Column(String(255), nullable=True)
     design = Column(JSON, nullable=True)
-    docx = Column(LargeBinary, nullable=False)
+    # LONGBLOB on MySQL: a plain BLOB holds only 64 KB, too small for a Word file with a logo
+    docx = Column(LargeBinary().with_variant(LONGBLOB(), "mysql"), nullable=False)
     updated_at = Column(DateTime(timezone=True), default=_now, onupdate=_now)
