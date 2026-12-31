@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -41,6 +43,13 @@ class _DefaulterLettersScreenState extends State<DefaulterLettersScreen> {
   bool _busy = false;
   String? _busyLabel;
 
+  /// Letter details the Excel does not hold (academic year, branch, class, period ...), keyed by the
+  /// blank's text in the template, e.g. "[शाखा]".
+  final Map<String, TextEditingController> _extraCtl = {};
+  Timer? _extraDebounce;
+  int _stepNo = 0;
+  String _next() => '${++_stepNo}';
+
   @override
   void initState() {
     super.initState();
@@ -50,6 +59,10 @@ class _DefaulterLettersScreenState extends State<DefaulterLettersScreen> {
   @override
   void dispose() {
     _minCtrl.dispose();
+    _extraDebounce?.cancel();
+    for (final c in _extraCtl.values) {
+      c.dispose();
+    }
     super.dispose();
   }
 
@@ -77,12 +90,51 @@ class _DefaulterLettersScreenState extends State<DefaulterLettersScreen> {
     }
   }
 
+  // ─── letter details (the blanks the Excel does not have) ─────────────────
+
+  List<Map<String, dynamic>> get _extraFields => (_template?['extra_fields'] is List)
+      ? (_template!['extra_fields'] as List).map((e) => Map<String, dynamic>.from(e as Map)).toList()
+      : <Map<String, dynamic>>[];
+
+  Map<String, String> get _extras => {
+        for (final e in _extraCtl.entries)
+          if (e.value.text.trim().isNotEmpty) e.key: e.value.text.trim()
+      };
+
+  List<String> get _missingExtras => [
+        for (final f in _extraFields)
+          if ((_extraCtl[f['key']]?.text.trim() ?? '').isEmpty) f['label'].toString()
+      ];
+
+  /// Keeps what was typed when the template changes; adds boxes for new blanks, removes old ones.
+  void _syncExtraControllers() {
+    final keys = _extraFields.map((f) => f['key'].toString()).toSet();
+    for (final k in _extraCtl.keys.where((k) => !keys.contains(k)).toList()) {
+      _extraCtl.remove(k)?.dispose();
+    }
+    for (final k in keys) {
+      _extraCtl.putIfAbsent(k, () => TextEditingController());
+    }
+  }
+
+  void _extraChanged() {
+    setState(() {});
+    _extraDebounce?.cancel();
+    _extraDebounce = Timer(const Duration(milliseconds: 500), _loadSelectedPreview);
+  }
+
   // ─── template ────────────────────────────────────────────────────────────
 
   Future<void> _loadTemplate() async {
     try {
       final t = await DefaulterRepository.getTemplate();
-      if (mounted) setState(() => _template = t);
+      if (mounted) {
+        setState(() {
+          _template = t;
+          _templateError = null;
+          _syncExtraControllers();
+        });
+      }
     } on DefaulterApiException catch (e) {
       if (mounted) setState(() => _templateError = e.message);
     }
@@ -111,7 +163,11 @@ class _DefaulterLettersScreenState extends State<DefaulterLettersScreen> {
     final t = await _run('Reading the Word template…',
         () => DefaulterRepository.uploadTemplate(bytes, file.name));
     if (t != null) {
-      setState(() => _template = t);
+      setState(() {
+        _template = t;
+        _templateError = null;
+        _syncExtraControllers();
+      });
       _toast('Template "${file.name}" uploaded.');
       _afterTemplateChanged();
     }
@@ -140,7 +196,10 @@ class _DefaulterLettersScreenState extends State<DefaulterLettersScreen> {
     if (ok != true) return;
     final t = await _run('Resetting…', DefaulterRepository.resetTemplate);
     if (t != null) {
-      setState(() => _template = t);
+      setState(() {
+        _template = t;
+        _syncExtraControllers();
+      });
       _afterTemplateChanged();
     }
   }
@@ -196,6 +255,8 @@ class _DefaulterLettersScreenState extends State<DefaulterLettersScreen> {
       _letter = null;
       _showBlank = true;
     });
+    final first = _rows.indexWhere((r) => r['included'] == true);
+    if (first >= 0) await _select(first);  // show a real letter straight away
     final problems = (res['problems'] is List) ? (res['problems'] as List) : const [];
     if (problems.isNotEmpty) _toast(problems.first.toString(), error: true);
   }
@@ -218,7 +279,7 @@ class _DefaulterLettersScreenState extends State<DefaulterLettersScreen> {
     if (_selected < 0 || _selected >= _rows.length) return;
     final row = _rows[_selected];
     try {
-      final l = await DefaulterRepository.preview(row);
+      final l = await DefaulterRepository.preview(row, extras: _extras);
       if (mounted) setState(() => _letter = l);
     } on DefaulterApiException catch (e) {
       _toast(e.message, error: true);
@@ -328,9 +389,14 @@ class _DefaulterLettersScreenState extends State<DefaulterLettersScreen> {
       _toast('${missingAtt.first['student_name']} has no attendance percentage. Edit the row first.', error: true);
       return;
     }
+    final missing = _missingExtras;
+    if (missing.isNotEmpty) {
+      _toast('Fill in the letter details first: ${missing.join(', ')}.', error: true);
+      return;
+    }
     final label = format == 'pdf' ? 'PDF' : 'Word';
     final bytes = await _run('Creating the $label file for ${chosen.length} students…',
-        () => DefaulterRepository.export(format, chosen));
+        () => DefaulterRepository.export(format, chosen, extras: _extras));
     if (bytes == null) return;
     final name = 'defaulter_letters.$format';
     final ok = DefaulterRepository.saveFile(
@@ -381,11 +447,11 @@ class _DefaulterLettersScreenState extends State<DefaulterLettersScreen> {
   Widget _templateCard() {
     final t = _template;
     if (_templateError != null) {
-      return _card('1', 'Letter template', null,
+      return _card(_next(), 'Letter template', null,
           Text(_templateError!, style: const TextStyle(color: AppColors.error)));
     }
     if (t == null) {
-      return _card('1', 'Letter template', null, const LinearProgressIndicator());
+      return _card(_next(), 'Letter template', null, const LinearProgressIndicator());
     }
     final source = (t['source'] ?? 'default').toString();
     final fields = (t['fields'] is Map) ? Map<String, dynamic>.from(t['fields'] as Map) : <String, dynamic>{};
@@ -403,9 +469,11 @@ class _DefaulterLettersScreenState extends State<DefaulterLettersScreen> {
     }
     int n(String k) => (fields[k] is num) ? (fields[k] as num).toInt() : 0;
     return _card(
-      '1',
-      'Letter template',
-      'Design the letter here, or upload your own Word (.docx) letter. Words such as "Student Name", "Percentage%", "Parents Full Name", "Full Address(...)", "Parents Mobile No." (or {{STUDENT_NAME}}, {{PERCENTAGE}}, {{PARENT_NAME}}, {{ADDRESS}}, {{MOBILE}}) are replaced for every student. Everything else stays exactly as in the template.',
+      _next(),
+      'Choose your letter',
+      'Start with the ready-made letter, edit it in the designer, or upload your own Word (.docx) letter. '
+          'Student name, parent name, address, mobile and attendance are filled in for every student automatically; '
+          'the rest of the letter stays as you wrote it. Every letter is fitted on one page.',
       Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
         Text(sourceText, style: const TextStyle(fontWeight: FontWeight.w600)),
         const SizedBox(height: 8),
@@ -504,9 +572,10 @@ class _DefaulterLettersScreenState extends State<DefaulterLettersScreen> {
     final problems = (parsed?['problems'] is List) ? (parsed!['problems'] as List) : const [];
     final warnings = (parsed?['warnings'] is List) ? (parsed!['warnings'] as List) : const [];
     return _card(
-      '2',
-      'Student Excel',
-      'Upload the Excel (.xls, .xlsx or .csv). The columns are matched automatically: Student Name = First + Middle + Last, Parent Name = Middle + Last (or a Parent Name column), Address, Mobile Number and Attendance %. Change a box below if a column was matched wrongly.',
+      _next(),
+      'Upload the student Excel',
+      'Choose the attendance sheet (.xls, .xlsx or .csv). Columns are matched automatically '
+          '(student name = first + middle + last, parent = middle + last). If a box below looks wrong, pick the right column.',
       Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
         Wrap(spacing: 10, runSpacing: 10, crossAxisAlignment: WrapCrossAlignment.center, children: [
           ElevatedButton.icon(
@@ -580,9 +649,9 @@ class _DefaulterLettersScreenState extends State<DefaulterLettersScreen> {
   Widget _studentsCard() {
     if (_rows.isEmpty) return const SizedBox.shrink();
     return _card(
-      '3',
-      'Students (${_includedCount} of ${_rows.length} selected)',
-      'Tick the students who get a letter. Tap a name to preview that letter; use the pencil to correct a detail.',
+      _next(),
+      'Check the students (${_includedCount} of ${_rows.length} selected)',
+      'Tick the students who get a letter. Tap a name to preview their letter; use the pencil to correct a detail. Rows with a warning need a look.',
       Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
         Wrap(spacing: 8, children: [
           TextButton(onPressed: () => _setAll(true), child: const Text('Select all')),
@@ -628,15 +697,84 @@ class _DefaulterLettersScreenState extends State<DefaulterLettersScreen> {
     );
   }
 
+  Widget _detailsCard() {
+    final fields = _extraFields;
+    if (fields.isEmpty) return const SizedBox.shrink();
+    final missing = _missingExtras;
+    return _card(
+      _next(),
+      'Letter details',
+      'These details are written in your letter but are not in the Excel. Enter them once; they are used in every letter '
+          'and the download stays locked until all are filled, so no letter goes out with an empty blank.',
+      Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Wrap(spacing: 12, runSpacing: 12, children: [
+          for (final f in fields)
+            SizedBox(
+              width: 270,
+              child: TextField(
+                controller: _extraCtl[f['key']],
+                onChanged: (_) => _extraChanged(),
+                decoration: InputDecoration(
+                  labelText: f['label'].toString(),
+                  hintText: (f['hint'] ?? '').toString(),
+                  isDense: true,
+                  border: const OutlineInputBorder(),
+                  suffixIcon: (_extraCtl[f['key']]?.text.trim().isNotEmpty ?? false)
+                      ? const Icon(Icons.check_circle, size: 18, color: AppColors.success)
+                      : null,
+                ),
+              ),
+            ),
+        ]),
+        const SizedBox(height: 8),
+        Text(
+          missing.isEmpty ? 'All details filled.' : '${missing.length} still to fill: ${missing.join(', ')}',
+          style: TextStyle(
+              fontSize: 12.5, color: missing.isEmpty ? AppColors.success : AppColors.warning),
+        ),
+      ]),
+    );
+  }
+
+  Widget _progressStrip() {
+    final steps = <MapEntry<String, bool>>[
+      MapEntry('Letter', _template != null),
+      MapEntry('Excel', _rows.isNotEmpty),
+      if (_extraFields.isNotEmpty) MapEntry('Details', _missingExtras.isEmpty),
+      MapEntry('Students', _includedCount > 0),
+      const MapEntry('Download', false),
+    ];
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 14),
+      child: Wrap(spacing: 8, runSpacing: 6, crossAxisAlignment: WrapCrossAlignment.center, children: [
+        for (var i = 0; i < steps.length; i++) ...[
+          Chip(
+            avatar: steps[i].value
+                ? const Icon(Icons.check_circle, size: 16, color: AppColors.success)
+                : CircleAvatar(
+                    radius: 8,
+                    backgroundColor: AppColors.border,
+                    child: Text('${i + 1}', style: const TextStyle(fontSize: 10, color: Colors.black87))),
+            label: Text(steps[i].key, style: const TextStyle(fontSize: 12.5)),
+            backgroundColor: steps[i].value ? AppColors.successLight : AppColors.surface,
+            visualDensity: VisualDensity.compact,
+          ),
+          if (i < steps.length - 1)
+            const Icon(Icons.chevron_right, size: 16, color: AppColors.textTertiary),
+        ],
+      ]),
+    );
+  }
+
   Widget _previewCard() {
     final blank = _template?['blank'];
     final Map<String, dynamic>? shown = _showBlank || _letter == null
         ? (blank is Map ? Map<String, dynamic>.from(blank) : null)
         : _letter;
     return _card(
-      _rows.isEmpty ? '2' : '4',
+      _next(),
       'Preview',
-      'The first page of both files is the blank template. Each student\'s letter then starts on a new page. The PDF and Word files look like this preview, with your fonts and layout.',
+      'This is how the printed page looks. Page 1 of the downloaded files is the blank template; each student\'s letter follows on its own page.',
       Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
         Wrap(spacing: 8, children: [
           ChoiceChip(
@@ -668,13 +806,22 @@ class _DefaulterLettersScreenState extends State<DefaulterLettersScreen> {
 
   Widget _exportCard() {
     final count = _includedCount;
+    final blockers = <String>[
+      if (_rows.isEmpty) 'Upload the student Excel.',
+      if (_rows.isNotEmpty && count == 0) 'Tick at least one student.',
+      if (_missingExtras.isNotEmpty) 'Fill in: ${_missingExtras.join(', ')}.',
+    ];
+    final ready = blockers.isEmpty;
     return _card(
-      _rows.isEmpty ? '3' : '5',
-      'Generate',
-      'One Word file and one PDF with all the letters together. The blank template is page 1, then one letter per student, each on a new page.',
+      _next(),
+      'Download',
+      ready
+          ? 'Ready: $count letter${count == 1 ? '' : 's'}${_extraFields.isEmpty ? '' : ' with your letter details'}. '
+              'You get one Word file and one PDF with all letters together (page 1 = blank template, then one page per student).'
+          : 'Complete the points below to enable the download.',
       Wrap(spacing: 10, runSpacing: 10, children: [
         ElevatedButton.icon(
-          onPressed: (_busy || count == 0) ? null : () => _export('pdf'),
+          onPressed: (_busy || !ready) ? null : () => _export('pdf'),
           icon: const Icon(Icons.picture_as_pdf_outlined),
           label: Text('Download PDF · defaulter_letters.pdf'),
           style: ElevatedButton.styleFrom(
@@ -683,7 +830,7 @@ class _DefaulterLettersScreenState extends State<DefaulterLettersScreen> {
               padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 14)),
         ),
         ElevatedButton.icon(
-          onPressed: (_busy || count == 0) ? null : () => _export('docx'),
+          onPressed: (_busy || !ready) ? null : () => _export('docx'),
           icon: const Icon(Icons.description_outlined),
           label: Text('Download Word · defaulter_letters.docx'),
           style: ElevatedButton.styleFrom(
@@ -691,11 +838,17 @@ class _DefaulterLettersScreenState extends State<DefaulterLettersScreen> {
               foregroundColor: Colors.white,
               padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 14)),
         ),
-        if (count == 0)
-          const Padding(
-            padding: EdgeInsets.only(top: 6),
-            child: Text('Upload the Excel and tick at least one student.',
-                style: TextStyle(color: AppColors.textSecondary)),
+        for (final b in blockers)
+          Padding(
+            padding: const EdgeInsets.only(top: 6),
+            child: SizedBox(
+              width: double.infinity,
+              child: Row(children: [
+                const Icon(Icons.info_outline, size: 16, color: AppColors.warning),
+                const SizedBox(width: 6),
+                Expanded(child: Text(b, style: const TextStyle(color: AppColors.textSecondary))),
+              ]),
+            ),
           ),
       ]),
     );
@@ -703,6 +856,7 @@ class _DefaulterLettersScreenState extends State<DefaulterLettersScreen> {
 
   @override
   Widget build(BuildContext context) {
+    _stepNo = 0;
     return Scaffold(
       backgroundColor: AppColors.background,
       appBar: AppBar(
@@ -727,8 +881,10 @@ class _DefaulterLettersScreenState extends State<DefaulterLettersScreen> {
                     padding: const EdgeInsets.only(bottom: 10),
                     child: Text(_busyLabel!, style: const TextStyle(color: AppColors.textSecondary)),
                   ),
+                _progressStrip(),
                 _templateCard(),
                 _sheetCard(),
+                _detailsCard(),
                 _studentsCard(),
                 _previewCard(),
                 _exportCard(),

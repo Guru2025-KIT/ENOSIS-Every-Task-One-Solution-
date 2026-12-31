@@ -166,21 +166,24 @@ def _gemini_generate(
 
 
 def extract_json(text: str) -> Any:
-    """Parses the JSON object/array in a model answer (code fences and chatter around it are ignored)."""
-    t = text.strip()
-    t = re.sub(r"^```(?:json)?\s*|\s*```$", "", t, flags=re.I)
+    """Parses the JSON object/array in a model answer (reasoning tags, code fences, and chatter are ignored)."""
+    t = re.sub(r"<think>.*?</think>", "", text, flags=re.S | re.I).strip()
+    fence = re.search(r"```(?:json)?\s*([\s\S]*?)\s*```", t, flags=re.I)
+    if fence:
+        t = fence.group(1).strip()
     try:
         return json.loads(t)
     except ValueError:
         pass
-    start = min([i for i in (t.find("{"), t.find("[")) if i >= 0], default=-1)
-    if start < 0:
-        raise LlmError("The AI answer could not be understood. Try again.")
-    end = max(t.rfind("}"), t.rfind("]"))
-    try:
-        return json.loads(t[start:end + 1])
-    except ValueError as exc:
-        raise LlmError("The AI answer could not be understood. Try again.") from exc
+    decoder = json.JSONDecoder()
+    for idx, ch in enumerate(t):
+        if ch in "{[":
+            try:
+                obj, _ = decoder.raw_decode(t, idx)
+                return obj
+            except ValueError:
+                continue
+    raise LlmError("The AI answer could not be understood. Try again.")
 
 
 # ───────────────────────────── Groq (first choice) ──────────────────────────
@@ -254,8 +257,8 @@ def _groq_generate(
         kind = "groq_search"
     else:
         messages.append({"role": "user", "content": prompt})
-        models = [_GOOD_MODEL.get("groq_text"), settings.GROQ_MODEL, "openai/gpt-oss-20b", "openai/gpt-oss-120b",
-                  "llama-3.3-70b-versatile"]
+        models = [_GOOD_MODEL.get("groq_text"), settings.GROQ_MODEL, "llama-3.3-70b-versatile",
+                  "openai/gpt-oss-20b", "openai/gpt-oss-120b"]
         kind = "groq_text"
     models = [m for m in dict.fromkeys(models) if m]
     last: Optional[str] = None
@@ -272,6 +275,8 @@ def _groq_generate(
                 msg = resp.choices[0].message
                 text = (msg.content or "").strip()
                 if text:
+                    if json_mode and not search:
+                        extract_json(text)  # ensure valid JSON before accepting; otherwise try fallback model
                     _GOOD_MODEL[kind] = model
                     return text, (_groq_sources(msg) if search else [])
                 last = "empty answer"

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
@@ -46,9 +47,19 @@ class DefaulterRepository {
       return await run();
     } on DefaulterApiException {
       rethrow;
-    } catch (_) {
+    } on TimeoutException {
       throw const DefaulterApiException(
-          'The server could not be reached. Check the connection and try again.');
+          'This is taking too long. Wait a moment and try again (large files need more time).');
+    } on FormatException {
+      throw const DefaulterApiException(
+          'The server sent a reply the app could not read. Restart the backend and try again.');
+    } on TypeError {
+      throw const DefaulterApiException(
+          'The server sent a reply the app could not read. Restart the backend and try again.');
+    } catch (_) {
+      // only a genuine network failure reaches here
+      throw const DefaulterApiException(
+          'The server could not be reached. Check that the backend is running and the connection is working.');
     }
   }
 
@@ -63,7 +74,7 @@ class DefaulterRepository {
   static Future<Map<String, dynamic>> uploadTemplate(List<int> bytes, String name) =>
       _guard(() async {
         final streamed = await ApiClient.uploadFile('$_base/template/upload',
-            fileBytes: bytes, fileName: name, fieldName: 'file', timeoutSeconds: 40);
+            fileBytes: bytes, fileName: name, fieldName: 'file', timeoutSeconds: 90);
         return _map(await http.Response.fromStream(streamed));
       });
 
@@ -112,16 +123,19 @@ class DefaulterRepository {
         'included': r['included'] == true,
       };
 
-  static Future<Map<String, dynamic>> preview(Map<String, dynamic>? row) =>
+  static Future<Map<String, dynamic>> preview(Map<String, dynamic>? row,
+          {Map<String, String> extras = const {}}) =>
       _guard(() async => _map(await ApiClient.postJson(
-          '$_base/preview', {'row': row == null ? null : _rowBody(row)},
+          '$_base/preview', {'row': row == null ? null : _rowBody(row), 'extras': extras},
           timeoutSeconds: 30)));
 
   /// One consolidated file: the blank template first, then every selected student's letter.
-  static Future<List<int>> export(String format, List<Map<String, dynamic>> rows) =>
+  static Future<List<int>> export(String format, List<Map<String, dynamic>> rows,
+          {Map<String, String> extras = const {}}) =>
       _guard(() async {
         final r = await ApiClient.postJson(
-            '$_base/export', {'format': format, 'rows': rows.map(_rowBody).toList()},
+            '$_base/export',
+            {'format': format, 'rows': rows.map(_rowBody).toList(), 'extras': extras},
             timeoutSeconds: 180, retryOnTimeout: false);
         if (r.statusCode != 200) throw DefaulterApiException(_detail(r));
         return r.bodyBytes.toList();

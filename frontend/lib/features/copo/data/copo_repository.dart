@@ -1139,6 +1139,11 @@ class CopoRepository {
   String coScreenshotB64 = '';
   String coScreenshotName = '';
 
+  /// True once the COs and the matrix were taken from the picture (when the subject was added, or by
+  /// 'Read from the picture'). They are stored with the course and loaded from there: the picture is never
+  /// re-read by the AI unless the faculty asks for it.
+  bool coFromPicture = false;
+
   /// The non-attainment analysis (reasons + action plan) written for the current report, or null.
   Map<String, dynamic>? actionPlan;
 
@@ -1376,6 +1381,7 @@ class CopoRepository {
     isSampleData = false;
     coScreenshotB64 = '';
     coScreenshotName = '';
+    coFromPicture = false;
     actionPlan = null;
     examWeights = {};
     courseTotalMarks = 0;
@@ -1488,6 +1494,10 @@ class CopoRepository {
       ];
       coScreenshotB64 = '${pend['b64'] ?? ''}';
       coScreenshotName = '${pend['name'] ?? ''}';
+      coFromPicture = true;
+      // a new course always starts with the Rules page (marks, weights, levels) before the matrix step
+      setupLocked = false;
+      weightsConfirmed = false;
       scheduleSave();
     }
   }
@@ -1566,11 +1576,13 @@ class CopoRepository {
   void setScreenshot(List<int> bytes, String name) {
     coScreenshotB64 = base64Encode(bytes);
     coScreenshotName = name;
+    coFromPicture = false;
   }
 
   void clearScreenshot() {
     coScreenshotB64 = '';
     coScreenshotName = '';
+    coFromPicture = false;
   }
 
   /// Builds the Course Outcomes and the matrix from reviewed values (statements without the "CO1:" prefix).
@@ -1729,7 +1741,7 @@ class CopoRepository {
         'weights_confirmed': weightsConfirmed,
         'setup_locked': setupLocked,
         'report_details': reportDetails,
-        'co_screenshot': {'name': coScreenshotName, 'b64': coScreenshotB64},
+        'co_screenshot': {'name': coScreenshotName, 'b64': coScreenshotB64, 'applied': coFromPicture},
         'action_plan': actionPlan,
         'sheet_details': sheetDetails,
         'exam_conducted': examConducted,
@@ -1861,6 +1873,7 @@ class CopoRepository {
       final shot = j['co_screenshot'];
       coScreenshotB64 = shot is Map ? '${shot['b64'] ?? ''}' : '';
       coScreenshotName = shot is Map ? '${shot['name'] ?? ''}' : '';
+      coFromPicture = shot is Map && shot['applied'] == true && coScreenshotB64.isNotEmpty;
       actionPlan = j['action_plan'] is Map ? Map<String, dynamic>.from(j['action_plan'] as Map) : null;
       weightsConfirmed = j['weights_confirmed'] == true;
       setupLocked = j['setup_locked'] == true;

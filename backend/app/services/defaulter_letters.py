@@ -35,7 +35,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from docx import Document
 from docx.enum.section import WD_ORIENT  # noqa: F401  (kept for template designers extending this)
-from docx.enum.table import WD_TABLE_ALIGNMENT
+from docx.enum.table import WD_ALIGN_VERTICAL, WD_TABLE_ALIGNMENT
 from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
@@ -381,11 +381,52 @@ def _paragraphs(el) -> List[Paragraph]:
     return [Paragraph(p, None) for p in el.iter(qn("w:p"))]
 
 
-def _para_matches(text: str) -> List[Tuple[int, int, str]]:
+_EXTRA_RE = re.compile(r"\[[^\]\n]{1,60}\]|\{\{\s*[A-Za-z][A-Za-z0-9_ ]{0,40}?\s*\}\}")
+_KNOWN_BRACES = re.compile(r"\{\{\s*(?:PARENT_NAME|ADDRESS|MOBILE|STUDENT_NAME|PERCENTAGE|ATTENDANCE)\s*\}\}", re.I)
+# friendly labels for the usual {{PLACEHOLDER}} names a letter may use
+_EXTRA_LABELS = {
+    "ACADEMIC_YEAR": "Academic year (शैक्षणिक वर्ष)", "YEAR": "Academic year (शैक्षणिक वर्ष)",
+    "BRANCH": "Branch (शाखा)", "DEPARTMENT": "Branch (शाखा)",
+    "CLASS": "Class (वर्ग)", "DIVISION": "Class (वर्ग)",
+    "PERIOD": "Period (कालावधी)", "DURATION": "Period (कालावधी)",
+}
+_MARATHI_HINTS = {
+    "शैक्षणिक वर्ष": "e.g. 2025-26", "शाखा": "e.g. Computer Science and Engineering",
+    "वर्ग": "e.g. Second Year", "कालावधी": "e.g. 01 July 2025 to 31 October 2025",
+}
+
+
+def extra_key(token: str) -> str:
+    """The stable key of a fill-in token such as ``[शाखा]`` or ``{{BRANCH}}``."""
+    t = re.sub(r"\s+", " ", token.strip())
+    if t.startswith("{{"):
+        return "{{" + t[2:-2].strip().upper().replace(" ", "_") + "}}"
+    return "[" + t[1:-1].strip() + "]"
+
+
+def extra_label(key: str) -> Tuple[str, str]:
+    """(label shown to the faculty, example text)."""
+    if key.startswith("{{"):
+        name = key[2:-2]
+        label = _EXTRA_LABELS.get(name, name.replace("_", " ").title())
+        hint = ""
+        for m, h in _MARATHI_HINTS.items():
+            if m in label:
+                hint = h
+        return label, hint
+    inner = key[1:-1]
+    return inner, _MARATHI_HINTS.get(inner, "")
+
+
+def _para_matches(text: str, extras: bool = False) -> List[Tuple[int, int, str]]:
     found: List[Tuple[int, int, str]] = []
     for f, rx in _FIELD_RE:
         for m in rx.finditer(text):
             found.append((m.start(), m.end(), f))
+    if extras:
+        for m in _EXTRA_RE.finditer(text):
+            if not _KNOWN_BRACES.fullmatch(m.group(0)):
+                found.append((m.start(), m.end(), "extra:" + extra_key(m.group(0))))
     found.sort()
     out: List[Tuple[int, int, str]] = []
     last = -1
@@ -402,17 +443,22 @@ def _body_units(doc) -> List[Any]:
 
 
 def analyze_template(docx_bytes: bytes) -> Dict[str, Any]:
-    """Fields the template uses, plus anything that needs the faculty's attention."""
+    """Fields the template uses, the fill-in blanks (academic year, branch ...) and anything needing attention."""
     doc = _open_docx(docx_bytes)
     counts = {f: 0 for f in FIELDS}
-    leftovers: List[str] = []
+    extras: Dict[str, int] = {}
     for el in _body_units(doc):
         for p in _paragraphs(el):
             text = "".join(r.text for r in p.runs)
-            for _, _, f in _para_matches(text):
-                counts[f] += 1
-            for m in _LEFTOVER_BRACKET.finditer(text):
-                leftovers.append(m.group(0))
+            for _, _, f in _para_matches(text, extras=True):
+                if f.startswith("extra:"):
+                    extras[f[6:]] = extras.get(f[6:], 0) + 1
+                else:
+                    counts[f] += 1
+    extra_fields = []
+    for key, n in extras.items():
+        label, hint = extra_label(key)
+        extra_fields.append({"key": key, "label": label, "hint": hint, "count": n})
     warnings: List[str] = []
     if not counts["student_name"]:
         warnings.append("The letter has no Student Name field, so every letter would look the same.")
@@ -421,10 +467,11 @@ def analyze_template(docx_bytes: bytes) -> Dict[str, Any]:
     for f in ("parent_name", "address", "mobile"):
         if not counts[f]:
             warnings.append(f"The letter has no {FIELD_TITLES[f]} field.")
-    if leftovers:
-        shown = ", ".join(dict.fromkeys(leftovers[:6]))
-        warnings.append(f"The template still has text to fill in: {shown}. Replace it in the designer.")
-    return {"fields": counts, "warnings": warnings}
+    dup = _duplicate_dates(doc)
+    if dup:
+        warnings.append(f"The date {dup} is written more than once in the letter. The repeat is removed "
+                        "automatically when the letters are made.")
+    return {"fields": counts, "warnings": warnings, "extra_fields": extra_fields}
 
 
 def _open_docx(data: bytes):
@@ -446,7 +493,9 @@ def _fill_paragraph(p: Paragraph, values: Dict[str, str]) -> None:
         return
     texts = [r.text for r in runs]
     full = "".join(texts)
-    matches = _para_matches(full)
+    matches = _para_matches(full, extras=True)
+    # a blank the faculty has not filled stays visible instead of silently disappearing
+    matches = [m for m in matches if not m[2].startswith("extra:") or values.get(m[2])]
     if not matches:
         return
     owner: List[int] = []
@@ -479,8 +528,14 @@ def fill_fields(units: List[Any], values: Dict[str, str]) -> None:
             _fill_paragraph(p, values)
 
 
-def letter_values(row: Dict[str, Any]) -> Dict[str, str]:
+def letter_values(row: Dict[str, Any], extras: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+    fixed = {}
+    for k, v in (extras or {}).items():
+        v = str(v or "").strip()
+        if v:
+            fixed["extra:" + extra_key(k)] = v
     return {
+        **fixed,
         "student_name": row.get("student_name") or "",
         "parent_name": row.get("parent_name") or "",
         "address": row.get("address") or "",
@@ -527,7 +582,70 @@ def _renumber_drawings(body) -> None:
             n += 1
 
 
-def build_consolidated_docx(template: bytes, rows: List[Dict[str, Any]]) -> bytes:
+_DATE_RE = re.compile(r"\b\d{1,2}\s*[-/.]\s*\d{1,2}\s*[-/.]\s*\d{2,4}\b")
+_DATE_LABEL_RE = re.compile(r"(?:दिनांक|दि\.?|date|dated)\s*[:.\-–]?\s*$", re.I)
+
+
+def _norm_date(t: str) -> str:
+    return re.sub(r"\s+", "", t)
+
+
+def _duplicate_dates(doc) -> str:
+    """The date text that appears in more than one paragraph of the letter ('' if none)."""
+    seen: Dict[str, int] = {}
+    for el in _body_units(doc):
+        for p in _paragraphs(el):
+            text = "".join(r.text for r in p.runs)
+            for d in {_norm_date(m.group(0)) for m in _DATE_RE.finditer(text)}:
+                seen[d] = seen.get(d, 0) + 1
+    for d, n in seen.items():
+        if n > 1:
+            return d
+    return ""
+
+
+def _remove_duplicate_dates(units: List[Any]) -> None:
+    """If one letter writes the same date in two places, keep the first and drop the repeat (with its label)."""
+    seen: set = set()
+    for el in units:
+        for p_el in list(el.iter(qn("w:p"))):
+            p = Paragraph(p_el, None)
+            runs = p.runs
+            full = "".join(r.text for r in runs)
+            hits = [m for m in _DATE_RE.finditer(full)]
+            if not hits:
+                continue
+            kill: List[Tuple[int, int]] = []
+            for m in hits:
+                nd = _norm_date(m.group(0))
+                if nd in seen:
+                    start = m.start()
+                    lm = _DATE_LABEL_RE.search(full[:start])
+                    if lm:
+                        start = lm.start()
+                    kill.append((start, m.end()))
+                else:
+                    seen.add(nd)
+            if not kill:
+                continue
+            flat = []
+            for i, r in enumerate(runs):
+                flat.extend((i, j) for j in range(len(r.text)))
+            chars = [list(r.text) for r in runs]
+            for a, b in kill:
+                for k in range(a, b):
+                    ri, ci = flat[k]
+                    chars[ri][ci] = ""
+            for r, cs in zip(runs, chars):
+                r.text = "".join(cs)
+            if not "".join(r.text for r in runs).strip() and not list(p_el.iter(qn("w:drawing"))):
+                parent = p_el.getparent()
+                if parent is not None and parent.tag == qn("w:body") and len(parent) > 2:
+                    parent.remove(p_el)
+
+
+def build_consolidated_docx(template: bytes, rows: List[Dict[str, Any]],
+                            extras: Optional[Dict[str, str]] = None) -> bytes:
     """Page 1: the blank reference template. Then one letter per row, each on its own page."""
     if len(rows) > MAX_LETTERS:
         raise ValueError(f"Too many letters at once (limit {MAX_LETTERS}).")
@@ -538,9 +656,10 @@ def build_consolidated_docx(template: bytes, rows: List[Dict[str, Any]]) -> byte
     if not units:
         raise ValueError("The Word template is empty.")
     for row in rows:
-        values = letter_values(row)
+        values = letter_values(row, extras)
         copies = [deepcopy(u) for u in units]
         fill_fields(copies, values)
+        _remove_duplicate_dates(copies)
         lead = _set_page_break_before(copies[0])
         if lead is not None:
             copies.insert(0, lead)
@@ -612,10 +731,18 @@ def clean_design(raw: Optional[Dict[str, Any]]) -> Dict[str, Any]:
         d["font_size"] = max(9, min(16, float(raw.get("font_size", d["font_size"]))))
     except (TypeError, ValueError):
         pass
+    # the date is written once: a date typed into the reference line or twice into the date box is cleaned
+    d["reference_label"] = _DATE_RE.sub("", d["reference_label"]).strip()
+    lab = d["date_label"].strip()
+    txt = d["date_text"].strip()
+    if lab and txt.lower().startswith(lab.lower()):
+        txt = txt[len(lab):].strip()
+    d["date_text"] = txt
     return d
 
 
 def _decode_logo(b64: str) -> Optional[bytes]:
+    """The faculty's logo, cropped to its real content and flattened to a clean PNG (None if there is none)."""
     if not b64:
         return None
     if "," in b64[:80]:
@@ -624,16 +751,44 @@ def _decode_logo(b64: str) -> Optional[bytes]:
         data = base64.b64decode(b64, validate=False)
     except Exception as exc:
         raise ValueError("The logo image could not be read.") from exc
-    if len(data) > 2 * 1024 * 1024:
-        raise ValueError("The logo is too large (limit 2 MB).")
-    from PIL import Image
+    if len(data) > 4 * 1024 * 1024:
+        raise ValueError("The logo is too large (limit 4 MB).")
+    from PIL import Image, ImageChops
 
     try:
         img = Image.open(io.BytesIO(data))
-        img.verify()
+        img.load()
     except Exception as exc:
         raise ValueError("The logo must be a PNG or JPG image.") from exc
-    return data
+    try:
+        rgba = img.convert("RGBA")
+        white = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+        flat = Image.alpha_composite(white, rgba).convert("RGB")
+        # content = anything that is neither transparent nor (nearly) white
+        diff = ImageChops.difference(flat, Image.new("RGB", flat.size, (255, 255, 255))).convert("L")
+        mask = diff.point(lambda v: 255 if v > 18 else 0)
+        box = mask.getbbox()
+        if box:
+            pad = max(2, int(max(box[2] - box[0], box[3] - box[1]) * 0.02))
+            box = (max(0, box[0] - pad), max(0, box[1] - pad), min(flat.width, box[2] + pad), min(flat.height, box[3] + pad))
+            flat = flat.crop(box)
+        flat.thumbnail((900, 900))
+        out = io.BytesIO()
+        flat.save(out, "PNG", optimize=True)
+        return out.getvalue()
+    except Exception as exc:
+        raise ValueError("The logo must be a PNG or JPG image.") from exc
+
+
+LOGO_BOX_CM = (3.6, 2.4)  # the logo is fitted inside this box, keeping its shape
+
+
+def _logo_size_cm(png: bytes) -> Tuple[float, float]:
+    from PIL import Image
+
+    w, h = Image.open(io.BytesIO(png)).size
+    k = min(LOGO_BOX_CM[0] / w, LOGO_BOX_CM[1] / h)
+    return round(w * k, 2), round(h * k, 2)
 
 
 def _font(run, latin: str, deva: str, size: float, bold: bool = False) -> None:
@@ -691,17 +846,123 @@ def _bottom_border(paragraph) -> None:
     pPr.append(pb)
 
 
+
+# ── one-page fitting ──────────────────────────────────────────────────────────
+_PAGE_W_CM, _PAGE_H_CM = 21.0, 29.7
+_SIDE_CM = 2.2
+_BOTTOM_CM = 1.5
+_WORST_ADDRESS_LINES = 3
+
+
+def _text_width_pt(text: str, size: float, bold: bool = False) -> float:
+    from PIL import ImageFont
+
+    key = "NotoSansDevanagari-Bold.ttf" if bold else "NotoSansDevanagari-Regular.ttf"
+    font = _FONT_CACHE.get(key)
+    if font is None:
+        font = ImageFont.truetype(os.path.join(os.path.dirname(__file__), "fonts", key), 100)
+        _FONT_CACHE[key] = font
+    return font.getlength(text) * size / 100.0
+
+
+_FONT_CACHE: Dict[str, Any] = {}
+
+
+def _wrap_lines(text: str, size: float, width_pt: float, first_indent_pt: float = 0.0) -> int:
+    text = text.replace("**", "")
+    words = text.split()
+    if not words:
+        return 1
+    lines, cur, avail = 1, 0.0, width_pt - first_indent_pt
+    space = _text_width_pt(" ", size)
+    for w in words:
+        ww = _text_width_pt(w, size) * 1.03
+        if cur and cur + space + ww > avail:
+            lines += 1
+            cur, avail = ww, width_pt
+        else:
+            cur = cur + (space if cur else 0) + ww
+    return lines
+
+
+def _body_top_cm(header_h_cm: float) -> float:
+    if header_h_cm <= 0:
+        return 1.2
+    return max(1.2, 0.8 + header_h_cm + 0.55)
+
+
+def _plan_layout(d: Dict[str, Any], header_h_cm: float) -> Dict[str, float]:
+    """Largest font size / line spacing that keeps the whole letter on ONE A4 page, then spreads what is left
+    over so the page is used without a big hole at the bottom."""
+    avail_h = (_PAGE_H_CM - _body_top_cm(header_h_cm) - _BOTTOM_CM) * 28.3465
+    width = (_PAGE_W_CM - 2 * _SIDE_CM) * 28.3465
+    LH = 1.42  # line height of a single-spaced line, in font sizes (Devanagari fonts are tall)
+
+    def height(size: float, ls: float, g: float, sig_before: float) -> float:
+        h = 10 * g + size * LH  # reference + date line
+        if d["title"]:
+            h += 8 * g + 6 * g + (size + 1) * LH
+        if d["to_label"]:
+            h += 4 * g + size * LH
+        for line in d["address_lines"]:
+            n = _wrap_lines(line, size, width)
+            if re.search(r"address", line, re.I):
+                n = max(n, _WORST_ADDRESS_LINES)
+            h += n * size * LH
+        if d["greeting"]:
+            h += 14 * g + 10 * g + (size + 1) * LH
+        for t in d["paragraphs"]:
+            n = _wrap_lines(t, size, width, 1.0 * 28.3465)
+            h += n * size * LH * ls + 14 * g
+        if d["signatories"]:
+            lines = max(sum(1 for k in ("name", "role", "extra") if s[k]) for s in d["signatories"])
+            h += sig_before + size * LH + lines * (size - 1) * LH + 6
+        return h
+
+    best = None
+    top = min(float(d["font_size"]), 12.0)
+    size = top
+    while size >= 9.0 - 1e-6 and best is None:
+        for ls in (1.5, 1.35, 1.25, 1.15, 1.05):
+            if height(size, ls, 1.0, 24) <= avail_h * 0.93:
+                best = (size, ls)
+                break
+        size -= 0.5
+    if best is None:
+        best = (9.0, 1.0)
+    size, ls = best
+    # spread the free space: breathing room between blocks first, the rest above the signatures
+    g, sig_before = 1.0, 24.0
+    free = avail_h * 0.95 - height(size, ls, g, sig_before)
+    if free > 0:
+        step = min(0.9, free / max(1.0, height(size, ls, 1.0, 0) - height(size, ls, 0.0, 0)) * 1.0)
+        g += step * 0.5
+        free = avail_h * 0.95 - height(size, ls, g, sig_before)
+        sig_before += max(0.0, min(free, 230.0))
+    return {"size": size, "ls": ls, "g": g, "sig_before": sig_before}
+
+
 def build_template_docx(design: Optional[Dict[str, Any]]) -> bytes:
-    """A letter template (.docx) made from the designer form."""
+    """A letter template (.docx) made from the designer form. The letter always fits one A4 page."""
     d = clean_design(design)
-    latin, deva, size = d["latin_font"] or "Calibri", d["devanagari_font"] or "Mangal", d["font_size"]
+    latin, deva = d["latin_font"] or "Calibri", d["devanagari_font"] or "Mangal"
     logo = _decode_logo(d["logo_b64"])
+    logo_w, logo_h = _logo_size_cm(logo) if logo else (0.0, 0.0)
+    has_header = bool(logo or d["header_title"] or d["header_subtitle"])
+    text_h = 0.0
+    if d["header_title"] or d["header_subtitle"]:
+        base = float(d["font_size"])
+        text_h = ((base + 2) * 1.4 if d["header_title"] else 0) + (base * 1.4 if d["header_subtitle"] else 0)
+        text_h = text_h / 28.3465
+    header_h = max(logo_h, text_h) + 0.2 if has_header else 0.0
+    plan = _plan_layout(d, header_h)
+    size, ls, g, sig_before = plan["size"], plan["ls"], plan["g"], plan["sig_before"]
 
     doc = Document()
     sec = doc.sections[0]
-    sec.page_width, sec.page_height = Cm(21.0), Cm(29.7)
-    sec.left_margin = sec.right_margin = Cm(2.2)
-    sec.top_margin, sec.bottom_margin = Cm(1.2), Cm(1.5)
+    sec.page_width, sec.page_height = Cm(_PAGE_W_CM), Cm(_PAGE_H_CM)
+    sec.left_margin = sec.right_margin = Cm(_SIDE_CM)
+    sec.top_margin, sec.bottom_margin = Cm(_body_top_cm(header_h)), Cm(_BOTTOM_CM)
     sec.header_distance = Cm(0.8)
     style = doc.styles["Normal"]
     style.font.name = latin
@@ -717,8 +978,8 @@ def build_template_docx(design: Optional[Dict[str, Any]]) -> bytes:
     style.paragraph_format.space_after = Pt(0)
     style.paragraph_format.space_before = Pt(0)
 
-    # header: logo on the left, institution lines on the right, a rule below
-    if logo or d["header_title"] or d["header_subtitle"]:
+    # header: logo (fitted, never stretched) on the left, institution lines on the right, a rule below
+    if has_header:
         hdr = sec.header
         hdr.is_linked_to_previous = False
         first = hdr.paragraphs[0]
@@ -726,41 +987,47 @@ def build_template_docx(design: Optional[Dict[str, Any]]) -> bytes:
         _no_borders(t)
         t.alignment = WD_TABLE_ALIGNMENT.CENTER
         t.autofit = False
-        widths = (Cm(4.6), Cm(12.0))
+        left_w = (logo_w + 0.5) if logo else 0.3
+        widths = (Cm(left_w), Cm(16.6 - left_w))
         for i, w in enumerate(widths):
             t.columns[i].width = w
             t.rows[0].cells[i].width = w
         left, right = t.rows[0].cells
-        lp = left.paragraphs[0]
+        for c in (left, right):
+            c.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
         if logo:
-            lp.add_run().add_picture(io.BytesIO(logo), width=Cm(4.2))
+            lp = left.paragraphs[0]
+            lp.add_run().add_picture(io.BytesIO(logo), width=Cm(logo_w), height=Cm(logo_h))
         rp = right.paragraphs[0]
         rp.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        hsize = float(d["font_size"])
         if d["header_title"]:
-            _font(rp.add_run(d["header_title"]), latin, deva, size + 2, True)
+            _font(rp.add_run(d["header_title"]), latin, deva, hsize + 2, True)
         if d["header_subtitle"]:
-            sp = right.add_paragraph()
+            sp = right.add_paragraph() if d["header_title"] else rp
             sp.alignment = WD_ALIGN_PARAGRAPH.CENTER
-            _font(sp.add_run(d["header_subtitle"]), latin, deva, size, True)
-        # the empty paragraph that Word requires after a table also carries the rule
+            _font(sp.add_run(d["header_subtitle"]), latin, deva, hsize, True)
         first._p.getparent().remove(first._p)
         rule = hdr.add_paragraph()
+        rule.paragraph_format.space_before = Pt(0)
+        rule.paragraph_format.space_after = Pt(0)
+        _font(rule.add_run(""), latin, deva, 2)
         _bottom_border(rule)
 
     def para(text="", align=None, bold=False, before=0, after=0, size_=None):
         p = doc.add_paragraph()
         if align:
             p.alignment = align
-        p.paragraph_format.space_before = Pt(before)
-        p.paragraph_format.space_after = Pt(after)
+        p.paragraph_format.space_before = Pt(before * g)
+        p.paragraph_format.space_after = Pt(after * g)
         if text:
             _add_marked_text(p, text, latin, deva, size_ or size, bold)
         return p
 
-    # reference number (left) and date (right)
+    # reference number (left) and the date (right) - the date is written once, here
     date_txt = d["date_text"] or date.today().strftime("%d-%m-%Y")
     ref = doc.add_paragraph()
-    ref.paragraph_format.space_before = Pt(10)
+    ref.paragraph_format.space_before = Pt(10 * g)
     ref.paragraph_format.tab_stops.add_tab_stop(Cm(16.6), alignment=2)  # right aligned tab
     _font(ref.add_run(d["reference_label"] + "\t" + (d["date_label"] + " " if d["date_label"] else "") + date_txt),
           latin, deva, size)
@@ -775,22 +1042,23 @@ def build_template_docx(design: Optional[Dict[str, Any]]) -> bytes:
     for text in d["paragraphs"]:
         p = para(text, WD_ALIGN_PARAGRAPH.JUSTIFY, before=0, after=14)
         p.paragraph_format.first_line_indent = Cm(1.0)
-        p.paragraph_format.line_spacing = 1.5
+        p.paragraph_format.line_spacing = ls
     sigs = d["signatories"]
     if sigs:
-        para("", before=60)
+        sp = para("", before=0)
+        sp.paragraph_format.space_before = Pt(sig_before)
+        sp.paragraph_format.keep_with_next = True
         t = doc.add_table(rows=1, cols=len(sigs))
         _no_borders(t)
-        for i, s in enumerate(sigs):
+        for i, s_ in enumerate(sigs):
             c = t.rows[0].cells[i]
             first_line = True
-            for text, bold in ((s["name"], False), (s["role"], True), (s["extra"], False)):
+            for text, bold in ((s_["name"], False), (s_["role"], True), (s_["extra"], False)):
                 if not text:
                     continue
                 p = c.paragraphs[0] if first_line else c.add_paragraph()
                 first_line = False
                 _font(p.add_run(text), latin, deva, size - 1, bold)
-    # python-docx's blank starter paragraph is not needed
     out = io.BytesIO()
     doc.save(out)
     return out.getvalue()
@@ -844,21 +1112,34 @@ def _describe(el, parent=None, part=None) -> List[Dict[str, Any]]:
     return out
 
 
-def describe_letter(template: bytes, row: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+def describe_letter(template: bytes, row: Optional[Dict[str, Any]],
+                    extras: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
     """What one letter looks like, as plain data the app draws as a paper preview."""
     doc = _open_docx(template)
     units = [deepcopy(u) for u in _body_units(doc)]
     if row is not None:
-        fill_fields(units, letter_values(row))
+        fill_fields(units, letter_values(row, extras))
+    elif extras:
+        fill_fields(units, letter_values({}, extras))
     header: List[Dict[str, Any]] = []
-    sec = doc.sections[0]
-    if sec.header is not None:
+    try:
+        sec = doc.sections[0]
         for el in sec.header._element:
-            header.extend(_describe(el, None, sec.header.part))
+            header.extend(_safe_describe(el, sec.header.part))
+    except Exception:
+        header = []
     blocks: List[Dict[str, Any]] = []
     for u in units:
-        blocks.extend(_describe(u, None, doc.part))
+        blocks.extend(_safe_describe(u, doc.part))
     return {"header": header, "blocks": blocks}
+
+
+def _safe_describe(el, part) -> List[Dict[str, Any]]:
+    """A block that Word allows but the preview cannot draw (text boxes, odd tables) is skipped, not fatal."""
+    try:
+        return _describe(el, None, part)
+    except Exception:
+        return []
 
 
 # ───────────────────────────── 6. PDF ───────────────────────────────────────
@@ -906,102 +1187,126 @@ _FONT_DIR = os.path.join(os.path.dirname(__file__), "fonts")
 
 
 def _fallback_pdf(docx_bytes: bytes) -> bytes:
-    """Simple built-in renderer used when LibreOffice is not installed (text, bold, alignment, tables, logo)."""
+    """Simple built-in renderer used when LibreOffice is not installed (text, bold, alignment, tables, logo).
+    Every letter is shrunk, if needed, so that it stays on one page."""
     from fpdf import FPDF
 
     doc = _open_docx(docx_bytes)
-    pdf = FPDF(unit="mm", format="A4")
-    pdf.set_auto_page_break(False)
-    pdf.add_font("Deva", "", os.path.join(_FONT_DIR, "NotoSansDevanagari-Regular.ttf"))
-    pdf.add_font("Deva", "B", os.path.join(_FONT_DIR, "NotoSansDevanagari-Bold.ttf"))
-    pdf.set_text_shaping(True)
-    LM, RM, TOP = 22.0, 22.0, 14.0
+    LM, RM, TOP, BOTTOM = 22.0, 22.0, 14.0, 12.0
     width = 210 - LM - RM
 
-    logo_blob = None
-    for rel in doc.part.package.iter_parts():
-        if str(rel.partname).startswith("/word/media/"):
-            logo_blob = rel.blob
-            break
-
-    def md(par: Dict[str, Any]) -> str:
-        return "".join(("**" + r["text"] + "**") if r["bold"] and r["text"].strip() else r["text"] for r in par["runs"])
-
-    def draw_par(par: Dict[str, Any], x: float, w: float, size: float = 11.5) -> None:
-        text = md(par)
-        if not text.strip():
-            pdf.ln(size * 0.45)
-            return
-        pdf.set_font("Deva", "", size)
-        pdf.set_x(x)
-        align = {"center": "C", "right": "R", "justify": "J"}.get(par["align"], "L")
-        pdf.multi_cell(w, size * 0.55, text, align=align, markdown=True, new_x="LMARGIN", new_y="NEXT")
+    def new_pdf() -> "FPDF":
+        pdf = FPDF(unit="mm", format="A4")
+        pdf.set_auto_page_break(False)
+        pdf.add_font("Deva", "", os.path.join(_FONT_DIR, "NotoSansDevanagari-Regular.ttf"))
+        pdf.add_font("Deva", "B", os.path.join(_FONT_DIR, "NotoSansDevanagari-Bold.ttf"))
+        pdf.set_text_shaping(True)
+        return pdf
 
     # split the document into letters at every page-break-before
-    body_units = _body_units(doc)
     pages: List[List[Any]] = []
-    for u in body_units:
+    for u in _body_units(doc):
         pb = u.find(".//" + qn("w:pageBreakBefore"))
         starts = pb is not None and (u.tag == qn("w:p"))
         if starts or not pages:
             pages.append([])
         pages[-1].append(u)
-    header_desc = []
-    sec = doc.sections[0]
-    for el in sec.header._element:
-        header_desc.extend(_describe(el))
+    header_desc: List[Dict[str, Any]] = []
+    try:
+        for el in doc.sections[0].header._element:
+            header_desc.extend(_safe_describe(el, doc.sections[0].header.part))
+    except Exception:
+        header_desc = []
 
-    def draw_header() -> None:
-        pdf.set_xy(LM, TOP)
-        top = TOP
-        lines: List[Dict[str, Any]] = []
-        for b in header_desc:
-            if b["type"] == "table":
-                for row in b["rows"]:
+    logo_blob = None
+    header_lines: List[Dict[str, Any]] = []
+
+    def collect(blocks: List[Dict[str, Any]]) -> None:
+        nonlocal logo_blob
+        for b_ in blocks:
+            if b_["type"] == "table":
+                for row in b_["rows"]:
                     for cell in row:
-                        lines.extend([p for p in cell if p.get("type") == "p" and p["runs"]])
-            elif b["type"] == "p" and b["runs"]:
-                lines.append(b)
-        if logo_blob:
+                        collect([c for c in cell])
+            elif b_["type"] == "p":
+                if b_["images"] and logo_blob is None:
+                    logo_blob = base64.b64decode(b_["images"][0])
+                if b_["runs"]:
+                    header_lines.append(b_)
+
+    collect(header_desc)
+    logo_dims = None
+    if logo_blob:
+        try:
+            from PIL import Image
+
+            iw, ih = Image.open(io.BytesIO(logo_blob)).size
+            k = min(LOGO_BOX_CM[0] * 10 / iw, LOGO_BOX_CM[1] * 10 / ih)
+            logo_dims = (iw * k, ih * k)
+        except Exception:
+            logo_blob = None
+
+    def md(par: Dict[str, Any]) -> str:
+        return "".join(("**" + r["text"] + "**") if r["bold"] and r["text"].strip() else r["text"] for r in par["runs"])
+
+    def draw_page(pdf, units: List[Any], sc: float) -> float:
+        """Draws one letter at scale ``sc`` and returns the y where it ends."""
+        pdf.add_page()
+        top = TOP
+        text_x = LM
+        if logo_blob and logo_dims:
             try:
-                import io as _io
-                pdf.image(_io.BytesIO(logo_blob), x=LM, y=top, w=38)
+                pdf.image(io.BytesIO(logo_blob), x=LM, y=top, w=logo_dims[0], h=logo_dims[1])
+                text_x = LM + logo_dims[0] + 4
             except Exception:
                 pass
-        y = top + 2
-        for ln in lines:
-            pdf.set_xy(LM + 44, y)
-            pdf.set_font("Deva", "B", 13)
-            pdf.multi_cell(width - 44, 6, md(ln), align="C", markdown=True)
-            y = pdf.get_y()
-        yb = max(y, top + 22) + 2
-        pdf.set_draw_color(0, 0, 0)
-        pdf.set_line_width(0.5)
-        pdf.line(LM - 10, yb, 210 - RM + 10, yb)
-        pdf.set_y(yb + 6)
+        y = top
+        block_h = 0.0
+        tw = 210 - RM - text_x
+        if header_lines:
+            y = top + max(0.0, (logo_dims[1] if logo_dims else 0) / 2 - 6 * len(header_lines) / 2)
+            for ln in header_lines:
+                pdf.set_xy(text_x, y)
+                pdf.set_font("Deva", "B", 13)
+                pdf.multi_cell(tw, 6, md(ln), align="C", markdown=True)
+                y = pdf.get_y()
+            block_h = y - top
+        yb = max(y, top + (logo_dims[1] if logo_dims else 0), top + block_h) + 2
+        if header_lines or logo_blob:
+            pdf.set_draw_color(0, 0, 0)
+            pdf.set_line_width(0.5)
+            pdf.line(LM - 10, yb, 210 - RM + 10, yb)
+            pdf.set_y(yb + 5 * sc)
 
-    for units in pages:
-        pdf.add_page()
-        draw_header()
+        def draw_par(par: Dict[str, Any], x: float, w: float, size: float) -> None:
+            text = md(par)
+            if not text.strip():
+                pdf.ln(size * 0.45 * sc)
+                return
+            pdf.set_font("Deva", "", size)
+            pdf.set_x(x)
+            align = {"center": "C", "right": "R", "justify": "J"}.get(par["align"], "L")
+            pdf.multi_cell(w, size * 0.55, text, align=align, markdown=True, new_x="LMARGIN", new_y="NEXT")
+
+        base = 11.5 * sc
         for u in units:
             for d in _describe(u):
                 if d["type"] == "p":
-                    # a left/right split written with a tab (reference no. and date)
                     texts = [r["text"] for r in d["runs"]]
-                    if any("    " in t for t in texts) and len(d["runs"]) == 1 and "    " in texts[0]:
+                    if len(d["runs"]) == 1 and "    " in texts[0]:  # reference no. (left) and date (right)
                         left, right = texts[0].split("    ", 1)
-                        pdf.set_font("Deva", "", 11.5)
+                        pdf.set_font("Deva", "", base)
                         y0 = pdf.get_y()
                         pdf.set_x(LM)
-                        pdf.cell(width / 2, 6, left.strip())
+                        pdf.cell(width / 2, 6 * sc, left.strip())
                         pdf.set_xy(LM + width / 2, y0)
-                        pdf.cell(width / 2, 6, right.strip(), align="R", new_x="LMARGIN", new_y="NEXT")
+                        pdf.cell(width / 2, 6 * sc, right.strip(), align="R", new_x="LMARGIN", new_y="NEXT")
                     else:
-                        draw_par(d, LM, width)
+                        draw_par(d, LM, width, base)
                         if d["align"] == "justify":
-                            pdf.ln(3)
+                            pdf.ln(3 * sc)
                 elif d["type"] == "table":
-                    pdf.ln(18)
+                    pdf.ln(18 * sc)
                     for row in d["rows"]:
                         n = max(1, len(row))
                         cw = width / n
@@ -1011,11 +1316,24 @@ def _fallback_pdf(docx_bytes: bytes) -> bytes:
                             pdf.set_y(y0)
                             for par in cell:
                                 if par.get("type") == "p":
-                                    draw_par(par, LM + i * cw, cw - 2, 10.5)
+                                    draw_par(par, LM + i * cw, cw - 2, 10.5 * sc)
                             ymax = max(ymax, pdf.get_y())
                         pdf.set_y(ymax)
-    out = pdf.output()
-    return bytes(out)
+        return pdf.get_y()
+
+    def fit_scale(units: List[Any]) -> float:
+        sc = 1.2  # grow a short letter to use the page, shrink a long one to fit it
+        while sc > 0.55:
+            probe = new_pdf()
+            if draw_page(probe, units, sc) <= 297 - BOTTOM:
+                return sc
+            sc -= 0.04
+        return 0.55
+
+    pdf = new_pdf()
+    for units in pages:
+        draw_page(pdf, units, fit_scale(units))
+    return bytes(pdf.output())
 
 
 def docx_to_pdf(docx_bytes: bytes) -> Tuple[bytes, str]:
@@ -1024,3 +1342,34 @@ def docx_to_pdf(docx_bytes: bytes) -> Tuple[bytes, str]:
     if pdf:
         return pdf, "libreoffice"
     return _fallback_pdf(docx_bytes), "builtin"
+
+
+def count_pdf_pages(pdf: bytes) -> Optional[int]:
+    try:
+        from pypdf import PdfReader
+
+        return len(PdfReader(io.BytesIO(pdf)).pages)
+    except Exception:
+        n = len(re.findall(rb"/Type\s*/Page[^s]", pdf))
+        return n or None
+
+
+def letters_fit_one_page(template: bytes) -> Optional[bool]:
+    """True/False when it can be checked (needs LibreOffice), None when it cannot. Uses a long worst-case letter."""
+    if not _soffice():
+        return None
+    sample = {"student_name": "Sample Student Name", "parent_name": "Sample Parent Full Name",
+              "address": "Flat No. 12, Sample Apartments, Example Road, Near Landmark, Sample City, State - 416001",
+              "mobile": "9876543210", "attendance": 55.5}
+    try:
+        pdf = _convert_with_libreoffice(build_consolidated_docx(template, [sample]))
+        n = count_pdf_pages(pdf) if pdf else None
+    except Exception:
+        return None
+    return None if n is None else n <= 2  # page 1 is the blank template, page 2 the letter
+
+
+def missing_extras(template: bytes, extras: Optional[Dict[str, str]]) -> List[str]:
+    """Labels of the fill-in blanks of the letter that have no value yet."""
+    given = {extra_key(k): str(v or "").strip() for k, v in (extras or {}).items()}
+    return [f["label"] for f in analyze_template(template)["extra_fields"] if not given.get(f["key"])]

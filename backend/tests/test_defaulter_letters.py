@@ -126,9 +126,10 @@ def test_designer_template_contains_every_field_and_marathi_text():
     assert "बुक – पोस्ट" in text and "प्रिय पालक" in text
 
 
-def test_unfilled_bracket_text_is_reported_to_the_faculty():
+def test_fill_in_blanks_are_listed_for_the_faculty_to_enter():
     info = dl.analyze_template(dl.build_template_docx(None))
-    assert any("[" in w for w in info["warnings"])
+    labels = [f["label"] for f in info["extra_fields"]]
+    assert labels == ["शैक्षणिक वर्ष", "शाखा", "वर्ग", "कालावधी"]
 
 
 def test_template_without_student_name_is_warned():
@@ -243,3 +244,125 @@ def test_api_upload_template_download_reset_and_isolation():
 
 def test_requires_login():
     assert client.get("/api/defaulter-letters/template").status_code in (401, 403)
+
+
+# ─── v3: fill-in fields, logo, one page, duplicate date, robust upload ───────
+
+ROW = {"student_name": "Asha Patil", "parent_name": "Raju Patil", "address": "Flat 4, Kolhapur 416001",
+       "mobile": "9876543210", "attendance": 51.5}
+EXTRAS = {"[शैक्षणिक वर्ष]": "2025-26", "[शाखा]": "CSE", "[वर्ग]": "Second Year", "[कालावधी]": "July to Oct"}
+
+
+def _logo_png(size=(800, 500), box=(300, 200, 500, 300)):
+    from PIL import Image
+    im = Image.new("RGBA", size, (0, 0, 0, 0))
+    for x in range(box[0], box[2]):
+        for y in range(box[1], box[3]):
+            im.putpixel((x, y), (200, 30, 30, 255))
+    out = io.BytesIO()
+    im.save(out, "PNG")
+    import base64
+    return base64.b64encode(out.getvalue()).decode()
+
+
+def _text_of(docx_bytes):
+    d = Document(io.BytesIO(docx_bytes))
+    return "\n".join(p.text for p in d.paragraphs)
+
+
+def test_extras_fill_every_blank_and_are_required_for_export():
+    t = dl.build_template_docx(None)
+    out = dl.build_consolidated_docx(t, [ROW], EXTRAS)
+    letter = _text_of(out).split("\n")
+    joined = "\n".join(letter)
+    assert "2025-26" in joined and "CSE" in joined and "Second Year" in joined and "July to Oct" in joined
+    # page 1 (the blank reference) keeps the blanks, the letter has none left
+    assert joined.count("[शाखा]") == 1
+    assert dl.missing_extras(t, {"[शाखा]": "CSE"}) == ["शैक्षणिक वर्ष", "वर्ग", "कालावधी"]
+    assert dl.missing_extras(t, EXTRAS) == []
+
+
+def test_brace_placeholders_for_year_branch_class_period_are_also_supported():
+    d = Document()
+    d.add_paragraph("Year {{ACADEMIC_YEAR}} branch {{BRANCH}} class {{CLASS}} period {{PERIOD}} Student Name Percentage%")
+    b = io.BytesIO(); d.save(b)
+    info = dl.analyze_template(b.getvalue())
+    assert [f["key"] for f in info["extra_fields"]] == ["{{ACADEMIC_YEAR}}", "{{BRANCH}}", "{{CLASS}}", "{{PERIOD}}"]
+    out = dl.build_consolidated_docx(b.getvalue(), [ROW], {"{{ACADEMIC_YEAR}}": "2025-26", "{{BRANCH}}": "IT",
+                                                          "{{CLASS}}": "TY", "{{PERIOD}}": "Oct"})
+    assert "Year 2025-26 branch IT class TY period Oct Asha Patil 51.50%" in _text_of(out)
+
+
+def test_api_blocks_export_until_the_blanks_are_filled():
+    h = _auth()
+    rows = [dict(ROW, included=True)]
+    r = client.post("/api/defaulter-letters/export", headers=h, json={"format": "docx", "rows": rows})
+    assert r.status_code == 422 and "शाखा" in r.json()["detail"]
+    ok = client.post("/api/defaulter-letters/export", headers=h, json={"format": "docx", "rows": rows, "extras": EXTRAS})
+    assert ok.status_code == 200
+    pv = client.post("/api/defaulter-letters/preview", headers=h, json={"row": ROW, "extras": EXTRAS}).json()
+    assert "CSE" in json.dumps(pv, ensure_ascii=False)
+    info = client.get("/api/defaulter-letters/template", headers=h).json()
+    assert len(info["extra_fields"]) == 4
+
+
+def test_logo_is_cropped_and_fitted_inside_the_box():
+    png = dl._decode_logo(_logo_png())
+    from PIL import Image
+    w, h = Image.open(io.BytesIO(png)).size
+    assert w < 300 and h < 200 and abs(w / h - 2.0) < 0.2        # transparent margins are gone
+    cw, ch = dl._logo_size_cm(png)
+    assert cw <= dl.LOGO_BOX_CM[0] + 0.01 and ch <= dl.LOGO_BOX_CM[1] + 0.01
+    docx = dl.build_template_docx({"logo_b64": _logo_png(), "header_title": "X College"})
+    hdr = Document(io.BytesIO(docx)).sections[0].header
+    shape = hdr._element.xpath(".//wp:extent")[0]
+    assert int(shape.get("cx")) / 360000 <= dl.LOGO_BOX_CM[0] + 0.01
+
+
+def test_every_letter_is_exactly_one_page_in_both_pdf_engines():
+    long_row = dict(ROW, address="Flat No. 12, Sample Apartments, Example Road, Near Landmark, Sample City, State 416001")
+    for design in (None, {"logo_b64": _logo_png(), "header_title": "Some College", "header_subtitle": "Dept",
+                          "font_size": 14}):
+        docx = dl.build_consolidated_docx(dl.build_template_docx(design), [long_row] * 3, EXTRAS)
+        pdf, engine = dl.docx_to_pdf(docx)
+        assert dl.count_pdf_pages(pdf) == 4, engine
+        fb = dl._fallback_pdf(docx)
+        assert dl.count_pdf_pages(fb) == 4
+    assert dl.letters_fit_one_page(dl.build_template_docx(None)) in (True, None)
+
+
+def test_the_date_is_written_once_even_if_typed_twice():
+    d = dl.clean_design({"reference_label": "संदर्भ क्र. 12-05-2026", "date_label": "दि.", "date_text": "दि. 05-01-2026"})
+    assert d["reference_label"] == "संदर्भ क्र." and d["date_text"] == "05-01-2026"
+    t = dl.build_template_docx({"date_text": "05-01-2026"})
+    out = dl.build_consolidated_docx(t, [ROW], EXTRAS)
+    assert _text_of(out).count("05-01-2026") == 2     # blank page 1 + the single letter
+    # an uploaded letter that repeats the date: the repeat (and its label) is dropped in each letter
+    doc = Document()
+    doc.add_paragraph("Date: 05-01-2026")
+    doc.add_paragraph("Student Name Percentage%")
+    doc.add_paragraph("दि. 05-01-2026")
+    b = io.BytesIO(); doc.save(b)
+    assert "more than once" in " ".join(dl.analyze_template(b.getvalue())["warnings"])
+    text = _text_of(dl.build_consolidated_docx(b.getvalue(), [ROW]))
+    assert text.count("05-01-2026") == 3 and "दि." not in text.split("Asha Patil")[1]
+
+
+def test_upload_of_a_complicated_word_file_never_breaks_the_screen():
+    d = Document()
+    d.add_paragraph("Student Name Percentage% Parents Full Name Full Address Parents Mobile No.")
+    t = d.add_table(rows=1, cols=2)
+    t.rows[0].cells[0].merge(t.rows[0].cells[1]).text = "merged"
+    d.sections[0].header.paragraphs[0].text = "Header"
+    from docx.oxml import OxmlElement
+    p = d.add_paragraph()
+    sdt = OxmlElement("w:sdt")
+    p._p.append(sdt)
+    b = io.BytesIO(); d.save(b)
+    h = _auth()
+    r = client.post("/api/defaulter-letters/template/upload", headers=h,
+                    files={"file": ("w.docx", b.getvalue(), dl and "application/octet-stream")})
+    assert r.status_code == 200, r.text
+    assert client.get("/api/defaulter-letters/template", headers=h).status_code == 200
+    bad = client.post("/api/defaulter-letters/template/upload", headers=h, files={"file": ("w.docx", b"not a zip")})
+    assert bad.status_code == 422 and "detail" in bad.json()

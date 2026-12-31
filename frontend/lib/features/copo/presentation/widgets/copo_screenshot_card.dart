@@ -88,6 +88,22 @@ class _CopoScreenshotCardState extends State<CopoScreenshotCard> {
   Future<void> _read() async {
     final bytes = _bytes;
     if (bytes == null) return;
+    if (_repo.coFromPicture) {
+      final go = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('Read the picture again?'),
+          content: const Text(
+              'The Course Outcomes and the matrix were already loaded from this picture and are saved with the course. '
+              'Reading again uses the AI and lets you replace them. Your current table stays until you confirm the new one.'),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Keep current table')),
+            FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Read again')),
+          ],
+        ),
+      );
+      if (go != true || !mounted) return;
+    }
     setState(() {
       _busy = true;
       _message = null;
@@ -120,6 +136,7 @@ class _CopoScreenshotCardState extends State<CopoScreenshotCard> {
       _say('The Course Outcomes could not be applied (1 to 10 outcomes are allowed).', error: true);
       return;
     }
+    _repo.coFromPicture = true;
     widget.onApplied();
     _say('${applied.$1.length} Course Outcomes and the CO-PO matrix were created from the picture. '
         'Check them below.');
@@ -215,6 +232,21 @@ class _CopoScreenshotCardState extends State<CopoScreenshotCard> {
     );
   }
 
+  Widget _readButton() {
+    final icon = _busy
+        ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2))
+        : const Icon(Icons.table_chart_outlined, size: 18);
+    final again = _repo.coFromPicture;
+    final label = Text(_busy
+        ? 'Reading the picture...'
+        : again
+            ? 'Read the picture again (AI)'
+            : 'Read CO & matrix from the picture');
+    return again
+        ? OutlinedButton.icon(key: const Key('shot_read'), onPressed: _busy ? null : _read, icon: icon, label: label)
+        : FilledButton.icon(key: const Key('shot_read'), onPressed: _busy ? null : _read, icon: icon, label: label);
+  }
+
   void _enlarge() {
     final bytes = _bytes;
     if (bytes == null) return;
@@ -250,6 +282,24 @@ class _CopoScreenshotCardState extends State<CopoScreenshotCard> {
                 'Upload the screenshot of the syllabus page that lists the Course Outcomes and the CO-PO / PSO matrix. '
                 'The picture is kept exactly as uploaded. The CO table and the matrix can be created from it automatically.',
                 style: TextStyle(fontSize: 12, color: AppColors.textSecondary)),
+            if (_repo.coFromPicture) ...[
+              const SizedBox(height: 10),
+              Container(
+                padding: const EdgeInsets.all(10),
+                decoration: BoxDecoration(
+                    color: AppColors.successLight, borderRadius: BorderRadius.circular(8)),
+                child: const Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                  Icon(Icons.check_circle, size: 18, color: AppColors.success),
+                  SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                        'The Course Outcomes and the CO-PO matrix below were loaded from this picture and are saved '
+                        'with the course. Nothing is read again automatically; just check them and edit if needed.',
+                        style: TextStyle(fontSize: 12.5)),
+                  ),
+                ]),
+              ),
+            ],
             const SizedBox(height: 12),
             Wrap(spacing: 10, runSpacing: 8, children: [
               OutlinedButton.icon(
@@ -258,15 +308,7 @@ class _CopoScreenshotCardState extends State<CopoScreenshotCard> {
                 icon: const Icon(Icons.image_outlined, size: 18),
                 label: Text(bytes == null ? 'Upload picture' : 'Replace picture'),
               ),
-              if (bytes != null)
-                FilledButton.icon(
-                  key: const Key('shot_read'),
-                  onPressed: _busy ? null : _read,
-                  icon: _busy
-                      ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2))
-                      : const Icon(Icons.table_chart_outlined, size: 18),
-                  label: Text(_busy ? 'Reading the picture...' : 'Read CO & matrix from the picture'),
-                ),
+              if (bytes != null) _readButton(),
               if (bytes != null)
                 TextButton.icon(
                   key: const Key('shot_remove'),
