@@ -85,39 +85,52 @@ class _CopoActionPlanStageState extends State<CopoActionPlanStage> {
     await _generate();
   }
 
-  // ── editing helpers ──────────────────────────────────────────────────────
+  // ── editing helpers (type-safe against any AI / JSON shape) ────────────────
   List<Map<String, dynamic>> get _items {
     final plan = _repo.actionPlan;
     if (plan == null) return [];
     final raw = plan['items'];
     if (raw is! List) return [];
-    // make sure every element is a mutable Map<String, dynamic> stored back in the plan
-    for (int i = 0; i < raw.length; i++) {
-      if (raw[i] is! Map<String, dynamic>) raw[i] = Map<String, dynamic>.from(raw[i] as Map);
+    final normalized = <Map<String, dynamic>>[];
+    for (final item in raw) {
+      if (item is Map<String, dynamic>) {
+        normalized.add(item);
+      } else if (item is Map) {
+        normalized.add(item.map((k, v) => MapEntry('$k', v)));
+      }
     }
-    return raw.cast<Map<String, dynamic>>();
+    plan['items'] = normalized;
+    return normalized;
   }
 
   List<Map<String, dynamic>> _mapList(Map<String, dynamic> it, String key) {
-    var v = it[key];
-    if (v is! List) {
-      v = <dynamic>[];
-      it[key] = v;
+    final raw = it[key];
+    final normalized = <Map<String, dynamic>>[];
+    if (raw is List) {
+      for (final elem in raw) {
+        if (elem is Map<String, dynamic>) {
+          normalized.add(elem);
+        } else if (elem is Map) {
+          normalized.add(elem.map((k, v) => MapEntry('$k', v)));
+        } else if (elem != null && '$elem'.trim().isNotEmpty) {
+          normalized.add({'text': '$elem', 'action': '$elem'});
+        }
+      }
     }
-    final list = v as List;
-    for (int i = 0; i < list.length; i++) {
-      if (list[i] is! Map<String, dynamic>) list[i] = Map<String, dynamic>.from(list[i] as Map);
-    }
-    return list.cast<Map<String, dynamic>>();
+    it[key] = normalized;
+    return normalized;
   }
 
-  List<dynamic> _strList(Map<String, dynamic> it, String key) {
-    var v = it[key];
-    if (v is! List) {
-      v = <dynamic>[];
-      it[key] = v;
+  List<String> _strList(Map<String, dynamic> it, String key) {
+    final raw = it[key];
+    final normalized = <String>[];
+    if (raw is List) {
+      for (final elem in raw) {
+        if (elem != null) normalized.add('$elem');
+      }
     }
-    return v as List<dynamic>;
+    it[key] = normalized;
+    return normalized;
   }
 
   void _edited() {
@@ -306,35 +319,34 @@ class _CopoActionPlanStageState extends State<CopoActionPlanStage> {
     return Container(
       margin: const EdgeInsets.only(top: 14),
       decoration: BoxDecoration(
-        color: AppColors.surface,
         borderRadius: BorderRadius.circular(14),
-        border: Border.all(color: AppColors.border),
         boxShadow: const [BoxShadow(color: Color(0x0F0F1F44), blurRadius: 10, offset: Offset(0, 3))],
       ),
-      clipBehavior: Clip.antiAlias,
-      child: Stack(children: [
-        Positioned(
-          left: 0,
-          top: 0,
-          bottom: 0,
-          width: 5,
-          child: ColoredBox(color: (gap != null && gap > 0.5) ? AppColors.error : AppColors.warning),
+      child: Material(
+        color: AppColors.surface,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(14),
+          side: const BorderSide(color: AppColors.border),
         ),
-        Padding(
-          padding: const EdgeInsets.only(left: 5),
-          child: Theme(
-              data: Theme.of(context).copyWith(dividerColor: Colors.transparent),
-              child: ExpansionTile(
-                key: PageStorageKey('plan_card_$idx'),
-                initiallyExpanded: idx == 0,
-                tilePadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
-                childrenPadding: const EdgeInsets.fromLTRB(16, 0, 16, 18),
-                expandedCrossAxisAlignment: CrossAxisAlignment.start,
-                title: Row(children: [
+        clipBehavior: Clip.antiAlias,
+        child: Stack(children: [
+          Positioned(
+            left: 0,
+            top: 0,
+            bottom: 0,
+            width: 5,
+            child: ColoredBox(color: (gap != null && gap > 0.5) ? AppColors.error : AppColors.warning),
+          ),
+          Padding(
+            padding: const EdgeInsets.only(left: 5),
+            child: _ExpandablePlanCard(
+              initiallyExpanded: idx == 0,
+              header: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                Row(children: [
                   Container(
                     padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
                     decoration: BoxDecoration(color: AppColors.primary, borderRadius: BorderRadius.circular(8)),
-                    child: Text('${it['co']}',
+                    child: Text('${it['co'] ?? ''}',
                         style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold)),
                   ),
                   const SizedBox(width: 12),
@@ -347,19 +359,16 @@ class _CopoActionPlanStageState extends State<CopoActionPlanStage> {
                     ]),
                   ),
                 ]),
-                subtitle: Padding(
-                  padding: const EdgeInsets.only(top: 6),
-                  child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                    if (statement.isNotEmpty)
-                      Text(statement,
-                          maxLines: 2,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(fontSize: 12, color: AppColors.textSecondary)),
-                    const SizedBox(height: 6),
-                    _attainmentBar(fin, target),
-                  ]),
-                ),
-                children: [
+                const SizedBox(height: 6),
+                if (statement.isNotEmpty)
+                  Text(statement,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(fontSize: 12, color: AppColors.textSecondary)),
+                const SizedBox(height: 6),
+                _attainmentBar(fin, target),
+              ]),
+              body: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
                   _sectionHeader(Icons.search_rounded, 'Why it was not attained', _accentReasons,
                       hint: 'Mark each reason as evidence-based or an assumption to verify.',
                       trailing: _addButton('Add reason',
@@ -457,8 +466,9 @@ class _CopoActionPlanStageState extends State<CopoActionPlanStage> {
                 ],
               ),
             ),
-        ),
-      ]),
+          ),
+        ]),
+      ),
     );
   }
 
@@ -695,6 +705,62 @@ class _PlanTextFieldState extends State<_PlanTextField> {
         border: const OutlineInputBorder(),
       ),
       onChanged: widget.onChanged,
+    );
+  }
+}
+
+class _ExpandablePlanCard extends StatefulWidget {
+  final bool initiallyExpanded;
+  final Widget header;
+  final Widget body;
+
+  const _ExpandablePlanCard({
+    required this.initiallyExpanded,
+    required this.header,
+    required this.body,
+  });
+
+  @override
+  State<_ExpandablePlanCard> createState() => _ExpandablePlanCardState();
+}
+
+class _ExpandablePlanCardState extends State<_ExpandablePlanCard> {
+  late bool _expanded;
+
+  @override
+  void initState() {
+    super.initState();
+    _expanded = widget.initiallyExpanded;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        InkWell(
+          onTap: () => setState(() => _expanded = !_expanded),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Expanded(child: widget.header),
+                const SizedBox(width: 8),
+                Icon(
+                  _expanded ? Icons.keyboard_arrow_up_rounded : Icons.keyboard_arrow_down_rounded,
+                  color: AppColors.textSecondary,
+                ),
+              ],
+            ),
+          ),
+        ),
+        if (_expanded)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 0, 16, 18),
+            child: widget.body,
+          ),
+      ],
     );
   }
 }

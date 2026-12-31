@@ -1898,10 +1898,10 @@ class _CopoWorkbenchScreenState extends State<CopoWorkbenchScreen>
                   Builder(builder: (_) => _buildExitSurveyTab(report)),
                   Builder(builder: (_) => _buildAttainmentReportTab(report)),
                   Builder(builder: (_) => CopoActionPlanStage(
+                        key: const ValueKey('copo_action_plan_stage'),
                         repository: _repository,
                         report: report,
                         onChanged: () {
-                          setState(() {});
                           _repository.scheduleSave();
                         },
                         onExportPdf: () => _exportPdfReport(report),
