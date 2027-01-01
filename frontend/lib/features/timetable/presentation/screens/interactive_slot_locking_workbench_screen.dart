@@ -153,8 +153,10 @@ class _InteractiveSlotLockingWorkbenchScreenState
     } catch (_) {}
   }
 
-  void _syncLockedSlotsToProvider() {
-    _persistLocks();
+  void _syncLockedSlotsToProvider({bool persist = true}) {
+    if (persist) {
+      _persistLocks();
+    }
     final provider = context.read<TimetableProvider>();
     // Clear old lock constraints first
     provider.clearLockConstraints();
@@ -261,26 +263,78 @@ class _InteractiveSlotLockingWorkbenchScreenState
             (otherCat.contains('institutional') || otherCat.contains('departmental')) &&
             otherSubj.trim().toLowerCase() == subjectName.toString().trim().toLowerCase();
         if (!bothSameShared) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(
-              content: Row(
-                children: [
-                  const Icon(Icons.warning_amber_rounded, color: Color(0xFFFCA5A5), size: 22),
-                  const SizedBox(width: 10),
-                  Expanded(
-                    child: Text(
-                      'Faculty Clash: $facultyName is already locked for "$otherSubj" in $otherDiv on $day Period $slot. Unlock that slot or choose another period.',
-                      style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w600, fontSize: 12.5),
-                    ),
-                  ),
-                ],
-              ),
-              backgroundColor: const Color(0xFF7F1D1D),
-              behavior: SnackBarBehavior.floating,
-              duration: const Duration(seconds: 5),
-            ),
+          _showLockAlert(
+            'Faculty Clash: $facultyName is already locked for "$otherSubj" in $otherDiv on $day Period $slot. Unlock that slot or choose another period.',
+            isBlocking: true,
           );
           return;
+        }
+      }
+    }
+
+    // Check if locking a shared (institutional/departmental) subject would overwrite another locked subject in a sibling division
+    final normSubj = subjectName.toString().trim().toLowerCase();
+    for (final d in targetDivs) {
+      if (d == div) continue;
+      final existing = _lockedSlots['${d}_${day}_$slot'];
+      if (existing != null &&
+          (existing['subject'] ?? '').toString().trim().toLowerCase() != normSubj) {
+        _showLockAlert(
+          'Division Clash: $d already has "${existing['subject']}" locked on $day Period $slot. Unlock it first or pick another period for "$subjectName".',
+          isBlocking: true,
+        );
+        return;
+      }
+    }
+
+    // Live soft conflict warnings (notify right away while locking)
+    final warnings = <String>[];
+    String normCls(String c) => c.toLowerCase().replaceAll(RegExp(r'[^a-z0-9]'), '');
+    final matchingAssignments = provider.assignments
+        .where((a) =>
+            a.subjectName.trim().toLowerCase() == normSubj &&
+            normCls(a.className) == normCls(div))
+        .toList();
+    final isLab = type.toString().toLowerCase() == 'lab';
+
+    if (matchingAssignments.isNotEmpty) {
+      final weeklyHours = matchingAssignments
+          .map((a) => a.weeklyHours)
+          .reduce((a, b) => a > b ? a : b);
+      final alreadyLockedForSubj = _lockedSlots.values.where((e) {
+        final keyClass = (e['className'] ?? '').toString();
+        final keySubj = (e['subject'] ?? '').toString().trim().toLowerCase();
+        final isThisSlot = normCls(keyClass) == normCls(div) && e['day'] == day && e['slot'] == slot;
+        return !isThisSlot && normCls(keyClass) == normCls(div) && keySubj == normSubj;
+      }).toList();
+
+      if (!isLab && alreadyLockedForSubj.length + 1 > weeklyHours) {
+        warnings.add(
+          '"$subjectName" is only $weeklyHours h/week for $div — this will be lock #${alreadyLockedForSubj.length + 1} (extra lecture added).',
+        );
+      }
+      final workingDays = provider.days.isNotEmpty ? provider.days.length : 6;
+      if (!isLab && weeklyHours <= workingDays) {
+        final sameDayCount = alreadyLockedForSubj.where((e) => e['day'] == day).length;
+        if (sameDayCount >= 1) {
+          warnings.add(
+            '"$subjectName" is already locked on $day for $div — solver allows max 1 lecture/day for this subject.',
+          );
+        }
+      }
+    }
+
+    // Check if a Lab lock sits on an isolated period with no adjacent non-break period
+    if (isLab) {
+      final ordered = provider.timeSlots;
+      final idx = ordered.indexWhere((s) => !s.isBreak && s.lectureNumber == slot);
+      if (idx != -1) {
+        final hasPrev = idx > 0 && !ordered[idx - 1].isBreak;
+        final hasNext = idx < ordered.length - 1 && !ordered[idx + 1].isBreak;
+        if (!hasPrev && !hasNext) {
+          warnings.add(
+            'Period $slot has no adjacent period without a break — a 2-period lab cannot fit here.',
+          );
         }
       }
     }
@@ -308,7 +362,9 @@ class _InteractiveSlotLockingWorkbenchScreenState
 
     _syncLockedSlotsToProvider();
 
-    if (targetDivs.length > 1) {
+    if (warnings.isNotEmpty) {
+      _showLockAlert(warnings.join(' '), isBlocking: false);
+    } else if (targetDivs.length > 1) {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text('Locked "$subjectName" across all ${targetDivs.length} ${provider.getCohort(div)} classes (${targetDivs.join(", ")}) on $day Period $slot'),
@@ -317,6 +373,33 @@ class _InteractiveSlotLockingWorkbenchScreenState
         ),
       );
     }
+  }
+
+  void _showLockAlert(String message, {required bool isBlocking}) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Row(
+          children: [
+            Icon(
+              isBlocking ? Icons.block_rounded : Icons.warning_amber_rounded,
+              color: isBlocking ? const Color(0xFFFCA5A5) : const Color(0xFFFCD34D),
+              size: 22,
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Text(
+                message,
+                style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w600, fontSize: 12.5),
+              ),
+            ),
+          ],
+        ),
+        backgroundColor: isBlocking ? const Color(0xFF7F1D1D) : const Color(0xFF78350F),
+        behavior: SnackBarBehavior.floating,
+        duration: Duration(seconds: isBlocking ? 5 : 4),
+      ),
+    );
   }
 
   void _unlockSlot(String div, String day, int slot) {
@@ -400,7 +483,7 @@ class _InteractiveSlotLockingWorkbenchScreenState
   Future<void> _saveLockedSlots({bool showSuccessMessage = true}) async {
     setState(() => _isSavingLocks = true);
 
-    _syncLockedSlotsToProvider();
+    _syncLockedSlotsToProvider(persist: false);
 
     // The database is replaced by exactly these locks (no duplicates, no old locks).
     await _persistLocks();

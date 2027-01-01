@@ -284,20 +284,56 @@ class TimetableCpSatSolver:
         n2 = c2.upper().replace("-", " ").strip()
         return n1 == n2 or n1.startswith(n2) or n2.startswith(n1)
 
+    def _get_department(self, class_name: str) -> str:
+        """Extract department token from a class name (e.g. 'TY-AIML-A' -> 'AIML', 'SY-ETC-B' -> 'ETC').
+        Returns '' when no department token is present (e.g. 'TY-A', 'SY-B')."""
+        if not class_name or not class_name.strip():
+            return ""
+        tokens = [t.upper() for t in re.split(r"[\s\-_/]+", class_name.strip()) if t]
+        year_tokens = {
+            "FY", "FE", "SY", "SE", "TY", "TE", "BE", "BTECH", "MTECH", "ME",
+            "FINAL", "FIRST", "SECOND", "THIRD", "FOURTH", "YEAR", "1ST", "2ND", "3RD", "4TH",
+            "DIV", "DIVISION", "SEC", "SECTION",
+        }
+        for tok in tokens:
+            if tok in year_tokens:
+                continue
+            if re.match(r"^[1-4]$", tok):
+                continue
+            # Single-letter division label (A, B, C, ...) or numeric section
+            if re.match(r"^[A-Z]$", tok) or tok.isdigit():
+                continue
+            # Compact code like '1A', '2B'
+            if re.match(r"^[1-4][A-Z]$", tok):
+                continue
+            return tok
+        return ""
+
     def _get_cohort(self, class_name: str) -> str:
+        """Return year+department cohort key (e.g. 'TY-AIML', 'TY-ETC', 'SY-AIML').
+        Classes from different departments NEVER share a cohort, even in the same year."""
         if not class_name or not class_name.strip():
             return "COHORT"
         cn = class_name.lower().strip()
+        year = ""
         if re.search(r"\b(fy|fe|1st\s*year|first\s*year)\b", cn) or cn.startswith("fy") or re.match(r"^1[a-z\s\-_]", cn):
-            return "FY"
-        if re.search(r"\b(sy|se|2nd\s*year|second\s*year)\b", cn) or cn.startswith("sy") or re.match(r"^2[a-z\s\-_]", cn):
-            return "SY"
-        if re.search(r"\b(ty|te|3rd\s*year|third\s*year)\b", cn) or cn.startswith("ty") or re.match(r"^3[a-z\s\-_]", cn):
-            return "TY"
-        if re.search(r"\b(be|btech|final\s*year|4th\s*year|fourth\s*year|b\.?tech)\b", cn) or cn.startswith("be") or cn.startswith("btech") or cn.startswith("final") or re.match(r"^4[a-z\s\-_]", cn):
-            return "FINAL"
-        parts = re.split(r"[\s\-_]+", class_name.strip())
-        return parts[0].upper() if parts else "COHORT"
+            year = "FY"
+        elif re.search(r"\b(sy|se|2nd\s*year|second\s*year)\b", cn) or cn.startswith("sy") or re.match(r"^2[a-z\s\-_]", cn):
+            year = "SY"
+        elif re.search(r"\b(ty|te|3rd\s*year|third\s*year)\b", cn) or cn.startswith("ty") or re.match(r"^3[a-z\s\-_]", cn):
+            year = "TY"
+        elif re.search(r"\b(be|btech|final\s*year|4th\s*year|fourth\s*year|b\.?tech)\b", cn) or cn.startswith("be") or cn.startswith("btech") or cn.startswith("final") or re.match(r"^4[a-z\s\-_]", cn):
+            year = "FINAL"
+        elif re.search(r"\b(mtech|me|pg)\b", cn) or cn.startswith("mtech"):
+            year = "PG"
+        else:
+            parts = re.split(r"[\s\-_]+", class_name.strip())
+            year = parts[0].upper() if parts else "COHORT"
+
+        dept = self._get_department(class_name)
+        if dept and dept != year:
+            return f"{year}-{dept}"
+        return year
 
     def _get_cohort_siblings(self, class_name: str) -> List[str]:
         if not class_name:
@@ -726,9 +762,12 @@ class TimetableCpSatSolver:
             t = a.type.lower()
             if t == "theory":
                 # an explicit Parallel Group from the workload sheet ("PG:<name>") always wins: every course of
-                # the group is one parallel session (students choose one), each in its own room
+                # the group is one parallel session (students choose one), each in its own room.
+                # IMPORTANT: scope by department so e.g. AIML's 'PG:TY-PE-II' and ETC's 'PG:TY-PE-II' never mix.
                 if str(a.joint_group_id or "").startswith("PG:"):
-                    parallel_elective[f"pg_{self._normalize(a.joint_group_id)}"].append(a)
+                    dept = self._get_department(a.class_name)
+                    pg_key = f"pg_{dept.lower()}_{self._normalize(a.joint_group_id)}" if dept else f"pg_{self._normalize(a.joint_group_id)}"
+                    parallel_elective[pg_key].append(a)
                     continue
                 # Check explicit parallel constraints first
                 par_id = None

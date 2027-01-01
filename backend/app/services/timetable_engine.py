@@ -116,28 +116,34 @@ class TimetableEngine:
         self._prepare_rooms(sessions)
 
         options, zero_opt = self._build_options(sessions, soft_cons, fixed_map, days)
-        causes = lock_problems + zero_opt + self._capacity_diagnostics(sessions, options, days)
+        lock_pruned_zero = list(getattr(self, "_last_lock_pruned_zero", []))
+        hard_zero_opt = [z for z in zero_opt if z not in lock_pruned_zero]
+        causes = lock_problems + hard_zero_opt + self._capacity_diagnostics(sessions, options, days)
 
         total = float(S.time_limit_seconds)
         res = None
         if not zero_opt and not lock_problems:
             # Phase 1: pure feasibility — finds a conflict-free timetable fast, or proves none exists.
             p1 = max(10.0, total * 0.6)
-            # paired lab batches first (Batch 1 / Batch 2 in labs at the same time); plain feasibility if that fails
+            heavy_locks = len(fixed_map) >= 15
+            # When heavily locked (15–150+ locks), paired lab rotation often conflicts with user locks;
+            # cap pairing attempt sharply so we reach a valid solution fast instead of stalling.
+            pair_budget = min(6.0, max(3.0, total * 0.15)) if heavy_locks else max(8.0, total * 0.3)
             res = self._solve(sessions, options, days, require_all=True, strict_soft=False,
-                              time_limit=max(8.0, total * 0.3), optimize=False, pair_labs=True)
+                              time_limit=pair_budget, optimize=False, pair_labs=True)
             # the optimiser may stop with some classes unpaired: insist (hard) on every class that CAN be paired
             if res["status"] in ("OPTIMAL", "FEASIBLE") and res.get("pairable") and set(res.get("paired") or ()) != set(res["pairable"]):
                 hint0 = {i: (p.day, p.slots[0]) for i, p in res["by_index"].items()}
+                full_budget = min(6.0, max(3.0, total * 0.15)) if heavy_locks else max(8.0, total * 0.25)
                 full = self._solve(sessions, options, days, require_all=True, strict_soft=False,
-                                   time_limit=max(8.0, total * 0.25), optimize=False, pair_labs=set(res["pairable"]), hint=hint0)
+                                   time_limit=full_budget, optimize=False, pair_labs=set(res["pairable"]), hint=hint0)
                 if full["status"] in ("OPTIMAL", "FEASIBLE"):
                     full["paired"] = set(res["pairable"])
                     full["pairable"] = set(res["pairable"])
                     res = full
             p1_pair = res["status"] in ("OPTIMAL", "FEASIBLE") and bool(res.get("paired"))
             pair_set = set(res.get("paired") or ()) if p1_pair else set()
-            if not p1_pair:
+            if res["status"] not in ("OPTIMAL", "FEASIBLE"):
                 res = self._solve(sessions, options, days, require_all=True, strict_soft=False,
                                   time_limit=p1, optimize=False)
             # Phase 2: improve quality (gaps, preferences, spread) starting from that solution.
@@ -188,10 +194,10 @@ class TimetableEngine:
                 zero_opt, lock_problems = [], []
 
         if res is None or res["status"] not in ("OPTIMAL", "FEASIBLE"):
-            proven = res is not None and res["status"] == "INFEASIBLE"
+            proven = (res is not None and res["status"] == "INFEASIBLE") or bool(lock_pruned_zero)
             lock_core: List[str] = []
             locks_are_cause = False
-            if not zero_opt and not lock_problems and fixed_map:
+            if not hard_zero_opt and not lock_problems and fixed_map:
                 # Are the LOCKS the reason?  Solve once without them: if that works, find the smallest set of
                 # locks that cannot live together (only proven conflicts are reported, never a guess).
                 verdict, lock_core = self._find_lock_core(sessions, soft_cons, fixed_map, days, total, t0)
@@ -201,9 +207,16 @@ class TimetableEngine:
             notes = list(causes)
             if lock_core:
                 notes = lock_core + notes
+            elif lock_pruned_zero:
+                notes = lock_pruned_zero + notes
             if not notes:
-                notes = ["No single cause could be proven in the time available. The timetable is very tightly constrained: "
-                         "try a longer time limit, or remove some locks / reduce weekly hours and generate again."]
+                if fixed_map:
+                    notes = [f"The solver could not find a conflict-free schedule with all {len(fixed_map)} locked slot(s) "
+                             f"within the time limit. Try increasing the time limit, unlocking a few tightly-packed "
+                             f"periods on the busiest day/teacher, or checking for duplicate workload rows."]
+                else:
+                    notes = ["No single cause could be proven in the time available. The timetable is very tightly constrained: "
+                             "check for tight daily room/lab capacity, shared faculty across divisions, or try a longer time limit."]
             status = "INFEASIBLE" if (proven or causes) else "TIMEOUT"
             if locks_are_cause:
                 msg = "Your locked slots cannot all be kept together. The slots below are the ones that conflict - nothing else is wrong."
@@ -598,6 +611,13 @@ class TimetableEngine:
                 keep = by_id[cl[0]]
                 classes = sorted({c for i in cl for c in by_id[i].classes})
                 merged[keep.session_id] = replace(keep, classes=classes, joint_group_id=keep.joint_group_id or f"locked_{cl[0]}")
+                # Preserve highest priority rank and any extra locked slots across merged sessions
+                if hasattr(self, "_lock_rank"):
+                    best_rank = min(self._lock_rank.get(i, 10**6) for i in cl)
+                    self._lock_rank[keep.session_id] = best_rank
+                for other_id in cl[1:]:
+                    if other_id in self._lock_extra:
+                        self._lock_extra[keep.session_id].update(self._lock_extra[other_id])
                 drop.update(cl[1:])
         if merged:
             sessions = [merged.get(x.session_id, x) for x in sessions if x.session_id not in drop]
@@ -639,6 +659,13 @@ class TimetableEngine:
                     subject_code=" | ".join(by_id[i].subject_code or by_id[i].subject for i in comp),
                     classes=sorted({c for i in comp for c in by_id[i].classes}),
                     joint_group_id=keep.joint_group_id or f"locked_par_{comp[0]}")
+                # Preserve highest priority rank and any extra locked slots across merged parallel tracks
+                if hasattr(self, "_lock_rank"):
+                    best_rank = min(self._lock_rank.get(i, 10**6) for i in comp)
+                    self._lock_rank[keep.session_id] = best_rank
+                for other_id in comp[1:]:
+                    if other_id in self._lock_extra:
+                        self._lock_extra[keep.session_id].update(self._lock_extra[other_id])
                 drop.update(comp[1:])
         if merged:
             sessions = [merged.get(x.session_id, x) for x in sessions if x.session_id not in drop]
@@ -768,8 +795,17 @@ class TimetableEngine:
             if chunk == 1:
                 break
             chunk = max(1, chunk // 2)
-        if infeasible(core) is not True or len(core) > 12:
+        # Add a fast check for the classic "cannot finish in time because of tight room/teacher load"
+        # and avoid throwing away a proven locks-are-the-cause verdict when the minimal core exceeds 12 locks.
+        if infeasible(core) is not True:
             return "unknown", []
+        if len(core) > 12:
+            self._core_minimal = False
+            return "locks", [
+                f"Your {len(fixed_map)} locked slots prevent a conflict-free timetable (it works without them), "
+                f"and the conflict involves more than 12 interdependent locks (tightly coupled teachers/divisions). "
+                f"Suggestion: unlock the most recently added locks on the busiest division/day, or unlock a batch and regenerate."
+            ]
         self._core_minimal = not undecided
         return "locks", self._describe_core(core, fixed_map, by_id)
 
@@ -1175,6 +1211,80 @@ class TimetableEngine:
     # ------------------------------------------------------------------ #
     # options                                                              #
     # ------------------------------------------------------------------ #
+    def _compute_locked_occupancy(self, sessions, fixed_map, days):
+        """Pre-compute guaranteed busy slots from locked sessions (unit propagation).
+
+        Any slot that is deterministically occupied by a locked session (including
+        multi-period labs whose valid blocks all share a slot, plus any extra locked
+        periods) cannot be used by any conflicting unlocked session. Pruning those
+        options before building the CP-SAT model dramatically shrinks model size and
+        speed with 70–200+ locked slots.
+        """
+        S = self.S
+        pos = {s.slot_number: i for i, s in enumerate(S.time_slots)}
+        tslots = [s for s in S.time_slots if not s.is_break and s.slot_number > 0]
+        if not tslots:
+            tslots = [s for s in S.time_slots if s.slot_number > 0]
+
+        locked_fac: Set[Tuple[str, str, int]] = set()
+        locked_whole_cls: Set[Tuple[str, str, int]] = set()
+        locked_batch_cls: Set[Tuple[str, str, str, int]] = set()
+        locked_batch_any: Set[Tuple[str, str, int]] = set()
+        locked_home_room: Set[Tuple[str, str, int]] = set()
+        home_map = getattr(self, "home", {}) or {}
+
+        for sess in sessions:
+            lock = fixed_map.get(sess.session_id)
+            if not lock:
+                continue
+            lday, lslot = lock
+            if lday not in days:
+                continue
+            extras = self._lock_extra.get(sess.session_id, ())
+            d = sess.duration
+            # Find the intersection of all valid contiguous blocks covering (lslot + extras)
+            guaranteed: Optional[Set[int]] = None
+            if d <= 1:
+                guaranteed = {lslot}
+            else:
+                for i in range(len(tslots) - d + 1):
+                    block = tslots[i:i + d]
+                    slots = [b.slot_number for b in block]
+                    if any(pos[slots[k + 1]] != pos[slots[k]] + 1 for k in range(d - 1)):
+                        continue
+                    if not S._is_contiguous_block(block):
+                        continue
+                    if lslot not in slots or any(x not in slots for x in extras):
+                        continue
+                    ss = set(slots)
+                    guaranteed = ss if guaranteed is None else (guaranteed & ss)
+                if guaranteed is None:
+                    guaranteed = {lslot} | set(extras)
+
+            whole = sess.type != "Lab" or sess.batch in ("-", "All", "")
+            facs = {canon_person(p) for p in sess.faculty.split("|") if p.strip() and not is_unassigned(p)}
+            is_single_home = (
+                sess.type != "Lab"
+                and " | " not in sess.subject
+                and len(sess.classes) == 1
+                and sess.classes[0] in home_map
+            )
+            home_rn = home_map.get(sess.classes[0], "") if is_single_home else ""
+
+            for sl in guaranteed:
+                for f in facs:
+                    locked_fac.add((f, lday, sl))
+                for c in sess.classes:
+                    if whole:
+                        locked_whole_cls.add((c, lday, sl))
+                    else:
+                        locked_batch_cls.add((c, sess.batch, lday, sl))
+                        locked_batch_any.add((c, lday, sl))
+                if home_rn:
+                    locked_home_room.add((home_rn, lday, sl))
+
+        return locked_fac, locked_whole_cls, locked_batch_cls, locked_batch_any, locked_home_room
+
     def _build_options(self, sessions, soft_cons, fixed_map, days):
         from app.services.timetable_cpsat_solver import SessionOption
 
@@ -1183,12 +1293,33 @@ class TimetableEngine:
         self.pos = pos
         options: List[list] = []
         problems: List[str] = []
+        lock_pruned_zero: List[str] = []
+        self._last_lock_pruned_zero = lock_pruned_zero
         self.strict_cache: Dict[bool, list] = {}
+
+        # Pre-compute guaranteed locked occupancy for fast domain pruning (skip when fixed_map is empty)
+        use_prune = bool(fixed_map)
+        if use_prune:
+            locked_fac, locked_whole_cls, locked_batch_cls, locked_batch_any, locked_home_room = (
+                self._compute_locked_occupancy(sessions, fixed_map, days)
+            )
+        home_map = getattr(self, "home", {}) or {}
 
         for sess in sessions:
             d = sess.duration
             opts = []
             lock = fixed_map.get(sess.session_id)
+            sess_facs = (
+                {canon_person(p) for p in sess.faculty.split("|") if p.strip() and not is_unassigned(p)}
+                if (use_prune and not lock) else set()
+            )
+            whole = sess.type != "Lab" or sess.batch in ("-", "All", "")
+            home_rn = (
+                home_map.get(sess.classes[0], "")
+                if (use_prune and not lock and sess.type != "Lab" and " | " not in sess.subject and len(sess.classes) == 1)
+                else ""
+            )
+            pruned_by_lock = False
             for day in days:
                 if lock and lock[0] != day:
                     continue
@@ -1202,16 +1333,43 @@ class TimetableEngine:
                             continue
                     if lock and (lock[1] not in slots or any(x not in slots for x in self._lock_extra.get(sess.session_id, ()))):
                         continue
+                    # Fast lock propagation: skip options guaranteed to clash with a locked session
+                    if use_prune and not lock:
+                        if any((f, day, sl) in locked_fac for f in sess_facs for sl in slots):
+                            pruned_by_lock = True
+                            continue
+                        if whole:
+                            if any((c, day, sl) in locked_whole_cls or (c, day, sl) in locked_batch_any
+                                   for c in sess.classes for sl in slots):
+                                pruned_by_lock = True
+                                continue
+                        else:
+                            if any((c, day, sl) in locked_whole_cls or (c, sess.batch, day, sl) in locked_batch_cls
+                                   for c in sess.classes for sl in slots):
+                                pruned_by_lock = True
+                                continue
+                        if home_rn and any((home_rn, day, sl) in locked_home_room for sl in slots):
+                            pruned_by_lock = True
+                            continue
                     pen, reasons, hard_block, strict_block = self._eval(sess, soft_cons, day, slots)
                     if hard_block:
                         continue
                     opts.append((SessionOption(day=day, start_slot=slots[0], slots=slots,
                                                penalty=pen, penalty_reasons=reasons), strict_block))
             if not opts:
-                why = f"locked to {lock[0]} slot {lock[1]}" if lock else "its hard constraints/availability"
-                problems.append(
+                if lock:
+                    why = f"locked to {lock[0]} slot {lock[1]}"
+                elif pruned_by_lock:
+                    why = "locked slots occupy every valid time for this session's teacher, class, or home room"
+                else:
+                    why = "its hard constraints/availability"
+                msg = (
                     f"No valid time exists for '{sess.subject}' ({sess.type}, classes={sess.classes}, "
-                    f"faculty='{sess.faculty}'): {why} leave no usable slot.")
+                    f"faculty='{sess.faculty}'): {why} leave no usable slot."
+                )
+                problems.append(msg)
+                if pruned_by_lock and not lock:
+                    lock_pruned_zero.append(msg)
             options.append(opts)
         return options, problems
 
@@ -1564,14 +1722,22 @@ class TimetableEngine:
                         model.Add(X[b][kb[k_]] == 0)
 
         # ---- same theory subject: at most ceil(n/days) per class-day ----
+        # Respect explicit user locks: if the user deliberately locked 2+ periods of the same
+        # theory subject on the same day, raise that (class, subject, day) cap to match their locks
+        # instead of turning their locked timetable INFEASIBLE.
         grp: Dict[Tuple[str, str], List[int]] = defaultdict(list)
         for i, s in enumerate(sessions):
             if s.type == "Theory":
                 for c in s.classes:
                     grp[(c, s.subject)].append(i)
         for (c, subj), idxs in grp.items():
-            cap = max(1, math.ceil(len(idxs) / max(1, len(days))))
+            base_cap = max(1, math.ceil(len(idxs) / max(1, len(days))))
             for d in days:
+                locked_on_day = sum(
+                    1 for i in idxs
+                    if options[i] and len({o.day for o in options[i]}) == 1 and options[i][0].day == d
+                )
+                cap = max(base_cap, locked_on_day)
                 vl = [X[i][j] for i in idxs for j, o in enumerate(options[i]) if o.day == d]
                 if len(vl) > cap:
                     model.Add(sum(vl) <= cap)
@@ -1590,15 +1756,21 @@ class TimetableEngine:
             if not elig or not opts:
                 continue
             tvals = {day_idx[o.day] * P + self.pos[o.slots[0]] for o in opts}
-            dom_vals = sorted(tvals | ({0} if not require_all else set()))
-            st = model.NewIntVarFromDomain(cp_model.Domain.FromValues(dom_vals), f"st{i}")
-            model.Add(st == sum(X[i][j] * (day_idx[o.day] * P + self.pos[o.slots[0]]) for j, o in enumerate(opts)))
+            if require_all and len(tvals) == 1:
+                st = model.NewConstant(next(iter(tvals)))
+            else:
+                dom_vals = sorted(tvals | ({0} if not require_all else set()))
+                st = model.NewIntVarFromDomain(cp_model.Domain.FromValues(dom_vals), f"st{i}")
+                model.Add(st == sum(X[i][j] * (day_idx[o.day] * P + self.pos[o.slots[0]]) for j, o in enumerate(opts)))
             start_var[i] = st
             for u in range(units):
                 ys = []
                 for r in elig:
                     rn = r["name"]
-                    y = model.NewBoolVar(f"y{i}_{u}_{rn}")
+                    if require_all and units == 1 and len(elig) == 1:
+                        y = model.NewConstant(1)
+                    else:
+                        y = model.NewBoolVar(f"y{i}_{u}_{rn}")
                     Y[(i, u, rn)] = y
                     ys.append(y)
                     room_iv[rn].append(model.NewOptionalFixedSizeIntervalVar(st, s.duration, y, f"iv{i}_{u}_{rn}"))
@@ -1607,7 +1779,8 @@ class TimetableEngine:
                     if kind == "lab" and rn in lab_pref.get(s.subject, ()):
                         room_prefs.append(y * W_LAB_PREF)
                 if require_all:
-                    model.Add(sum(ys) == 1)
+                    if not (units == 1 and len(elig) == 1):
+                        model.Add(sum(ys) == 1)
                 else:
                     model.Add(sum(ys) == sched[i])
         for rn, ivs in room_iv.items():

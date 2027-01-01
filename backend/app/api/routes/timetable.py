@@ -2,6 +2,7 @@ import uuid
 import io
 import csv
 import re
+import threading
 import logging
 import openpyxl
 from collections import defaultdict
@@ -457,6 +458,9 @@ def create_constraint(
 
 
 
+_locks_write_lock = threading.Lock()
+
+
 @router.put("/locks")
 def replace_locks(
     body: dict,
@@ -468,34 +472,35 @@ def replace_locks(
     Old locks never survive: they are deleted first, so a removed lock cannot come back and a lock for a
     subject that left the workload cannot be added to a class again.
     """
-    db.query(TimetableConstraint).filter(
-        TimetableConstraint.constraint_type.in_(["fixed_slot", "fixed", "lock"])
-    ).delete(synchronize_session=False)
-    n = 0
-    seen = set()
-    for it in body.get("locks") or []:
-        if not isinstance(it, dict):
-            continue
-        cls = str(it.get("class_name") or "").strip()
-        sub = str(it.get("subject_name") or "").strip()
-        day = str(it.get("day_name") or "").strip()
-        try:
-            slot = int(it.get("slot_number"))
-        except (TypeError, ValueError):
-            continue
-        fac = str(it.get("faculty_name") or "").strip()
-        key = (cls.upper(), day.title(), slot)
-        if not (cls and sub and day) or key in seen:
-            continue
-        seen.add(key)
-        db.add(TimetableConstraint(
-            id=str(uuid.uuid4()), constraint_type="fixed_slot", priority="hard", weight=10,
-            description=f"Locked {sub} on {day} Slot {slot} for {cls}", is_active=True,
-            payload={"class_name": cls, "subject_name": sub, "faculty_name": fac, "day": day, "day_name": day,
-                     "slot": slot, "slot_number": slot, "order": n},
-        ))
-        n += 1
-    db.commit()
+    with _locks_write_lock:
+        db.query(TimetableConstraint).filter(
+            TimetableConstraint.constraint_type.in_(["fixed_slot", "fixed", "lock"])
+        ).delete(synchronize_session=False)
+        n = 0
+        seen = set()
+        for it in body.get("locks") or []:
+            if not isinstance(it, dict):
+                continue
+            cls = str(it.get("class_name") or "").strip()
+            sub = str(it.get("subject_name") or "").strip()
+            day = str(it.get("day_name") or "").strip()
+            try:
+                slot = int(it.get("slot_number"))
+            except (TypeError, ValueError):
+                continue
+            fac = str(it.get("faculty_name") or "").strip()
+            key = (cls.upper(), day.title(), slot)
+            if not (cls and sub and day) or key in seen:
+                continue
+            seen.add(key)
+            db.add(TimetableConstraint(
+                id=str(uuid.uuid4()), constraint_type="fixed_slot", priority="hard", weight=10,
+                description=f"Locked {sub} on {day} Slot {slot} for {cls}", is_active=True,
+                payload={"class_name": cls, "subject_name": sub, "faculty_name": fac, "day": day, "day_name": day,
+                         "slot": slot, "slot_number": slot, "order": n},
+            ))
+            n += 1
+        db.commit()
     return {"saved": n}
 
 

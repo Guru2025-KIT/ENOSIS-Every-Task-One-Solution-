@@ -697,8 +697,17 @@ class TimetableProvider extends ChangeNotifier {
     notifyListeners();
 
     try {
-      // locks are exactly what is in _constraints now (never re-read from the database here)
-      final assignmentsPayload = _assignments.map((a) => {
+      // Filter to the selected department when one is chosen (never mix AIML / ETC / DS data)
+      final activeDept = _selectedDepartment;
+      final scopedAssignments = (activeDept == 'ALL')
+          ? _assignments
+          : _assignments.where((a) => getDepartment(a.className) == activeDept).toList();
+      final effectiveAssignments = scopedAssignments.isNotEmpty ? scopedAssignments : _assignments;
+      final scopedClasses = effectiveAssignments.map((a) => _normClass(a.className)).toSet();
+
+      // locks are exactly what is in _constraints now (never re-read from the database here),
+      // scoped to the active department's classes when filtering by department.
+      final assignmentsPayload = effectiveAssignments.map((a) => {
         'facultyName': a.facultyName,
         'subjectName': a.subjectName,
         'subjectCode': a.subjectCode,
@@ -724,13 +733,22 @@ class TimetableProvider extends ChangeNotifier {
         'label': s.label,
       }).toList();
 
-      final constraintsPayload = _constraints.map((c) => {
+      final scopedConstraints = (activeDept == 'ALL')
+          ? _constraints
+          : _constraints.where((c) {
+              if (c.classNames.isEmpty) return true;
+              return c.classNames.any((cn) => scopedClasses.contains(_normClass(cn)));
+            }).toList();
+
+      final constraintsPayload = scopedConstraints.map((c) => {
         'id': c.id,
         'category': c.category,
         'intent': _resolveIntent(c),
         'facultyNames': c.facultyNames,
         'subjectNames': c.subjectNames,
-        'classNames': c.classNames,
+        'classNames': activeDept == 'ALL'
+            ? c.classNames
+            : c.classNames.where((cn) => scopedClasses.contains(_normClass(cn))).toList(),
         'days': c.days,
         'slotNumbers': c.slotNumbers,
       }).toList();
@@ -887,30 +905,71 @@ class TimetableProvider extends ChangeNotifier {
     return 'class';
   }
 
-  // Dynamic Year/Cohort Detection from class name (e.g. "TY AIML A" -> "TY")
+  // Department filter for generation (prevents mixing AIML, ETC, DS, etc.)
+  String _selectedDepartment = 'ALL';
+  String get selectedDepartment => _selectedDepartment;
+
+  String getDepartment(String className) {
+    if (className.trim().isEmpty) return '';
+    final tokens = className.trim().split(RegExp(r'[\s\-_/]+')).where((t) => t.isNotEmpty).map((t) => t.toUpperCase()).toList();
+    const yearTokens = {
+      'FY', 'FE', 'SY', 'SE', 'TY', 'TE', 'BE', 'BTECH', 'MTECH', 'ME',
+      'FINAL', 'FIRST', 'SECOND', 'THIRD', 'FOURTH', 'YEAR', '1ST', '2ND', '3RD', '4TH',
+      'DIV', 'DIVISION', 'SEC', 'SECTION',
+    };
+    for (final tok in tokens) {
+      if (yearTokens.contains(tok)) continue;
+      if (RegExp(r'^[1-4]$').hasMatch(tok)) continue;
+      if (RegExp(r'^[A-Z]$').hasMatch(tok)) continue;
+      if (RegExp(r'^\d+$').hasMatch(tok)) continue;
+      if (RegExp(r'^[1-4][A-Z]$').hasMatch(tok)) continue;
+      return tok;
+    }
+    return '';
+  }
+
+  List<String> get availableDepartments {
+    final depts = _assignments
+        .map((a) => getDepartment(a.className))
+        .where((d) => d.isNotEmpty)
+        .toSet()
+        .toList()
+      ..sort();
+    return depts;
+  }
+
+  void setSelectedDepartment(String dept) {
+    final next = dept.trim().isEmpty ? 'ALL' : dept.trim().toUpperCase();
+    if (_selectedDepartment == next) return;
+    _selectedDepartment = next;
+    notifyListeners();
+  }
+
+  // Dynamic Year+Department Cohort Detection from class name (e.g. "TY AIML A" -> "TY-AIML")
+  // Classes from different departments NEVER share a cohort, even in the same year.
   String getCohort(String className) {
     if (className.trim().isEmpty) return 'COHORT';
     final lower = className.trim().toLowerCase();
-    
-    // FY / 1st Year / First Year / FE
+    String year;
     if (RegExp(r'\b(fy|fe|1st\s*year|first\s*year)\b').hasMatch(lower) || lower.startsWith('fy') || RegExp(r'^1[a-z\s\-_]').hasMatch(lower)) {
-      return 'FY';
+      year = 'FY';
+    } else if (RegExp(r'\b(sy|se|2nd\s*year|second\s*year)\b').hasMatch(lower) || lower.startsWith('sy') || RegExp(r'^2[a-z\s\-_]').hasMatch(lower)) {
+      year = 'SY';
+    } else if (RegExp(r'\b(ty|te|3rd\s*year|third\s*year)\b').hasMatch(lower) || lower.startsWith('ty') || RegExp(r'^3[a-z\s\-_]').hasMatch(lower)) {
+      year = 'TY';
+    } else if (RegExp(r'\b(be|btech|final\s*year|4th\s*year|fourth\s*year|b\.?tech)\b').hasMatch(lower) || lower.startsWith('be') || lower.startsWith('btech') || lower.startsWith('final') || RegExp(r'^4[a-z\s\-_]').hasMatch(lower)) {
+      year = 'FINAL';
+    } else if (RegExp(r'\b(mtech|me|pg)\b').hasMatch(lower) || lower.startsWith('mtech')) {
+      year = 'PG';
+    } else {
+      final parts = className.trim().split(RegExp(r'[\s\-_]+'));
+      year = parts.isNotEmpty ? parts.first.toUpperCase() : 'COHORT';
     }
-    // SY / 2nd Year / Second Year / SE
-    if (RegExp(r'\b(sy|se|2nd\s*year|second\s*year)\b').hasMatch(lower) || lower.startsWith('sy') || RegExp(r'^2[a-z\s\-_]').hasMatch(lower)) {
-      return 'SY';
+    final dept = getDepartment(className);
+    if (dept.isNotEmpty && dept != year) {
+      return '$year-$dept';
     }
-    // TY / 3rd Year / Third Year / TE
-    if (RegExp(r'\b(ty|te|3rd\s*year|third\s*year)\b').hasMatch(lower) || lower.startsWith('ty') || RegExp(r'^3[a-z\s\-_]').hasMatch(lower)) {
-      return 'TY';
-    }
-    // Final Year / BE / BTech / 4th Year / Fourth Year
-    if (RegExp(r'\b(be|btech|final\s*year|4th\s*year|fourth\s*year|b\.?tech)\b').hasMatch(lower) || lower.startsWith('be') || lower.startsWith('btech') || lower.startsWith('final') || RegExp(r'^4[a-z\s\-_]').hasMatch(lower)) {
-      return 'FINAL';
-    }
-    
-    final parts = className.trim().split(RegExp(r'[\s\-_]+'));
-    return parts.isNotEmpty ? parts.first.toUpperCase() : 'COHORT';
+    return year;
   }
 
   List<String> getCohortSiblingClasses(String className) {

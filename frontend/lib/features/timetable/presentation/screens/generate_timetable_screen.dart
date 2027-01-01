@@ -439,6 +439,62 @@ class _GenerateTimetableScreenState extends State<GenerateTimetableScreen> with 
                   ),
                   const SizedBox(height: 16),
 
+                  if (provider.availableDepartments.length > 1) ...[
+                    const Text(
+                      'Department to Generate:',
+                      style: TextStyle(
+                        color: Color(0xFFCBD5E1),
+                        fontSize: 12,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 6,
+                      children: [
+                        ...provider.availableDepartments.map((dept) {
+                          final selected = provider.selectedDepartment == dept;
+                          return ChoiceChip(
+                            label: Text(
+                              dept,
+                              style: TextStyle(
+                                fontSize: 12,
+                                fontWeight: FontWeight.w700,
+                                color: selected ? Colors.white : const Color(0xFFCBD5E1),
+                              ),
+                            ),
+                            selected: selected,
+                            selectedColor: const Color(0xFFF97316),
+                            backgroundColor: const Color(0xFF1E293B),
+                            side: BorderSide(
+                              color: selected ? const Color(0xFFF97316) : const Color(0xFF475569),
+                            ),
+                            onSelected: isGenerating ? null : (_) => provider.setSelectedDepartment(dept),
+                          );
+                        }),
+                        ChoiceChip(
+                          label: Text(
+                            'ALL (${provider.availableDepartments.length})',
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w700,
+                              color: provider.selectedDepartment == 'ALL' ? Colors.white : const Color(0xFFCBD5E1),
+                            ),
+                          ),
+                          selected: provider.selectedDepartment == 'ALL',
+                          selectedColor: const Color(0xFF334155),
+                          backgroundColor: const Color(0xFF1E293B),
+                          side: BorderSide(
+                            color: provider.selectedDepartment == 'ALL' ? const Color(0xFF94A3B8) : const Color(0xFF475569),
+                          ),
+                          onSelected: isGenerating ? null : (_) => provider.setSelectedDepartment('ALL'),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 14),
+                  ],
+
                   SizedBox(
                     width: double.infinity,
                     height: 48,
