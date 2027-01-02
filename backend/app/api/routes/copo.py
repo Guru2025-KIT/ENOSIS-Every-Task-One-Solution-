@@ -30,6 +30,7 @@ from app.schemas.copo import (
     ExitSurveyCoData,
 )
 from app.services.copo_calculator import CopoCalculator
+from app.services import llm_client, copo_screenshot, copo_nonattainment, copo_survey_import
 
 from app.schemas.copo import CourseAttainmentConfig
 
@@ -592,3 +593,48 @@ def export_nba_audit_excel(req: CopoCalculationRequest):
         )
     except Exception as e:
         raise HTTPException(status_code=400, detail=f"Failed to generate NBA Excel Report: {str(e)}")
+
+
+@router.get("/ai-status")
+def ai_status(current_user: User = Depends(get_current_user)):
+    """Tells the app whether the AI helpers (screenshot reader, non-attainment analysis) are switched on."""
+    return {"configured": llm_client.is_configured(), "providers": llm_client.provider_names()}
+
+
+@router.post("/parse-screenshot")
+async def parse_course_screenshot(file: UploadFile = File(...), current_user: User = Depends(get_current_user)):
+    """Reads the CO definitions and the CO-PO matrix from a picture of the syllabus page."""
+    if not llm_client.is_configured() and not copo_screenshot.ocr_available():
+        raise HTTPException(
+            status_code=503,
+            detail="Picture reading is not set up on the server (no OCR and no GROQ_API_KEY or GEMINI_API_KEY). "
+                   "You can still type the Course Outcomes and the matrix beside the picture.",
+        )
+    data = await file.read()
+    mime = (file.content_type or "").lower()
+    try:
+        return copo_screenshot.read_screenshot(data, mime)
+    except llm_client.LlmError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+
+
+@router.post("/parse-survey")
+async def parse_survey_sheet(
+    file: UploadFile = File(...),
+    co_count: int = Form(5),
+    current_user: User = Depends(get_current_user),
+):
+    """Counts Strongly Agree / Agree / Neutral answers per question in a Google Forms Excel export (preview only)."""
+    data = await file.read()
+    try:
+        return copo_survey_import.parse_survey(data, file.filename or "", max(1, min(int(co_count), 10)))
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+
+
+@router.post("/nonattainment-analysis")
+def nonattainment_analysis(req: copo_nonattainment.AnalysisRequest, current_user: User = Depends(get_current_user)):
+    """Reasons + corrective action plan for every CO that is not attained (AI when configured, else data-based)."""
+    if not req.co_rows:
+        raise HTTPException(status_code=422, detail="There is no CO attainment to analyse yet.")
+    return copo_nonattainment.analyse(req)

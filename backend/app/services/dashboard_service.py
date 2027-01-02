@@ -2,17 +2,13 @@ from datetime import date, datetime, timedelta
 from sqlalchemy.orm import Session
 
 from app.models.academic import Division, Subject
-from app.models.achievement import Achievement
 from app.models.attendance import LectureAttendanceSession
 from app.models.generation_history import GenerationRun
 from app.models.schedule_config import ScheduleConfig
 from app.models.sli import AcademicClass, Enrollment, Semester
 from app.models.timetable import TimetableEntry
-from app.models.todo import Task
 from app.models.user import User
 from app.schemas.dashboard import DashboardSummaryOut, TodayScheduleSlotOut
-from app.services.sli_analytics_service import get_student_longitudinal_analytics
-from app.services.sli_pre_service import get_faculty_teaching_contexts
 
 
 def _format_slot_time(slot: int, config: ScheduleConfig | None) -> str:
@@ -39,11 +35,9 @@ def _format_slot_time(slot: int, config: ScheduleConfig | None) -> str:
 
 import uuid
 from app.models.academic import Division, Room, Subject, TeachingAssignment
-from app.models.achievement import Achievement, AchievementCategory
 from app.models.generation_history import GenerationRun
 from app.models.sli import AcademicClass, Department, Enrollment, PreSemesterResponse, MidSemesterResponse, Semester, Student, Topic
 from app.models.timetable import TimetableEntry
-from app.models.todo import Task
 
 
 def ensure_faculty_complete_academic_data(db: Session, faculty_user: User):
@@ -205,88 +199,14 @@ def get_faculty_dashboard_summary(
     classes_today_count = len(today_schedule)
     classes_upcoming_count = max(0, classes_today_count - classes_completed)
 
-    # 5. Pending Tasks
-    pending_tasks = db.query(Task).filter(
-        Task.owner_id == faculty_user.id,
-        Task.is_completed == False,
-    ).all()
-    pending_tasks_count = len(pending_tasks)
-    high_priority_tasks_count = sum(1 for t in pending_tasks if (t.priority or "").lower() in ("high", "urgent"))
+    # 5. Pending Tasks & Career Achievements (modules removed)
+    pending_tasks_count = 0
+    high_priority_tasks_count = 0
+    achievements_count = 0
 
-    # 6. Career Achievements
-    achievements_count = db.query(Achievement).filter(
-        Achievement.owner_id == faculty_user.id
-    ).count()
-
-    # 7. SLI Critical & Attention Students Count across Faculty Teaching Contexts
+    # 7. SLI Critical & Attention Students Count (module removed)
     sli_attention_count = 0
     sli_critical_count = 0
-
-    try:
-        is_admin_user = (
-            faculty_user.role.value == "admin"
-            if hasattr(faculty_user.role, "value")
-            else faculty_user.role == "admin"
-        )
-        faculty_contexts = get_faculty_teaching_contexts(
-            db=db,
-            faculty_id=faculty_user.id,
-            is_admin=is_admin_user,
-        )
-
-        seen_enrollment_ids = set()
-        for ctx in faculty_contexts:
-            class_id = ctx.get("class_id")
-            subject_id = ctx.get("subject_id")
-            sem_id = ctx.get("semester_id")
-
-            if not class_id or not subject_id:
-                continue
-
-            query = db.query(Enrollment).filter(
-                Enrollment.class_id == class_id,
-                Enrollment.subject_id == subject_id,
-            )
-            if sem_id:
-                query = query.filter(Enrollment.semester_id == sem_id)
-
-            for e in query.all():
-                if e.enrollment_id in seen_enrollment_ids:
-                    continue
-                seen_enrollment_ids.add(e.enrollment_id)
-                try:
-                    student_analytics = get_student_longitudinal_analytics(
-                        db=db,
-                        faculty_id=faculty_user.id,
-                        enrollment_id=e.enrollment_id,
-                        is_admin=True,
-                    )
-                    is_crit = False
-                    is_att = False
-
-                    findings = student_analytics.risk_findings or []
-                    if findings:
-                        if any(f.severity == "CRITICAL" for f in findings):
-                            is_crit = True
-                        else:
-                            is_att = True
-
-                    ml_pred = student_analytics.ml_prediction or {}
-                    risk_lvl = (ml_pred.get("risk_level") or "").upper()
-                    if risk_lvl in ["HIGH", "HIGH_RISK", "CRITICAL"]:
-                        is_crit = True
-                    elif risk_lvl in ["MODERATE", "MEDIUM", "MEDIUM_RISK", "ATTENTION"]:
-                        if not is_crit:
-                            is_att = True
-
-                    if is_crit:
-                        sli_critical_count += 1
-                    elif is_att:
-                        sli_attention_count += 1
-                except Exception:
-                    continue
-    except Exception:
-        pass
 
     return DashboardSummaryOut(
         faculty_id=faculty_user.id,

@@ -39,8 +39,8 @@ def create_tables():
     """Make sure all SLI tables AND existing tables are created before tests."""
     # Import all models so Base.metadata knows about every table
     from app.models import (  # noqa: F401
-        user, academic, timetable, todo, document,
-        notification, achievement, schedule_config,
+        user, academic, timetable, document,
+        notification, schedule_config,
         constraints, generation_history, sli,
     )
     Base.metadata.create_all(bind=engine)

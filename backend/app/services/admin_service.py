@@ -9,7 +9,6 @@ from sqlalchemy import func
 from app.core.security import hash_password
 from app.models.user import User, UserRole
 from app.models.academic import Subject, Division, TeachingAssignment
-from app.models.achievement import Achievement
 from app.schemas.admin import (
     AdminDashboardStatsOut, SubjectAllocationOut, SubjectAllocationCreate,
     SubjectReassignRequest, GovernanceRequestOut, GovernanceActionRequest
@@ -74,8 +73,8 @@ def get_admin_dashboard_stats(db: Session) -> AdminDashboardStatsOut:
         (dept or "General"): count for dept, count in dept_rows
     }
 
-    # Governance: count pending achievements
-    pending_gov = db.query(Achievement).count()
+    # Governance: achievements module removed
+    pending_gov = 0
     
     # Attainment calculation: percentage of subjects with teaching assignments
     total_subjects = db.query(Subject).count()
@@ -382,18 +381,6 @@ def delete_single_faculty(db: Session, user_id: str) -> dict[str, str]:
         db.query(Intervention).filter(Intervention.faculty_id == user_id).delete(synchronize_session=False)
     except Exception as e:
         print("[Delete Faculty SLI Cleanup Notice]:", e)
-
-    try:
-        from app.models.achievement import Achievement
-        db.query(Achievement).filter(Achievement.owner_id == user_id).delete(synchronize_session=False)
-    except Exception as e:
-        print("[Delete Faculty Achievement Cleanup Notice]:", e)
-
-    try:
-        from app.models.todo import Task
-        db.query(Task).filter(Task.owner_id == user_id).delete(synchronize_session=False)
-    except Exception as e:
-        print("[Delete Faculty Task Cleanup Notice]:", e)
 
     try:
         from app.models.notification import Notification
@@ -763,59 +750,11 @@ def reassign_subject_allocation(db: Session, allocation_id: str, payload: Subjec
 # ─── 5. GOVERNANCE & APPROVAL REQUESTS ──────────────────────────────────────
 
 def list_governance_requests(db: Session, status_filter: str | None = None) -> list[GovernanceRequestOut]:
-    achievements = (
-        db.query(Achievement, User)
-        .join(User, Achievement.owner_id == User.id)
-        .order_by(Achievement.created_at.desc())
-        .all()
-    )
-
-    results = []
-    for ach, u in achievements:
-        results.append(GovernanceRequestOut(
-            id=ach.id,
-            faculty_id=u.id,
-            faculty_name=u.full_name,
-            type=ach.category.value.upper() if hasattr(ach.category, "value") else str(ach.category).upper(),
-            title=ach.title,
-            status="PENDING",
-            submitted_at=ach.created_at or datetime.now(timezone.utc),
-            document_url=None,
-        ))
-
-    return results
+    return []
 
 
 def process_governance_action(db: Session, request_id: str, payload: GovernanceActionRequest) -> GovernanceRequestOut:
-    achievement = db.query(Achievement).filter(Achievement.id == request_id).first()
-    if not achievement:
-        raise KeyError("Governance request not found.")
-
-    u = db.query(User).filter(User.id == achievement.owner_id).first()
-    fac_name = u.full_name if u else "Faculty"
-
-    if payload.action.upper() == "REJECT":
-        db.delete(achievement)
-        db.commit()
-        return GovernanceRequestOut(
-            id=request_id,
-            faculty_id=achievement.owner_id,
-            faculty_name=fac_name,
-            type=achievement.category.value.upper() if hasattr(achievement.category, "value") else str(achievement.category).upper(),
-            title=achievement.title,
-            status="REJECTED",
-            submitted_at=achievement.created_at or datetime.now(timezone.utc),
-        )
-    else:
-        return GovernanceRequestOut(
-            id=request_id,
-            faculty_id=achievement.owner_id,
-            faculty_name=fac_name,
-            type=achievement.category.value.upper() if hasattr(achievement.category, "value") else str(achievement.category).upper(),
-            title=achievement.title,
-            status="APPROVED",
-            submitted_at=achievement.created_at or datetime.now(timezone.utc),
-        )
+    raise KeyError("Governance request not found.")
 
 
 # ─── 6. PASSWORD RESET & CREDENTIAL DISPATCH ────────────────────────────────
@@ -1113,27 +1052,10 @@ def get_faculty_performance(db: Session, faculty_id: str) -> dict:
     effective_lab_hours = total_lab_hours
     total_workload_hours = total_lecture_hours + total_lab_hours
 
-    # 3. Achievements (Publications, Certifications, FDPs, Awards)
-    achievements = (
-        db.query(Achievement)
-        .filter(Achievement.owner_id == faculty_id)
-        .order_by(Achievement.created_at.desc())
-        .all()
-    )
+    # 3. Achievements (module removed)
+    achievements: list = []
     achievements_list = []
     achievements_by_category = {}
-    for a in achievements:
-        cat = a.category.value if hasattr(a.category, "value") else str(a.category)
-        achievements_by_category[cat] = achievements_by_category.get(cat, 0) + 1
-        achievements_list.append({
-            "id": a.id,
-            "title": a.title,
-            "category": cat.upper(),
-            "date": a.date_achieved.strftime("%d %b %Y") if a.date_achieved else None,
-            "organization": a.organization or "Institution / Body",
-            "description": a.description or "",
-            "has_proof": bool(a.document_id),
-        })
 
     # 4. SLI Student metrics
     from app.models.sli import Enrollment, PreSemesterResponse, MidSemesterResponse

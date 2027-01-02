@@ -5,11 +5,7 @@ import 'package:enosis/features/dashboard/presentation/screens/dashboard_screen.
 import 'package:enosis/features/dashboard/presentation/screens/main_shell.dart';
 import 'package:enosis/features/dashboard/presentation/providers/dashboard_provider.dart';
 import 'package:enosis/features/dashboard/presentation/providers/attendance_provider.dart';
-import 'package:enosis/features/faculty_insights/presentation/providers/sli_end_provider.dart';
-import 'package:enosis/features/faculty_insights/presentation/providers/sli_mid_provider.dart';
-import 'package:enosis/features/faculty_insights/presentation/providers/sli_pre_provider.dart';
 import 'package:enosis/features/timetable/providers/timetable_provider.dart';
-import 'package:enosis/features/todo/presentation/providers/todo_provider.dart';
 import 'package:enosis/core/theme/app_theme.dart';
 
 void main() {
@@ -17,12 +13,8 @@ void main() {
     return MultiProvider(
       providers: [
         ChangeNotifierProvider(create: (_) => TimetableProvider()),
-        ChangeNotifierProvider(create: (_) => SliPreProvider()),
-        ChangeNotifierProvider(create: (_) => SliMidProvider()),
-        ChangeNotifierProvider(create: (_) => SliEndProvider()),
         ChangeNotifierProvider(create: (_) => DashboardProvider()),
         ChangeNotifierProvider(create: (_) => AttendanceProvider()),
-        ChangeNotifierProvider(create: (_) => TodoProvider()),
       ],
       child: MaterialApp(
         theme: AppTheme.lightTheme,
@@ -49,7 +41,6 @@ void main() {
       // Verify greetings and key sections
       expect(find.textContaining('Rachana Patil'), findsOneWidget);
       expect(find.text("Today's Schedule"), findsOneWidget);
-      expect(find.text('Calendar'), findsOneWidget);
       expect(find.text('Academic Insights & Course Outcomes'), findsOneWidget);
       expect(find.text('From Perception to Proven Outcomes'), findsOneWidget);
       expect(find.text('Student Perception'), findsWidgets);
@@ -71,7 +62,6 @@ void main() {
 
       expect(find.textContaining('Rachana Patil'), findsOneWidget);
       expect(find.text("Today's Schedule"), findsOneWidget);
-      expect(find.text('Calendar'), findsOneWidget);
       expect(find.text('From Perception to Proven Outcomes'), findsOneWidget);
       expect(find.text('Your Workspace'), findsOneWidget);
     });
@@ -89,7 +79,6 @@ void main() {
 
       expect(find.textContaining('Rachana Patil'), findsOneWidget);
       expect(find.text("Today's Schedule"), findsOneWidget);
-      expect(find.text('Calendar'), findsOneWidget);
       expect(find.text('Academic Insights & Course Outcomes'), findsOneWidget);
       expect(find.text('From Perception to Proven Outcomes'), findsOneWidget);
       expect(find.text('Your Workspace'), findsOneWidget);
@@ -113,17 +102,7 @@ void main() {
       // Home body is visible
       expect(find.textContaining('Rachana Patil'), findsOneWidget);
       expect(find.text("Today's Schedule"), findsOneWidget);
-      expect(find.text('Calendar'), findsOneWidget);
-      expect(find.text('From Perception to Proven Outcomes'), findsOneWidget);
       expect(find.text('Your Workspace'), findsOneWidget);
-
-      // Click Faculty Insights tab
-      final facultyInsightsMobile = find.text('Faculty Insights').first;
-      await tester.ensureVisible(facultyInsightsMobile);
-      await tester.pumpAndSettle();
-      await tester.tap(facultyInsightsMobile);
-      await tester.pumpAndSettle();
-      expect(find.text('Understand What Students Experience.\nDiscover What Actually Happens.'), findsOneWidget);
 
       // Click Timetable tab
       final timetableMobile = find.text('Timetable').first;
@@ -132,11 +111,11 @@ void main() {
       await tester.tap(timetableMobile);
       await tester.pumpAndSettle();
 
-      // Click To-Do tab
-      final todoMobile = find.text('To-Do').first;
-      await tester.ensureVisible(todoMobile);
+      // Click Profile tab
+      final profileMobile = find.text('Profile').first;
+      await tester.ensureVisible(profileMobile);
       await tester.pumpAndSettle();
-      await tester.tap(todoMobile);
+      await tester.tap(profileMobile);
       await tester.pumpAndSettle();
 
       // Click Home tab back
@@ -167,17 +146,7 @@ void main() {
       // Home body is visible
       expect(find.textContaining('Rachana Patil'), findsOneWidget);
       expect(find.text("Today's Schedule"), findsOneWidget);
-      expect(find.text('Calendar'), findsOneWidget);
-      expect(find.text('From Perception to Proven Outcomes'), findsOneWidget);
       expect(find.text('Your Workspace'), findsOneWidget);
-
-      // Click Faculty Insights tab
-      final facultyInsightsDesktop = find.text('Faculty Insights').first;
-      await tester.ensureVisible(facultyInsightsDesktop);
-      await tester.pumpAndSettle();
-      await tester.tap(facultyInsightsDesktop);
-      await tester.pumpAndSettle();
-      expect(find.text('Understand What Students Experience.\nDiscover What Actually Happens.'), findsOneWidget);
 
       // Click Timetable tab
       final timetableDesktop = find.text('Timetable').first;
@@ -186,11 +155,11 @@ void main() {
       await tester.tap(timetableDesktop);
       await tester.pumpAndSettle();
 
-      // Click To-Do tab
-      final todoDesktop = find.text('To-Do').first;
-      await tester.ensureVisible(todoDesktop);
+      // Click Profile tab
+      final profileDesktop = find.text('Profile').first;
+      await tester.ensureVisible(profileDesktop);
       await tester.pumpAndSettle();
-      await tester.tap(todoDesktop);
+      await tester.tap(profileDesktop);
       await tester.pumpAndSettle();
 
       // Click Home tab back
@@ -216,8 +185,7 @@ void main() {
 
       expect(tester.takeException(), isNull);
       expect(find.text('ENOSIS'), findsOneWidget);
-      expect(find.text('Career'), findsWidgets);
-      expect(find.text('Insights'), findsWidgets);
+      expect(find.text('CO-PO'), findsWidgets);
     });
 
     testWidgets('MainShell renders orange + FAB on mobile', (WidgetTester tester) async {

@@ -9,7 +9,6 @@ import app.models.timetable
 import app.models.generation_history
 import app.models.sli
 import app.models.attendance
-import app.models.todo
 
 def sync_database_schema():
     print("=== 1. ENSURING ALL TABLES EXIST ===")

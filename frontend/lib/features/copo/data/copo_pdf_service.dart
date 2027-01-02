@@ -30,6 +30,8 @@ class ReportHeader {
   // Everything the faculty's own workbook shows, carried into the printed report.
   List<String> coDescriptions = const []; // 'CO1: statement'
   List<StudentRosterItem> roster = const [];
+  /// Reasons + action plan for COs not attained (from the analysis). Null = section left out.
+  Map<String, dynamic>? actionPlan;
   List<ExitSurveyCoData> survey = const [];
   Map<String, String> questionTexts = const {}; // 'MSE|Q1' -> question text
 
@@ -185,7 +187,7 @@ class CopoPdfService {
     // Average Correlation row
     final avgCorrCells = StringBuffer();
     for (final po in report.poAttainments) {
-      avgCorrCells.write('<td style="font-weight:700; background:#f1f5f9;">${po.averageCorrelation.fixed2}</td>');
+      avgCorrCells.write('<td style="font-weight:700; background:#f1f5f9;">${po.correlationSum > 0 ? po.averageCorrelation.fixed2 : '-'}</td>');
     }
 
     // Final CO-PO matrix rows (correlation values + the Final CO attainment of each CO)
@@ -279,19 +281,8 @@ class CopoPdfService {
           '<td style="font-weight:700;">${tot == 0 ? '-' : ((3 * c3 + 2 * c2 + c1) / tot).fixed2}</td></tr>');
     }
 
-    // Roll call (two columns side by side so a class of 240+ fits on a few pages)
-    final rollCall = StringBuffer();
-    if (header.roster.isNotEmpty) {
-      final half = (header.roster.length + 1) ~/ 2;
-      String cells(StudentRosterItem? st) => st == null
-          ? '<td></td><td></td><td></td><td></td>'
-          : '<td>${st.srNo}</td><td>${e(st.rollNo)}</td><td style="text-align:left;">${e(st.name)}</td><td>${e(st.prn ?? '')}</td>';
-      for (int i = 0; i < half; i++) {
-        final left = header.roster[i];
-        final right = i + half < header.roster.length ? header.roster[i + half] : null;
-        rollCall.write('<tr>${cells(left)}<td class="gap-cell"></td>${cells(right)}</tr>');
-      }
-    }
+    // Reasons and action plan for the COs that are not attained
+    final planHtml = _actionPlanHtml(header.actionPlan, e);
 
     // Final CO Attainment rows
     final finalCoRows = StringBuffer();
@@ -690,6 +681,7 @@ class CopoPdfService {
     <h3 class="section-title">5. Visualization</h3>
     ${_coChartSvg(report, config)}
     ${_poChartSvg(report)}
+    $planHtml
 
     <!-- 6. SIGNATURES -->
     <table class="sign-table">
@@ -708,17 +700,6 @@ class CopoPdfService {
     </table>
   </div>
 
-  ${header.roster.isEmpty ? '' : '''
-  <div class="page" style="page-break-before: always;">
-    <h3 class="section-title">Roll Call: ${e(course.code)} · ${e(course.name)} (${header.roster.length} students)</h3>
-    <table class="data-table roll-table">
-      <thead>
-        <tr><th>Sr.</th><th>Roll No.</th><th>Name</th><th>PRN</th><th class="gap-cell"></th><th>Sr.</th><th>Roll No.</th><th>Name</th><th>PRN</th></tr>
-      </thead>
-      <tbody>${rollCall.toString()}</tbody>
-    </table>
-  </div>'''}
-
   <script>
     // Auto trigger print after short delay
     setTimeout(() => {
@@ -727,6 +708,85 @@ class CopoPdfService {
   </script>
 </body>
 </html>''';
+  }
+
+  // ─── NON-ATTAINMENT ANALYSIS (reasons + corrective action plan) ────────────
+
+  static String _actionPlanHtml(Map<String, dynamic>? plan, String Function(String) e) {
+    if (plan == null) return '';
+    final items = (plan['items'] is List) ? (plan['items'] as List) : const [];
+    if (items.isEmpty) {
+      return '<div style="page-break-before: always;"></div>'
+          '<h3 class="section-title">6. CO Non-Attainment Analysis and Action Plan (CQI)</h3>'
+          '<p style="font-size:11px;">Every Course Outcome reached the target, so no corrective action plan is required.</p>';
+    }
+    List<Map<String, dynamic>> maps(dynamic v) =>
+        (v is List ? v : const []).whereType<Map>().map((m) => Map<String, dynamic>.from(m)).toList();
+    String num2(dynamic v) => v is num ? v.toStringAsFixed(2) : '-';
+    final b = StringBuffer();
+    final byAi = plan['generated_by'] == 'ai';
+    b.write('<div style="page-break-before: always;"></div>');
+    b.write('<h3 class="section-title">6. CO Non-Attainment Analysis and Action Plan (CQI)</h3>');
+    b.write('<p style="font-size:10.5px;color:#475569;margin:0 0 8px 0;">'
+        '${e(byAi ? 'Written with AI from the marks data. ' : 'Built from the marks data. ')}'
+        '${e('${plan['summary'] ?? ''}')}</p>');
+    for (final it in items.whereType<Map>().map((m) => Map<String, dynamic>.from(m))) {
+      final reasons = maps(it['reasons']);
+      final actions = maps(it['corrective_actions']);
+      final pos = maps(it['affected_pos']);
+      final prevent = (it['preventive_measures'] is List) ? (it['preventive_measures'] as List) : const [];
+      b.write('<table class="data-table" style="page-break-inside: avoid;">');
+      b.write('<tr><th style="width:12%;">${e('${it['co']}')}</th>'
+          '<th colspan="3" style="text-align:left;">'
+          'Final attainment ${num2(it['final'])} · Target ${num2(it['target'])}'
+          '${(it['statement'] ?? '').toString().isEmpty ? '' : ' · ${e('${it['statement']}')}'}</th></tr>');
+      b.write('<tr><td class="text-left" colspan="2" style="width:50%;vertical-align:top;"><strong>Reasons and evidence</strong>');
+      b.write('<ol style="margin:4px 0 0 16px;padding:0;">');
+      for (final r in reasons) {
+        final assume = r['basis'] == 'assumption';
+        b.write('<li style="margin-bottom:4px;">${e('${r['text'] ?? ''}')}'
+            '${assume ? ' <em>(assumption - verify)</em>' : ''}'
+            '${(r['evidence'] ?? '').toString().isEmpty ? '' : '<br><span style="color:#475569;">Evidence: ${e('${r['evidence']}')}</span>'}</li>');
+      }
+      b.write('</ol></td>');
+      b.write('<td class="text-left" colspan="2" style="vertical-align:top;"><strong>Corrective actions</strong>');
+      b.write('<ol style="margin:4px 0 0 16px;padding:0;">');
+      for (final a in actions) {
+        b.write('<li style="margin-bottom:4px;">${e('${a['action'] ?? ''}')}<br>'
+            '<span style="color:#475569;">Responsible: ${e('${a['responsible'] ?? ''}')} · '
+            'Timeline: ${e('${a['timeline'] ?? ''}')}<br>'
+            'Expected: ${e('${a['measurable_outcome'] ?? ''}')}</span></li>');
+      }
+      b.write('</ol></td></tr>');
+      b.write('<tr><td class="text-left" colspan="2" style="vertical-align:top;"><strong>Preventive measures</strong>');
+      b.write('<ul style="margin:4px 0 0 16px;padding:0;">');
+      for (final p in prevent) {
+        b.write('<li>${e('$p')}</li>');
+      }
+      b.write('</ul></td>');
+      b.write('<td class="text-left" colspan="2" style="vertical-align:top;"><strong>POs / PSOs affected</strong>');
+      b.write('<ul style="margin:4px 0 0 16px;padding:0;">');
+      for (final p in pos) {
+        b.write('<li><strong>${e('${p['po'] ?? ''}')}</strong> (strength ${e('${p['correlation'] ?? ''}')}): '
+            '${e('${p['impact'] ?? ''}')} ${e('${p['measure'] ?? ''}')}</li>');
+      }
+      b.write('</ul></td></tr>');
+      if ((it['expected_outcome'] ?? '').toString().isNotEmpty) {
+        b.write('<tr><td class="text-left" colspan="4"><strong>Expected measurable outcome (next cycle):</strong> '
+            '${e('${it['expected_outcome']}')}</td></tr>');
+      }
+      b.write('</table>');
+    }
+    final notes = (plan['notes'] is List) ? (plan['notes'] as List) : const [];
+    for (final n in notes) {
+      b.write('<p style="font-size:9.5px;color:#64748b;margin:2px 0;">Note: ${e('$n')}</p>');
+    }
+    final sources = maps(plan['sources']);
+    if (sources.isNotEmpty) {
+      b.write('<p style="font-size:9.5px;color:#64748b;margin:6px 0 0 0;">Sources: '
+          '${sources.map((s) => e('${s['title'] ?? s['url']}')).join('; ')}</p>');
+    }
+    return b.toString();
   }
 
   // ─── CHARTS (inline SVG so they print and save with the PDF) ───────────────

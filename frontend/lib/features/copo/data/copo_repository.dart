@@ -1135,6 +1135,21 @@ class CopoRepository {
   /// Details found in the uploaded sheets (college, faculty, year ...) for the open course.
   Map<String, String> sheetDetails = {};
 
+  /// The course screenshot exactly as the faculty uploaded it (base64 of the original bytes) and its name.
+  String coScreenshotB64 = '';
+  String coScreenshotName = '';
+
+  /// True once the COs and the matrix were taken from the picture (when the subject was added, or by
+  /// 'Read from the picture'). They are stored with the course and loaded from there: the picture is never
+  /// re-read by the AI unless the faculty asks for it.
+  bool coFromPicture = false;
+
+  /// The non-attainment analysis (reasons + action plan) written for the current report, or null.
+  Map<String, dynamic>? actionPlan;
+
+  /// Matrix + picture read while a subject was being added; applied when that subject is opened.
+  final Map<String, Map<String, dynamic>> pendingImports = {};
+
   static const List<String> perCourseDetailKeys = [
     'semester', 'className', 'facultyName', 'instructorName', 'expert1', 'expert2', 'academicYear'
   ];
@@ -1364,6 +1379,10 @@ class CopoRepository {
 
   void initializeEmptyData() {
     isSampleData = false;
+    coScreenshotB64 = '';
+    coScreenshotName = '';
+    coFromPicture = false;
+    actionPlan = null;
     examWeights = {};
     courseTotalMarks = 0;
     _setupExamMax = {};
@@ -1460,6 +1479,27 @@ class CopoRepository {
       ise2.mappedCos = [];
     }
     resizeForCoCount();
+    final pend = pendingImports.remove(course.code);
+    if (pend != null) {
+      final rows = (pend['matrix'] as List?) ?? const [];
+      matrix = [
+        for (int i = 0; i < coDescriptions.length; i++)
+          List<int>.generate(14, (c) {
+            if (i >= rows.length) return 0;
+            final r = rows[i] as List;
+            if (c >= r.length) return 0;
+            final v = r[c] as int;
+            return (v >= 0 && v <= 3) ? v : 0;
+          })
+      ];
+      coScreenshotB64 = '${pend['b64'] ?? ''}';
+      coScreenshotName = '${pend['name'] ?? ''}';
+      coFromPicture = true;
+      // a new course always starts with the Rules page (marks, weights, levels) before the matrix step
+      setupLocked = false;
+      weightsConfirmed = false;
+      scheduleSave();
+    }
   }
 
   /// Keeps the matrix rows, survey rows and exam CO tags in step with the number of COs.
@@ -1499,6 +1539,191 @@ class CopoRepository {
     return true;
   }
 
+  // ─── COURSE SCREENSHOT (CO definitions + CO-PO matrix read from a picture) ──
+
+  /// Sends the picture to the server, which reads the Course Outcomes and the matrix with AI.
+  /// Returns (result, error). The picture itself is stored unchanged by [setScreenshot].
+  Future<(Map<String, dynamic>?, String?)> readScreenshot(List<int> bytes, String name) async {
+    try {
+      final streamed = await ApiClient.uploadFile('/api/copo/parse-screenshot',
+          fileBytes: bytes, fileName: name, fieldName: 'file', timeoutSeconds: 90);
+      final res = await http.Response.fromStream(streamed);
+      final body = jsonDecode(utf8.decode(res.bodyBytes));
+      if (res.statusCode == 200 && body is Map) return (Map<String, dynamic>.from(body), null);
+      final detail = body is Map ? body['detail'] : null;
+      return (null, detail is String ? detail : 'The picture could not be read (error ${res.statusCode}).');
+    } catch (_) {
+      return (null, 'The server could not be reached. Connect to the internet and try again.');
+    }
+  }
+
+  /// Sends a Google Forms export (.xlsx / .xls) to the server, which counts the answers per question.
+  /// Returns (result, error). Nothing is saved until the faculty confirms the preview.
+  Future<(Map<String, dynamic>?, String?)> parseSurveySheet(List<int> bytes, String name) async {
+    try {
+      final streamed = await ApiClient.uploadFile('/api/copo/parse-survey',
+          fileBytes: bytes, fileName: name, fieldName: 'file', fields: {'co_count': '$coCount'}, timeoutSeconds: 60);
+      final res = await http.Response.fromStream(streamed);
+      final body = jsonDecode(utf8.decode(res.bodyBytes));
+      if (res.statusCode == 200 && body is Map) return (Map<String, dynamic>.from(body), null);
+      final detail = body is Map ? body['detail'] : null;
+      return (null, detail is String ? detail : 'The survey file could not be read (error ${res.statusCode}).');
+    } catch (_) {
+      return (null, 'The server could not be reached. Connect to the internet and try again.');
+    }
+  }
+
+  void setScreenshot(List<int> bytes, String name) {
+    coScreenshotB64 = base64Encode(bytes);
+    coScreenshotName = name;
+    coFromPicture = false;
+  }
+
+  void clearScreenshot() {
+    coScreenshotB64 = '';
+    coScreenshotName = '';
+    coFromPicture = false;
+  }
+
+  /// Builds the Course Outcomes and the matrix from reviewed values (statements without the "CO1:" prefix).
+  /// Rows hold up to 14 values: PO1..PO12, PSO1, PSO2. Returns false if the data is unusable.
+  bool applyCoTable(List<String> statements, List<List<int>> rows) {
+    if (statements.isEmpty || statements.length > 10) return false;
+    coDescriptions = [
+      for (int i = 0; i < statements.length; i++) 'CO${i + 1}: ${statements[i].trim()}'
+    ];
+    matrix = [
+      for (int i = 0; i < statements.length; i++)
+        List<int>.generate(14, (c) {
+          if (i >= rows.length || c >= rows[i].length) return 0;
+          final v = rows[i][c];
+          return (v >= 0 && v <= 3) ? v : 0;
+        })
+    ];
+    resizeForCoCount();
+    return true;
+  }
+
+  // ─── NON-ATTAINMENT ANALYSIS (reasons + action plan) ───────────────────────
+
+  /// Changes whenever a CO result or the target changes, so an old plan is never shown as current.
+  String analysisFingerprint(CopoAttainmentReport report) =>
+      '${config.targetBenchmark}|' +
+      report.coAttainments
+          .map((c) => '${c.coId}:${c.finalAttainment.toStringAsFixed(3)}:${c.remark}')
+          .join(',');
+
+  bool get actionPlanIsCurrent {
+    final plan = actionPlan;
+    if (plan == null) return false;
+    try {
+      return plan['fingerprint'] == analysisFingerprint(calculateLocalReport());
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Aggregates only (no student names or roll numbers) sent to the analysis service.
+  Map<String, dynamic> buildAnalysisPayload(CopoAttainmentReport report) {
+    Map<String, dynamic> kpi(ExamKpiStats s) => {
+          'attempted_pct': s.attemptedPercentage,
+          'passed_pct': s.scoring50Percentage,
+          'level': s.attainmentLevel,
+        };
+    List<Map<String, dynamic>> qs(List<QuestionStatItem> items) => [
+          for (final q in items)
+            {
+              'id': q.questionId,
+              'co': q.coTag,
+              'max': q.maxMarks,
+              'attempted_pct': q.stats.attemptedPercentage,
+              'passed_pct': q.stats.scoring50Percentage,
+              'level': q.stats.attainmentLevel,
+            }
+        ];
+    final exams = <String, dynamic>{
+      'ISE1': {
+        'conducted': examConducted['ISE1'] != false,
+        'max': ise1.maxMarks,
+        'cos': ise1.mappedCos,
+        ...kpi(report.ise1Stats),
+      },
+      'ISE2': {
+        'conducted': examConducted['ISE2'] != false,
+        'max': ise2.maxMarks,
+        'cos': ise2.mappedCos,
+        ...kpi(report.ise2Stats),
+      },
+      'MSE': {'conducted': examConducted['MSE'] != false, 'questions': qs(report.mseQuestionStats)},
+      'ESE': {'conducted': examConducted['ESE'] != false, 'questions': qs(report.eseQuestionStats)},
+    };
+    final rows = <Map<String, dynamic>>[];
+    for (int i = 0; i < report.coAttainments.length; i++) {
+      final c = report.coAttainments[i];
+      final text = i < coDescriptions.length
+          ? coDescriptions[i].replaceFirst(RegExp(r'^\s*CO\s*\d+\s*[:.\-]?\s*', caseSensitive: false), '')
+          : '';
+      rows.add({
+        'co': c.coId,
+        'statement': text,
+        'final': c.finalAttainment,
+        'direct': c.directAttainment,
+        'indirect': c.indirectAttainment,
+        'survey_collected': c.surveyCollected,
+        'has_direct_data': c.hasDirectData,
+        'remark': c.remark,
+        'ise1_level': c.ise1Level,
+        'ise2_level': c.ise2Level,
+        'mse_level': c.mseLevel,
+        'ese_level': c.eseLevel,
+        'exams_used': c.examsUsed,
+      });
+    }
+    return {
+      'institution': {
+        'college': (reportDetails['collegeName'] ?? '').trim(),
+        'department': master.department.trim().isNotEmpty
+            ? master.department.trim()
+            : (reportDetails['department'] ?? '').trim(),
+        'academic_year': master.academicYear,
+        'course_code': master.courseCode,
+        'course_name': master.courseName,
+        'semester': master.semester,
+      },
+      'target': config.targetBenchmark,
+      'pass_mark_percent': config.passingThresholdPercent,
+      'strength': report.totalStrength,
+      'bands': {'l3': bandL3Min, 'l2': bandL2Min, 'l1': bandL1Min},
+      'co_rows': rows,
+      'exams': exams,
+      'matrix': report.matrix,
+      'po_attainments': [
+        for (final p in report.poAttainments) {'po': p.poName, 'attainment': p.poAttainment}
+      ],
+    };
+  }
+
+  /// Asks the server for the reasons and the action plan of every CO that is not attained.
+  /// On success the plan is kept in [actionPlan]. Returns an error text or null.
+  Future<String?> generateActionPlan() async {
+    try {
+      final report = calculateLocalReport();
+      final res = await ApiClient.postJson('/api/copo/nonattainment-analysis', buildAnalysisPayload(report),
+          timeoutSeconds: 150, retryOnTimeout: false);
+      final body = jsonDecode(utf8.decode(res.bodyBytes));
+      if (res.statusCode == 200 && body is Map) {
+        final plan = Map<String, dynamic>.from(body);
+        plan['fingerprint'] = analysisFingerprint(report);
+        actionPlan = plan;
+        return null;
+      }
+      final detail = body is Map ? body['detail'] : null;
+      return detail is String ? detail : 'The analysis could not be made (error ${res.statusCode}).';
+    } catch (_) {
+      return 'The server could not be reached. Connect to the internet and try again.';
+    }
+  }
+
   // ─── SAVE / LOAD (server, per faculty + course + academic year) ────────────
 
   Map<String, dynamic> toStateJson() => {
@@ -1516,6 +1741,8 @@ class CopoRepository {
         'weights_confirmed': weightsConfirmed,
         'setup_locked': setupLocked,
         'report_details': reportDetails,
+        'co_screenshot': {'name': coScreenshotName, 'b64': coScreenshotB64, 'applied': coFromPicture},
+        'action_plan': actionPlan,
         'sheet_details': sheetDetails,
         'exam_conducted': examConducted,
         'course_total_marks': courseTotalMarks,
@@ -1643,6 +1870,11 @@ class CopoRepository {
       if (j['report_details'] is Map) {
         reportDetails = (j['report_details'] as Map).map((k, v) => MapEntry('$k', '$v'));
       }
+      final shot = j['co_screenshot'];
+      coScreenshotB64 = shot is Map ? '${shot['b64'] ?? ''}' : '';
+      coScreenshotName = shot is Map ? '${shot['name'] ?? ''}' : '';
+      coFromPicture = shot is Map && shot['applied'] == true && coScreenshotB64.isNotEmpty;
+      actionPlan = j['action_plan'] is Map ? Map<String, dynamic>.from(j['action_plan'] as Map) : null;
       weightsConfirmed = j['weights_confirmed'] == true;
       setupLocked = j['setup_locked'] == true;
       final ec = ((j['exam_conducted'] as Map?) ?? {});
@@ -1768,8 +2000,8 @@ class CopoRepository {
     final attemptedPct = double.parse(((attempted * 100.0) / strength).toStringAsFixed(1));
 
     final passingFrac = (cfg?.passingThresholdPercent ?? 50.0) / 100.0;
-    final threshPassing = passingFrac * maxMarks;
-    final thresh55 = 0.55 * maxMarks;
+    final threshPassing = (passingFrac * maxMarks).roundHalfUp(10); // 55% of 7 = 3.85, not 3.8500000000000005
+    final thresh55 = (0.55 * maxMarks).roundHalfUp(10);
 
     final cPassing = valid.where((s) => s >= threshPassing).length;
     final c55 = valid.where((s) => s >= thresh55).length;
@@ -1926,7 +2158,8 @@ class CopoRepository {
         }
       }
       final corrSum = colCorrs.fold<int>(0, (a, b) => a + b);
-      final avgCorr = (corrSum / nCo).roundHalfUp(2);
+      final mappedCount = colCorrs.where((c) => c > 0).length; // average of the numbers present, not of all COs
+      final avgCorr = mappedCount > 0 ? (corrSum / mappedCount).roundHalfUp(2) : 0.0;
 
       double usableSum = 0.0;
       double weightedProd = 0.0;
@@ -1985,6 +2218,8 @@ class CopoRepository {
       'survey': {'responses': surveyResponses.map((r) => r.toJson()).toList()},
       'co_descriptions': coDescriptions,
       'report_header': header ?? reportDetails,
+      // the action plan is sent only while it still matches the current attainment
+      if (actionPlan != null && actionPlanIsCurrent) 'action_plan': actionPlan,
     };
     try {
       final res = await ApiClient.postJson('/api/copo/export-excel', payload,

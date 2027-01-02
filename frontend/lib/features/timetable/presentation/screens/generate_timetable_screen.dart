@@ -8,9 +8,6 @@ import 'package:provider/provider.dart';
 import 'package:universal_html/html.dart' as html;
 import '../../../../core/auth/auth_session.dart';
 import '../../../dashboard/presentation/providers/dashboard_provider.dart';
-import '../../../faculty_insights/presentation/providers/sli_end_provider.dart';
-import '../../../faculty_insights/presentation/providers/sli_mid_provider.dart';
-import '../../../faculty_insights/presentation/providers/sli_pre_provider.dart';
 import '../../models/teaching_assignment.dart';
 import '../../models/timetable_constraint.dart';
 import '../../providers/timetable_provider.dart';
@@ -147,9 +144,6 @@ class _GenerateTimetableScreenState extends State<GenerateTimetableScreen> with 
         }
         try {
           context.read<DashboardProvider>().loadDashboard();
-          context.read<SliPreProvider>().fetchTeachingContexts();
-          context.read<SliMidProvider>().fetchTeachingContexts();
-          context.read<SliEndProvider>().fetchTeachingContexts();
         } catch (_) {}
       }
     } finally {
@@ -340,9 +334,6 @@ class _GenerateTimetableScreenState extends State<GenerateTimetableScreen> with 
                           if (res.success && !res.savedLocallyOnly) {
                             try {
                               context.read<DashboardProvider>().loadDashboard();
-                              context.read<SliPreProvider>().fetchTeachingContexts();
-                              context.read<SliMidProvider>().fetchTeachingContexts();
-                              context.read<SliEndProvider>().fetchTeachingContexts();
                             } catch (_) {}
                           }
                           ScaffoldMessenger.of(context).showSnackBar(

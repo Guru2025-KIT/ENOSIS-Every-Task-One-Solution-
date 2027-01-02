@@ -1,7 +1,7 @@
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.api.routes import auth, timetable, users, todo, documents, ai_assistant, notifications, achievements, voice, sli, sli_analytics, sli_integration, sli_ml, attendance, dashboard, copo, admin
+from app.api.routes import auth, timetable, users, documents, ai_assistant, notifications, voice, attendance, dashboard, copo, admin, defaulter_letters
 from app.core.config import settings
 from app.db.base import Base, engine
 
@@ -11,12 +11,13 @@ from app.db.base import Base, engine
 # module has been imported somewhere. Easy to forget when adding a new
 # module's models; if a new table isn't showing up, check it's imported here.
 from app.models import (  # noqa: F401
-    user, academic, timetable as timetable_models, todo as todo_models,
-    document, notification, achievement,
+    user, academic, timetable as timetable_models,
+    document, notification,
     schedule_config, constraints, generation_history,
     sli as sli_models,  # Student Learning Intelligence tables
     attendance as attendance_models,  # Lecture Attendance tables
     copo as copo_models,  # CO-PO custom courses + saved course records
+    defaulter as defaulter_models,  # Defaulter letter templates & generated letters
 )
 
 # Creates tables if they don't already exist with retry logic so server doesn't crash
@@ -55,20 +56,15 @@ app.post("/login", response_model=auth.Token, tags=["auth"], include_in_schema=F
 app.post("/signup", response_model=auth.UserOut, status_code=201, tags=["auth"], include_in_schema=False)(auth.signup)
 app.include_router(timetable.router)
 app.include_router(users.router)
-app.include_router(todo.router)
 app.include_router(documents.router)
 app.include_router(ai_assistant.router)
 app.include_router(notifications.router)
-app.include_router(achievements.router)
 app.include_router(voice.router)
-app.include_router(sli.router)
-app.include_router(sli_analytics.router)
-app.include_router(sli_integration.router)
-app.include_router(sli_ml.router)
 app.include_router(attendance.router)
 app.include_router(dashboard.router)
 app.include_router(copo.router)
 app.include_router(admin.router)
+app.include_router(defaulter_letters.router)
 
 
 @app.get("/")

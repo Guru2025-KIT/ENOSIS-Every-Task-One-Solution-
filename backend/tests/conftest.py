@@ -22,11 +22,9 @@ import app.models.timetable
 import app.models.schedule_config
 import app.models.constraints
 import app.models.generation_history
-import app.models.achievement
 import app.models.attendance
 import app.models.document
 import app.models.notification
-import app.models.todo
 import app.models.sli
 
 # Enable foreign-key enforcement (off by default in SQLite)

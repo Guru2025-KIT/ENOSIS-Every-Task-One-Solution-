@@ -5,18 +5,12 @@ import '../../../../core/theme/app_colors.dart';
 import '../../../../core/theme/app_typography.dart';
 import '../../../../core/utils/responsive.dart';
 import '../../../ai_assistant/presentation/screens/ai_assistant_screen.dart';
-import '../../../career/presentation/screens/career_advancement_screen.dart';
 import '../../../copo/presentation/screens/copo_attainment_screen.dart';
 import '../../../copo/presentation/screens/copo_mapping_screen.dart';
-import '../../../faculty_insights/presentation/screens/faculty_insights_screen.dart';
+import '../../../defaulter_letters/presentation/screens/defaulter_letters_screen.dart';
 import '../../../timetable/presentation/screens/generate_timetable_screen.dart';
 import '../../../timetable/presentation/screens/timetable_display_screen.dart';
 import '../../../timetable/presentation/screens/timetable_hub_screen.dart';
-import '../../../todo/data/todo_models.dart';
-import '../../../todo/presentation/providers/todo_provider.dart';
-import '../../../todo/presentation/screens/my_day_screen.dart';
-import '../../../todo/presentation/screens/task_detail_screen.dart';
-import '../../../todo/presentation/widgets/create_edit_task_sheet.dart';
 import '../../data/models/dashboard_summary_model.dart';
 import '../providers/dashboard_provider.dart';
 
@@ -55,7 +49,6 @@ class _DashboardScreenState extends State<DashboardScreen> {
       context
           .read<DashboardProvider>()
           .loadDashboard(targetDate: _selectedDate);
-      context.read<TodoProvider>().loadTasks(silent: true);
     });
   }
 
@@ -133,17 +126,18 @@ class _DashboardScreenState extends State<DashboardScreen> {
               MaterialPageRoute(builder: (_) => const TimetableDisplayScreen()));
         }
         break;
-      case 'Pending Tasks':
+      case 'Defaulter Letters':
         if (widget.onNavigateTab != null) {
-          widget.onNavigateTab!(3); // Switch to To-Do tab
+          widget.onNavigateTab!(3); // Switch to Defaulter Letters tab
         } else {
-          Navigator.of(context)
-              .push(MaterialPageRoute(builder: (_) => const MyDayScreen()));
+          Navigator.of(context).push(
+            MaterialPageRoute(builder: (_) => const DefaulterLettersScreen()),
+          );
         }
         break;
       case 'Reports & Analytics':
         if (widget.onNavigateTab != null) {
-          widget.onNavigateTab!(4); // Switch to Reports tab
+          widget.onNavigateTab!(2); // Switch to CO-PO / Reports tab
         } else {
           Navigator.of(context).push(
             MaterialPageRoute(
@@ -152,11 +146,6 @@ class _DashboardScreenState extends State<DashboardScreen> {
             ),
           );
         }
-        break;
-      case 'Career Advancement':
-        Navigator.of(context).push(
-          MaterialPageRoute(builder: (_) => const CareerAdvancementScreen()),
-        );
         break;
       default:
         break;
@@ -167,9 +156,6 @@ class _DashboardScreenState extends State<DashboardScreen> {
   Widget build(BuildContext context) {
     final greetingPrefix = _getGreeting();
     final dashboardProvider = context.watch<DashboardProvider>();
-    final todoProvider = context.watch<TodoProvider>();
-    final allUserTasks = todoProvider.tasks;
-    final selectedDateTasks = todoProvider.getTasksForDate(_selectedDate);
     final summary = dashboardProvider.summary;
     final facultyName =
         AuthSession.fullName ?? summary?.facultyName ?? 'Rachana Patil';
@@ -268,30 +254,18 @@ class _DashboardScreenState extends State<DashboardScreen> {
         accentColor: const Color(0xFF0284C7),
       ),
       SummaryMetric(
-        title: 'Pending Tasks',
-        value: '${summary?.pendingTasksCount ?? 0}',
-        subtitle: summary != null
-            ? '${summary.highPriorityTasksCount} high priority'
-            : '0 high priority',
-        icon: Icons.task_alt_outlined,
-        accentColor: const Color(0xFFF4791E),
-      ),
-      SummaryMetric(
-        title: 'SLI Attention',
-        value:
-            '${(summary != null ? ((summary.sliAttentionStudentsCount) + (summary.sliCriticalStudentsCount)) : 0)}',
-        subtitle: summary != null
-            ? '${summary.sliCriticalStudentsCount} critical gaps'
-            : '0 critical gaps',
-        icon: Icons.psychology_outlined,
-        accentColor: const Color(0xFF8B5CF6),
-      ),
-      SummaryMetric(
-        title: 'Achievements',
-        value: '${summary?.verifiedAchievementsCount ?? 0}',
-        subtitle: 'Verified career milestones',
-        icon: Icons.emoji_events_outlined,
+        title: 'Completed Today',
+        value: '${summary?.classesCompletedCount ?? 0}',
+        subtitle: 'Lectures with attendance logged',
+        icon: Icons.check_circle_outline_rounded,
         accentColor: const Color(0xFF16A34A),
+      ),
+      SummaryMetric(
+        title: 'Upcoming Lectures',
+        value: '${summary?.classesUpcomingCount ?? 0}',
+        subtitle: 'Remaining scheduled today',
+        icon: Icons.schedule_rounded,
+        accentColor: const Color(0xFFF4791E),
       ),
     ];
 
@@ -556,7 +530,6 @@ class _DashboardScreenState extends State<DashboardScreen> {
           _MiniCalendarGrid(
             month: _calendarMonth,
             selectedDate: _selectedDate,
-            allTasks: allUserTasks,
             onSelectDate: (d) {
               setState(() => _selectedDate = d);
               dashboardProvider.setSelectedDate(d);
@@ -596,299 +569,6 @@ class _DashboardScreenState extends State<DashboardScreen> {
           ),
           const SizedBox(height: 16),
 
-          // ─── Live To-Dos for Selected Calendar Date ─────────────────
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: [
-              Row(
-                children: [
-                  const Icon(Icons.check_circle_outline_rounded,
-                      size: 17, color: AppColors.primary),
-                  const SizedBox(width: 6),
-                  Text(
-                    'To-Dos for ${_formatShortMonthDay(_selectedDate)}',
-                    style: AppTypography.captionBold.copyWith(
-                      color: AppColors.primary,
-                      fontSize: 13,
-                    ),
-                  ),
-                  const SizedBox(width: 6),
-                  Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1.5),
-                    decoration: BoxDecoration(
-                      color: selectedDateTasks.isNotEmpty
-                          ? AppColors.primarySoft
-                          : AppColors.surfaceVariant,
-                      borderRadius: BorderRadius.circular(10),
-                    ),
-                    child: Text(
-                      '${selectedDateTasks.length}',
-                      style: AppTypography.captionBold.copyWith(
-                        color: selectedDateTasks.isNotEmpty
-                            ? AppColors.primary
-                            : AppColors.textTertiary,
-                        fontSize: 10.5,
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-              IconButton(
-                icon: const Icon(Icons.add_circle_outline_rounded,
-                    size: 19, color: AppColors.secondary),
-                tooltip: 'Add task for this date',
-                visualDensity: VisualDensity.compact,
-                onPressed: () {
-                  CreateEditTaskSheet.show(
-                    context,
-                    initialDueDate: _selectedDate,
-                    onSave: ({
-                      required title,
-                      description,
-                      dueDate,
-                      required priority,
-                      category,
-                      tags,
-                      estimatedDurationMinutes,
-                      recurrenceRule,
-                      remindersConfig,
-                      subtasks,
-                    }) async {
-                      await todoProvider.createTask(
-                        title: title,
-                        description: description,
-                        dueDate: dueDate,
-                        priority: priority,
-                        category: category,
-                        tags: tags,
-                        estimatedDurationMinutes: estimatedDurationMinutes,
-                        recurrenceRule: recurrenceRule,
-                        remindersConfig: remindersConfig,
-                        subtasks: subtasks,
-                      );
-                    },
-                  );
-                },
-              ),
-            ],
-          ),
-          const SizedBox(height: 8),
-          if (selectedDateTasks.isEmpty)
-            Container(
-              width: double.infinity,
-              padding: const EdgeInsets.symmetric(vertical: 18, horizontal: 12),
-              decoration: BoxDecoration(
-                color: AppColors.surfaceVariant.withValues(alpha: 0.35),
-                borderRadius: BorderRadius.circular(10),
-                border: Border.all(color: AppColors.border.withValues(alpha: 0.5)),
-              ),
-              child: Column(
-                children: [
-                  Icon(Icons.event_available_rounded,
-                      size: 26, color: Colors.grey.shade400),
-                  const SizedBox(height: 6),
-                  Text(
-                    'No tasks scheduled for ${_formatShortMonthDay(_selectedDate)}',
-                    style: TextStyle(
-                      color: Colors.grey.shade600,
-                      fontSize: 12,
-                      fontWeight: FontWeight.w500,
-                    ),
-                  ),
-                  const SizedBox(height: 8),
-                  TextButton.icon(
-                    style: TextButton.styleFrom(
-                      visualDensity: VisualDensity.compact,
-                      foregroundColor: AppColors.secondary,
-                    ),
-                    icon: const Icon(Icons.add_rounded, size: 16),
-                    label: const Text('Add Task',
-                        style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold)),
-                    onPressed: () {
-                      CreateEditTaskSheet.show(
-                        context,
-                        initialDueDate: _selectedDate,
-                        onSave: ({
-                          required title,
-                          description,
-                          dueDate,
-                          required priority,
-                          category,
-                          tags,
-                          estimatedDurationMinutes,
-                          recurrenceRule,
-                          remindersConfig,
-                          subtasks,
-                        }) async {
-                          await todoProvider.createTask(
-                            title: title,
-                            description: description,
-                            dueDate: dueDate,
-                            priority: priority,
-                            category: category,
-                            tags: tags,
-                            estimatedDurationMinutes: estimatedDurationMinutes,
-                            recurrenceRule: recurrenceRule,
-                            remindersConfig: remindersConfig,
-                            subtasks: subtasks,
-                          );
-                        },
-                      );
-                    },
-                  ),
-                ],
-              ),
-            )
-          else
-            ...selectedDateTasks.map((t) {
-              final isTaskComp = t.isCompleted || t.status == 'COMPLETED';
-              final isTaskOverdue = t.isOverdue && !isTaskComp;
-
-              return Container(
-                margin: const EdgeInsets.only(bottom: 8),
-                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-                decoration: BoxDecoration(
-                  color: AppColors.surface,
-                  borderRadius: BorderRadius.circular(10),
-                  border: Border.all(
-                    color: isTaskOverdue
-                        ? AppColors.error.withValues(alpha: 0.4)
-                        : (isTaskComp
-                            ? AppColors.success.withValues(alpha: 0.3)
-                            : AppColors.border),
-                  ),
-                ),
-                child: Row(
-                  children: [
-                    SizedBox(
-                      width: 26,
-                      height: 26,
-                      child: Checkbox(
-                        value: isTaskComp,
-                        activeColor: AppColors.success,
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(4),
-                        ),
-                        onChanged: (_) {
-                          todoProvider.toggleTaskCompletion(t);
-                        },
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: InkWell(
-                        onTap: () {
-                          Navigator.of(context).push(
-                            MaterialPageRoute(
-                              builder: (_) => TaskDetailScreen(task: t),
-                            ),
-                          );
-                        },
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              t.title,
-                              style: TextStyle(
-                                fontSize: 13,
-                                fontWeight: FontWeight.w600,
-                                decoration: isTaskComp
-                                    ? TextDecoration.lineThrough
-                                    : null,
-                                color: isTaskComp
-                                    ? AppColors.textTertiary
-                                    : AppColors.textPrimary,
-                              ),
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                            ),
-                            const SizedBox(height: 2),
-                            Wrap(
-                              spacing: 5,
-                              runSpacing: 2,
-                              crossAxisAlignment: WrapCrossAlignment.center,
-                              children: [
-                                // Priority chip
-                                Container(
-                                  padding: const EdgeInsets.symmetric(
-                                      horizontal: 5, vertical: 1.5),
-                                  decoration: BoxDecoration(
-                                    color: (t.priority.toLowerCase() == 'urgent' ||
-                                            t.priority.toLowerCase() == 'high')
-                                        ? const Color(0xFFFFEBEE)
-                                        : AppColors.surfaceVariant,
-                                    borderRadius: BorderRadius.circular(4),
-                                  ),
-                                  child: Text(
-                                    t.priority.toUpperCase(),
-                                    style: TextStyle(
-                                      fontSize: 9.5,
-                                      fontWeight: FontWeight.bold,
-                                      color: (t.priority.toLowerCase() == 'urgent' ||
-                                              t.priority.toLowerCase() == 'high')
-                                          ? AppColors.error
-                                          : AppColors.textSecondary,
-                                    ),
-                                  ),
-                                ),
-                                if (isTaskOverdue)
-                                  Container(
-                                    padding: const EdgeInsets.symmetric(
-                                        horizontal: 5, vertical: 1.5),
-                                    decoration: BoxDecoration(
-                                      color: AppColors.errorLight,
-                                      borderRadius: BorderRadius.circular(4),
-                                    ),
-                                    child: const Text(
-                                      'OVERDUE',
-                                      style: TextStyle(
-                                        fontSize: 9.5,
-                                        fontWeight: FontWeight.bold,
-                                        color: AppColors.error,
-                                      ),
-                                    ),
-                                  ),
-                                if (isTaskComp)
-                                  Container(
-                                    padding: const EdgeInsets.symmetric(
-                                        horizontal: 5, vertical: 1.5),
-                                    decoration: BoxDecoration(
-                                      color: t.wasCompletedLate
-                                          ? const Color(0xFFFFF3E0)
-                                          : AppColors.successLight,
-                                      borderRadius: BorderRadius.circular(4),
-                                    ),
-                                    child: Text(
-                                      t.wasCompletedLate ? 'DONE (LATE)' : 'COMPLETED',
-                                      style: TextStyle(
-                                        fontSize: 9.5,
-                                        fontWeight: FontWeight.bold,
-                                        color: t.wasCompletedLate
-                                            ? const Color(0xFFE65100)
-                                            : AppColors.success,
-                                      ),
-                                    ),
-                                  ),
-                                if (t.dueDate != null)
-                                  Text(
-                                    '${t.dueDate!.hour == 0 ? 12 : (t.dueDate!.hour > 12 ? t.dueDate!.hour - 12 : t.dueDate!.hour)}:${t.dueDate!.minute.toString().padLeft(2, '0')} ${t.dueDate!.hour >= 12 ? 'PM' : 'AM'}',
-                                    style: TextStyle(
-                                      fontSize: 10,
-                                      color: isTaskOverdue
-                                          ? AppColors.error
-                                          : AppColors.textTertiary,
-                                    ),
-                                  ),
-                              ],
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-              );
-            }),
         ],
       ),
     );
@@ -955,7 +635,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
               TextButton(
                 onPressed: () {
                   if (widget.onNavigateTab != null) {
-                    widget.onNavigateTab!(4); // Reports
+                    widget.onNavigateTab!(2); // CO-PO / Reports
                   } else {
                     Navigator.of(context).push(
                       MaterialPageRoute(
@@ -1255,26 +935,6 @@ class _DashboardScreenState extends State<DashboardScreen> {
       ),
     );
 
-    // ─── 5.5 Faculty Insights ML Section ────────────────────────────────
-    final facultyInsightsSection = _FacultyInsightsSection(
-      summary: summary,
-      onTap: () {
-        if (widget.onNavigateTab != null) {
-          widget.onNavigateTab!(5); // Faculty Insights Tab
-        } else {
-          Navigator.of(context).push(
-            MaterialPageRoute(builder: (_) => const FacultyInsightsScreen()),
-          );
-        }
-      },
-    );
-
-    // ─── 6. "Your Workspace" Actionable Section ─────────────────────────
-    final pendingTasksSubtitle = (summary != null &&
-            summary.pendingTasksCount > 0)
-        ? '${summary.pendingTasksCount} items on your daily faculty checklist'
-        : 'Organize your daily faculty checklist';
-
     final workspaceItems = [
       const WorkspaceActionItem(
         title: 'CO-PO Progress',
@@ -1294,12 +954,12 @@ class _DashboardScreenState extends State<DashboardScreen> {
             : Icons.calendar_today_outlined,
         accentColor: const Color(0xFFF4791E),
       ),
-      WorkspaceActionItem(
-        title: 'Pending Tasks',
-        subtitle: pendingTasksSubtitle,
-        actionLabel: 'View Tasks',
-        icon: Icons.checklist_outlined,
-        accentColor: const Color(0xFF1976D2),
+      const WorkspaceActionItem(
+        title: 'Defaulter Letters',
+        subtitle: 'Design templates & generate warning letters',
+        actionLabel: 'Open Letters',
+        icon: Icons.mail_outline_rounded,
+        accentColor: Color(0xFF7C3AED),
       ),
       const WorkspaceActionItem(
         title: 'Reports & Analytics',
@@ -1307,13 +967,6 @@ class _DashboardScreenState extends State<DashboardScreen> {
         actionLabel: 'View Reports',
         icon: Icons.assessment_outlined,
         accentColor: Color(0xFF1E8E3E),
-      ),
-      const WorkspaceActionItem(
-        title: 'Career Advancement',
-        subtitle: 'Track your professional achievements & growth',
-        actionLabel: 'View Growth',
-        icon: Icons.workspace_premium_outlined,
-        accentColor: Color(0xFF8B5CF6),
       ),
     ];
     final yourWorkspaceSection = Column(
@@ -1328,7 +981,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
         ),
         const SizedBox(height: 2),
         Text(
-          'Quick actions to continue course mapping, generate schedules, and manage tasks',
+          'Quick actions to continue course mapping, generate schedules, and manage defaulter letters',
           style: AppTypography.caption.copyWith(color: AppColors.textSecondary),
         ),
         const SizedBox(height: 16),
@@ -1336,10 +989,10 @@ class _DashboardScreenState extends State<DashboardScreen> {
           shrinkWrap: true,
           physics: const NeverScrollableScrollPhysics(),
           gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-            crossAxisCount: isMobile ? 2 : (isTablet ? 3 : 5),
+            crossAxisCount: isMobile ? 2 : (isTablet ? 2 : 4),
             mainAxisSpacing: 12,
             crossAxisSpacing: 12,
-            childAspectRatio: isMobile ? 0.90 : (isTablet ? 1.05 : 1.10),
+            childAspectRatio: isMobile ? 0.90 : (isTablet ? 1.15 : 1.18),
           ),
           itemCount: workspaceItems.length,
           itemBuilder: (context, index) {
@@ -1404,30 +1057,9 @@ class _DashboardScreenState extends State<DashboardScreen> {
                 const SizedBox(height: 18),
                 summaryCardsSection,
                 const SizedBox(height: 22),
-                if (isMobile || isTablet) ...[
-                  scheduleSection,
-                  const SizedBox(height: 18),
-                  calendarSection,
-                ] else ...[
-                  Row(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Expanded(
-                        flex: 7,
-                        child: scheduleSection,
-                      ),
-                      const SizedBox(width: 20),
-                      Expanded(
-                        flex: 5,
-                        child: calendarSection,
-                      ),
-                    ],
-                  ),
-                ],
+                scheduleSection,
                 const SizedBox(height: 24),
                 academicInsightsSection,
-                const SizedBox(height: 26),
-                facultyInsightsSection,
                 const SizedBox(height: 26),
                 yourWorkspaceSection,
                 const SizedBox(height: 26),
@@ -1833,13 +1465,11 @@ class _MiniCalendarGrid extends StatelessWidget {
   final DateTime month;
   final DateTime selectedDate;
   final ValueChanged<DateTime> onSelectDate;
-  final List<TaskModel> allTasks;
 
   const _MiniCalendarGrid({
     required this.month,
     required this.selectedDate,
     required this.onSelectDate,
-    this.allTasks = const [],
   });
 
   @override
@@ -1892,16 +1522,6 @@ class _MiniCalendarGrid extends StatelessWidget {
                 date.month == now.month &&
                 date.day == now.day;
 
-            final dayTasks = allTasks.where((t) {
-              if (t.dueDate == null) return false;
-              return t.dueDate!.year == date.year &&
-                  t.dueDate!.month == date.month &&
-                  t.dueDate!.day == date.day;
-            }).toList();
-
-            final hasOverdue = dayTasks.any((t) => t.isOverdue && !t.isCompleted);
-            final allDone = dayTasks.isNotEmpty && dayTasks.every((t) => t.isCompleted);
-
             return Material(
               color: Colors.transparent,
               child: InkWell(
@@ -1937,23 +1557,6 @@ class _MiniCalendarGrid extends StatelessWidget {
                                   : AppColors.textPrimary),
                         ),
                       ),
-                      if (dayTasks.isNotEmpty) ...[
-                        const SizedBox(height: 2),
-                        Container(
-                          width: 5,
-                          height: 5,
-                          decoration: BoxDecoration(
-                            color: isSelected
-                                ? Colors.white
-                                : (hasOverdue
-                                    ? AppColors.error
-                                    : (allDone
-                                        ? AppColors.success
-                                        : AppColors.secondary)),
-                            shape: BoxShape.circle,
-                          ),
-                        ),
-                      ],
                     ],
                   ),
                 ),
@@ -2098,28 +1701,6 @@ class _RecentActivityCard extends StatelessWidget {
             timeAgo: 'Today',
             icon: Icons.check_circle_outline,
             iconColor: const Color(0xFF10B981),
-          ),
-        );
-      }
-      if (summary!.pendingTasksCount > 0) {
-        activities.add(
-          RecentActivityItem(
-            title:
-                '${summary!.pendingTasksCount} pending task(s) active on your faculty checklist',
-            timeAgo: 'Active',
-            icon: Icons.task_alt_outlined,
-            iconColor: const Color(0xFFF4791E),
-          ),
-        );
-      }
-      if (summary!.verifiedAchievementsCount > 0) {
-        activities.add(
-          RecentActivityItem(
-            title:
-                '${summary!.verifiedAchievementsCount} verified career achievement milestone(s)',
-            timeAgo: 'Synced',
-            icon: Icons.emoji_events_outlined,
-            iconColor: const Color(0xFF8B5CF6),
           ),
         );
       }

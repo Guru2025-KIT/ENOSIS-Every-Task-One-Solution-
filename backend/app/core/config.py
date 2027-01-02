@@ -49,7 +49,17 @@ class Settings(BaseSettings):
     # Get a free key from console.groq.com.
     GROQ_API_KEY: str = ""
     GROQ_MODEL: str = "openai/gpt-oss-20b"
+    # CO-PO AI helpers also run on Groq first: a vision model reads course screenshots and the
+    # "compound" model searches the web for the department's POs/PSOs. Both are free-tier models.
+    GROQ_VISION_MODEL: str = "meta-llama/llama-4-scout-17b-16e-instruct"
+    GROQ_SEARCH_MODEL: str = "groq/compound"
     AI_REQUEST_TIMEOUT_SECONDS: int = 25
+
+    # Google Gemini (optional second choice, free key from aistudio.google.com). Only used by the CO-PO
+    # AI helpers when Groq is not configured or fails. Blank = not used.
+    GEMINI_API_KEY: str = ""
+    GEMINI_MODEL: str = "gemini-2.5-flash"
+    GEMINI_TIMEOUT_SECONDS: int = 90
 
     # ElevenLabs
     ELEVENLABS_API_KEY: str = ""

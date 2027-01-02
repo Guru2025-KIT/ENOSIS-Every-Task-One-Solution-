@@ -29,7 +29,6 @@ from sqlalchemy import and_, func, or_
 from sqlalchemy.orm import Session, joinedload
 
 from app.models.academic import Division, Room, Subject, TeachingAssignment
-from app.models.achievement import Achievement, AchievementCategory
 from app.models.attendance import (
     AttendanceStatus,
     LectureAttendanceRecord,
@@ -40,7 +39,6 @@ from app.models.generation_history import GenerationRun
 from app.models.schedule_config import ScheduleConfig
 from app.models.sli import Department, Student
 from app.models.timetable import TimetableEntry
-from app.models.todo import Task
 from app.models.user import User
 
 logger = logging.getLogger("ai_assistant.context")
@@ -402,53 +400,12 @@ def _timetable_fact(entry: TimetableEntry, config: ScheduleConfig | None = None)
     }
 
 
-def _format_achievement_fact(achievement: Achievement, db: Session) -> dict[str, Any]:
-    doc_url = None
-    file_name = None
-    file_size = None
-    if achievement.document_id:
-        doc = db.query(Document).filter(Document.id == achievement.document_id).first()
-        if doc:
-            doc_url = doc.url
-            file_name = doc.file_name
-            file_size = _format_size(doc.file_size_bytes)
-
-    cat_val = achievement.category.value if hasattr(achievement.category, "value") else str(achievement.category)
-    cat_name = _CATEGORY_LABELS.get(cat_val.lower(), cat_val.title())
-
-    return {
-        "id": achievement.id,
-        "title": achievement.title,
-        "category": cat_val,
-        "category_name": cat_name,
-        "is_certification": cat_val.lower() in ("certification", "course") or "cert" in achievement.title.lower(),
-        "date_achieved": achievement.date_achieved.isoformat() if achievement.date_achieved else None,
-        "organization": achievement.organization,
-        "description": achievement.description,
-        "has_document": bool(achievement.document_id or doc_url),
-        "file_name": file_name,
-        "document_url": doc_url,
-        "file_size": file_size,
-        "created_at": achievement.created_at.isoformat() if achievement.created_at else None,
-    }
-
-
 def _build_user_career_profile(target_user: User, db: Session, topic_filter: str | None = None) -> dict[str, Any]:
-    achievements = (
-        db.query(Achievement)
-        .filter(Achievement.owner_id == target_user.id)
-        .order_by(
-            Achievement.date_achieved.is_(None),
-            Achievement.date_achieved.desc(),
-            Achievement.created_at.desc(),
-        )
-        .all()
-    )
-    formatted_achievements = [_format_achievement_fact(a, db) for a in achievements]
-    certifications = [a for a in formatted_achievements if a["is_certification"] or a["category"] == "certification"]
+    formatted_achievements: list[dict[str, Any]] = []
+    certifications: list[dict[str, Any]] = []
 
-    latest_cert = certifications[0] if certifications else None
-    latest_ach = formatted_achievements[0] if formatted_achievements else None
+    latest_cert = None
+    latest_ach = None
 
     # Standalone uploaded documents
     docs = db.query(Document).filter(Document.owner_id == target_user.id).order_by(Document.uploaded_at.desc()).all()
@@ -881,27 +838,9 @@ def retrieve_enosis_context(
             {"name": s.name, "code": s.code} for s in all_subs
         ]
 
-    # ── Tasks ────────────────────────────────────────────────────────────────
+    # ── Tasks (module removed) ───────────────────────────────────────────────
     if is_task_query:
-        tasks = (
-            db.query(Task)
-            .filter(
-                Task.owner_id == current_user.id,
-                Task.is_completed.is_(False),
-            )
-            .order_by(Task.due_date.is_(None), Task.due_date, Task.created_at.desc())
-            .limit(15)
-            .all()
-        )
-        context["my_open_tasks"] = [
-            {
-                "title": task.title,
-                "due_date": task.due_date.isoformat() if task.due_date else None,
-                "priority": task.priority,
-                "status": task.status,
-            }
-            for task in tasks
-        ]
+        context["my_open_tasks"] = []
 
     # ── Attendance ───────────────────────────────────────────────────────────
     if is_attendance_query:

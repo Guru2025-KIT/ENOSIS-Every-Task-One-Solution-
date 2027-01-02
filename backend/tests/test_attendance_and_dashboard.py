@@ -7,14 +7,11 @@ from sqlalchemy.pool import StaticPool
 
 from app.db.base import Base
 from app.models.academic import Division, Subject, Room
-from app.models.achievement import Achievement, AchievementCategory
 from app.models.attendance import AttendanceStatus, LectureAttendanceRecord, LectureAttendanceSession
-from app.models.document import Document  # Required for Achievement foreign key
 from app.models.generation_history import GenerationRun
 from app.models.schedule_config import ScheduleConfig
 from app.models.sli import AcademicClass, Department, Enrollment, MidSemesterResponse, PreSemesterResponse, Semester, Student
 from app.models.timetable import TimetableEntry
-from app.models.todo import Task
 from app.models.user import User, UserRole
 from app.schemas.attendance import AttendanceSessionSubmitIn, StudentAttendanceItemIn
 from app.services.attendance_service import (
@@ -115,16 +112,6 @@ def _seed_test_environment(session):
         is_lab_block=False,
     )
     session.add_all([tt1, tt2])
-
-    # Tasks for fac-1
-    t1 = Task(id="task-1", owner_id="fac-1", title="Prepare Midterm Paper", priority="high", is_completed=False)
-    t2 = Task(id="task-2", owner_id="fac-1", title="Review Lab Manual", priority="medium", is_completed=True)
-    t3 = Task(id="task-3", owner_id="fac-1", title="Grade Assignments", priority="low", is_completed=False)
-    session.add_all([t1, t2, t3])
-
-    # Achievements for fac-1
-    ach1 = Achievement(id="ach-1", owner_id="fac-1", title="Published IEEE Paper", category=AchievementCategory.PUBLICATION)
-    session.add(ach1)
 
     session.commit()
     return f1, f2, admin
@@ -331,9 +318,9 @@ def test_dashboard_aggregator_summary(db_session):
     assert summary.classes_today_count == 1
     assert summary.classes_completed_count == 0
     assert summary.classes_upcoming_count == 1
-    assert summary.pending_tasks_count == 2
-    assert summary.high_priority_tasks_count == 1
-    assert summary.verified_achievements_count == 1
+    assert summary.pending_tasks_count == 0
+    assert summary.high_priority_tasks_count == 0
+    assert summary.verified_achievements_count == 0
     assert len(summary.today_schedule) == 1
     assert summary.today_schedule[0].subject_name == "Operating Systems"
     assert summary.today_schedule[0].status == "UPCOMING"
@@ -384,4 +371,4 @@ def test_dashboard_empty_behavior(db_session):
     assert summary.classes_completed_count == 0
     assert summary.classes_upcoming_count == 0
     assert len(summary.today_schedule) == 0
-    assert summary.pending_tasks_count == 2
+    assert summary.pending_tasks_count == 0

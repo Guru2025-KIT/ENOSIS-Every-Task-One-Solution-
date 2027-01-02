@@ -118,32 +118,13 @@ def _fallback_generate_reply(message: str, context: dict[str, Any]) -> str:
             sub_names = [s.get("name") for s in all_subs[:8] if s.get("name")]
             return f"The department has active subjects including: {', '.join(sub_names)}."
 
-    # 3. Career Development & Certificates
-    if any(k in q for k in ["certificate", "certification", "career", "achievement", "fdp", "workshop", "publication"]):
-        cd = context.get("career_development") or context.get("my_career_development")
-        if cd and cd.get("person_exists"):
-            achievements = cd.get("all_achievements", [])
-            total = cd.get("total_achievements", len(achievements))
-            pname = cd.get("name") or user_name
-            if not achievements or total == 0:
-                return f"{pname} has no certificates or career development achievements currently recorded in ENOSIS."
-            lines = [f"🏆 **Career Achievements & Certifications for {pname}** (Total: {total}):", ""]
-            for ach in achievements[:5]:
-                title = ach.get("title") or "Achievement"
-                org = ach.get("issuing_organization") or "Institution"
-                cat = ach.get("category") or "Certification"
-                lines.append(f"• **{title}** — {org} ({cat})")
-            return "\n".join(lines)
-        return f"No certificate records were found matching your query for {user_name}."
-
-    # 4. General assistant greeting / fallback
+    # 3. General assistant greeting / fallback
     dept = current_user.get("department") or "Engineering"
     return (
         f"Hello {user_name}! I am your ENOSIS Academic AI Assistant for {dept}.\n\n"
         "I can help you with:\n"
         "• 📅 **Today's Schedule & Room Allocations**\n"
         "• 📚 **Assigned Subjects & Divisions**\n"
-        "• 🏆 **Career Development & Certificates**\n"
         "• 📊 **SLI Student Learning Index & Analytics**\n\n"
         "How can I assist you with your academic workflows today?"
     )

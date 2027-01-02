@@ -4,20 +4,15 @@ import '../../../../core/theme/app_colors.dart';
 import '../../../../core/theme/app_typography.dart';
 import '../../../../core/utils/responsive.dart';
 import '../../../ai_assistant/presentation/screens/ai_assistant_screen.dart';
-import '../../../career/presentation/screens/career_advancement_screen.dart';
 import '../../../copo/presentation/screens/copo_mapping_screen.dart';
-import '../../../faculty_insights/presentation/screens/faculty_insights_screen.dart';
+import '../../../defaulter_letters/presentation/screens/defaulter_letters_screen.dart';
 import '../../../notifications/presentation/screens/notifications_screen.dart';
 import '../../../profile/presentation/screens/profile_screen.dart';
 import '../../../timetable/presentation/screens/generate_timetable_screen.dart';
 import '../../../timetable/presentation/screens/timetable_display_screen.dart';
 import '../../../timetable/presentation/screens/timetable_hub_screen.dart';
-import '../../../todo/presentation/screens/my_day_screen.dart';
 import 'package:provider/provider.dart';
 import '../providers/dashboard_provider.dart';
-import '../../../faculty_insights/presentation/providers/sli_pre_provider.dart';
-import '../../../faculty_insights/presentation/providers/sli_mid_provider.dart';
-import '../../../faculty_insights/presentation/providers/sli_end_provider.dart';
 import '../../../timetable/providers/timetable_provider.dart';
 import 'dashboard_screen.dart';
 
@@ -39,17 +34,15 @@ class MainShell extends StatefulWidget {
 class _MainShellState extends State<MainShell> {
   int _currentIndex = 0;
 
-  // Tabs for the main layout stack (indexed 0 to 6)
+  // Tabs for the main layout stack (indexed 0 to 4)
   List<Widget> get _tabs => [
     DashboardScreen(onNavigateTab: _setTabIndex), // 0: Home
     AuthSession.canAccessTimetableGeneration
         ? const TimetableHubScreen()
         : const TimetableDisplayScreen(),          // 1: Timetable
     const CopoMappingScreen(),                     // 2: CO-PO Mapping
-    const CareerAdvancementScreen(),               // 3: Career Advancement
-    const MyDayScreen(),                           // 4: To-Do List
-    const FacultyInsightsScreen(),                 // 5: Faculty Insights (ML)
-    const ProfileScreen(),                         // 6: Profile
+    const DefaulterLettersScreen(),                // 3: Defaulter Letters
+    const ProfileScreen(),                         // 4: Profile
   ];
 
   void _setTabIndex(int index) {
@@ -62,12 +55,6 @@ class _MainShellState extends State<MainShell> {
       } else if (index == 1) {
         try {
           context.read<TimetableProvider>().fetchPublishedTimetable();
-        } catch (_) {}
-      } else if (index == 5) {
-        try {
-          context.read<SliPreProvider>().fetchTeachingContexts();
-          context.read<SliMidProvider>().fetchTeachingContexts();
-          context.read<SliEndProvider>().fetchTeachingContexts();
         } catch (_) {}
       }
     }
@@ -132,46 +119,6 @@ class _MainShellState extends State<MainShell> {
                       MaterialPageRoute(
                           builder: (_) => const AiAssistantScreen()),
                     );
-                  },
-                ),
-                ListTile(
-                  leading: Container(
-                    padding: const EdgeInsets.all(8),
-                    decoration: BoxDecoration(
-                      color: AppColors.primarySoft,
-                      borderRadius: BorderRadius.circular(8),
-                    ),
-                    child: const Icon(Icons.add_task_outlined,
-                        color: AppColors.primary),
-                  ),
-                  title: Text('Add a Task to To-Do',
-                      style: AppTypography.bodyMedium
-                          .copyWith(fontWeight: FontWeight.w600)),
-                  subtitle: Text('Create a quick reminder or checklist',
-                      style: AppTypography.caption),
-                  onTap: () {
-                    Navigator.of(sheetContext).pop();
-                    _setTabIndex(4);
-                  },
-                ),
-                ListTile(
-                  leading: Container(
-                    padding: const EdgeInsets.all(8),
-                    decoration: BoxDecoration(
-                      color: AppColors.primarySoft,
-                      borderRadius: BorderRadius.circular(8),
-                    ),
-                    child: const Icon(Icons.emoji_events_outlined,
-                        color: AppColors.primary),
-                  ),
-                  title: Text('Career Advancement',
-                      style: AppTypography.bodyMedium
-                          .copyWith(fontWeight: FontWeight.w600)),
-                  subtitle: Text('Add certificates, FDPs & achievements',
-                      style: AppTypography.caption),
-                  onTap: () {
-                    Navigator.of(sheetContext).pop();
-                    _setTabIndex(3);
                   },
                 ),
                 ListTile(
@@ -331,7 +278,7 @@ class _MainShellState extends State<MainShell> {
                             Material(
                               color: Colors.transparent,
                               child: InkWell(
-                                onTap: () => _setTabIndex(6),
+                                onTap: () => _setTabIndex(4),
                                 borderRadius: BorderRadius.circular(14),
                                 child: CircleAvatar(
                                   radius: 13,
@@ -389,28 +336,16 @@ class _MainShellState extends State<MainShell> {
                             onTap: () => _setTabIndex(2),
                           ),
                           _MobileNavPill(
-                            icon: Icons.emoji_events_outlined,
-                            label: 'Career',
+                            icon: Icons.mail_outline_rounded,
+                            label: 'Defaulters',
                             isActive: _currentIndex == 3,
                             onTap: () => _setTabIndex(3),
                           ),
                           _MobileNavPill(
-                            icon: Icons.checklist_outlined,
-                            label: 'To-Do',
-                            isActive: _currentIndex == 4,
-                            onTap: () => _setTabIndex(4),
-                          ),
-                          _MobileNavPill(
-                            icon: Icons.psychology_outlined,
-                            label: 'Faculty Insights',
-                            isActive: _currentIndex == 5,
-                            onTap: () => _setTabIndex(5),
-                          ),
-                          _MobileNavPill(
                             icon: Icons.person_outline,
                             label: 'Profile',
-                            isActive: _currentIndex == 6,
-                            onTap: () => _setTabIndex(6),
+                            isActive: _currentIndex == 4,
+                            onTap: () => _setTabIndex(4),
                           ),
                         ],
                       ),
@@ -471,29 +406,11 @@ class _MainShellState extends State<MainShell> {
                   ),
                   Expanded(
                     child: _NavIconButton(
-                      icon: Icons.emoji_events_outlined,
-                      activeIcon: Icons.emoji_events,
-                      label: 'Career',
+                      icon: Icons.mail_outline_rounded,
+                      activeIcon: Icons.mail_rounded,
+                      label: 'Defaulters',
                       isActive: _currentIndex == 3,
                       onTap: () => _setTabIndex(3),
-                    ),
-                  ),
-                  Expanded(
-                    child: _NavIconButton(
-                      icon: Icons.checklist_outlined,
-                      activeIcon: Icons.checklist,
-                      label: 'To-Do',
-                      isActive: _currentIndex == 4,
-                      onTap: () => _setTabIndex(4),
-                    ),
-                  ),
-                  Expanded(
-                    child: _NavIconButton(
-                      icon: Icons.psychology_outlined,
-                      activeIcon: Icons.psychology,
-                      label: 'Insights',
-                      isActive: _currentIndex == 5,
-                      onTap: () => _setTabIndex(5),
                     ),
                   ),
                   Expanded(
@@ -501,8 +418,8 @@ class _MainShellState extends State<MainShell> {
                       icon: Icons.person_outline,
                       activeIcon: Icons.person,
                       label: 'Profile',
-                      isActive: _currentIndex == 6,
-                      onTap: () => _setTabIndex(6),
+                      isActive: _currentIndex == 4,
+                      onTap: () => _setTabIndex(4),
                     ),
                   ),
                 ],
@@ -620,28 +537,16 @@ class _MainShellState extends State<MainShell> {
                             onTap: () => _setTabIndex(2),
                           ),
                           _WebTabButton(
-                            icon: Icons.emoji_events_outlined,
-                            label: 'Career Advancement',
+                            icon: Icons.mail_outline_rounded,
+                            label: 'Defaulter Letters',
                             isActive: _currentIndex == 3,
                             onTap: () => _setTabIndex(3),
                           ),
                           _WebTabButton(
-                            icon: Icons.checklist_outlined,
-                            label: 'To-Do',
-                            isActive: _currentIndex == 4,
-                            onTap: () => _setTabIndex(4),
-                          ),
-                          _WebTabButton(
-                            icon: Icons.psychology_outlined,
-                            label: 'Faculty Insights',
-                            isActive: _currentIndex == 5,
-                            onTap: () => _setTabIndex(5),
-                          ),
-                          _WebTabButton(
                             icon: Icons.person_outline,
                             label: 'Profile',
-                            isActive: _currentIndex == 6,
-                            onTap: () => _setTabIndex(6),
+                            isActive: _currentIndex == 4,
+                            onTap: () => _setTabIndex(4),
                           ),
                         ],
                       ),
@@ -720,7 +625,7 @@ class _MainShellState extends State<MainShell> {
                       Material(
                         color: Colors.transparent,
                         child: InkWell(
-                          onTap: () => _setTabIndex(6),
+                          onTap: () => _setTabIndex(4),
                           borderRadius: BorderRadius.circular(20),
                           child: CircleAvatar(
                             radius: 16,

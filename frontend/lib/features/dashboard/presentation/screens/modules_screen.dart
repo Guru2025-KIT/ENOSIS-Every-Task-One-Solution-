@@ -4,14 +4,12 @@ import '../../../../core/theme/app_colors.dart';
 import '../../../../core/theme/app_typography.dart';
 import '../../../../core/utils/responsive.dart';
 import '../../../ai_assistant/presentation/screens/ai_assistant_screen.dart';
-import '../../../career/presentation/screens/career_advancement_screen.dart';
 import '../../../copo/presentation/screens/copo_attainment_screen.dart';
 import '../../../copo/presentation/screens/copo_mapping_screen.dart';
-import '../../../faculty_insights/presentation/screens/faculty_insights_screen.dart';
+import '../../../defaulter_letters/presentation/screens/defaulter_letters_screen.dart';
 import '../../../timetable/presentation/screens/generate_timetable_screen.dart';
 import '../../../timetable/presentation/screens/timetable_display_screen.dart';
 import '../../../timetable/presentation/screens/timetable_hub_screen.dart';
-import '../../../todo/presentation/screens/my_day_screen.dart';
 
 class ModuleItem {
   final IconData icon;
@@ -29,21 +27,12 @@ class ModulesScreen extends StatelessWidget {
 
   void _handleModuleTap(BuildContext context, String label) {
     switch (label) {
-      case 'Faculty Insights':
-      case 'Student Learning Intelligence':
-        Navigator.of(context).push(
-          MaterialPageRoute(builder: (_) => const FacultyInsightsScreen()),
-        );
-        break;
       case 'Reports':
         Navigator.of(context).push(
           MaterialPageRoute(
             builder: (_) => const CopoMappingScreen(),
           ),
         );
-        break;
-      case 'To-Do List':
-        Navigator.of(context).push(MaterialPageRoute(builder: (_) => const MyDayScreen()));
         break;
       case 'AI Assistant':
         Navigator.of(context).push(MaterialPageRoute(builder: (_) => const AiAssistantScreen()));
@@ -62,12 +51,11 @@ class ModulesScreen extends StatelessWidget {
           Navigator.of(context).push(MaterialPageRoute(builder: (_) => const TimetableDisplayScreen()));
         }
         break;
-      case 'Career Adv.':
-      case 'Career Advancement':
-        Navigator.of(context).push(MaterialPageRoute(builder: (_) => const CareerAdvancementScreen()));
-        break;
       case 'CO-PO Mapping':
         Navigator.of(context).push(MaterialPageRoute(builder: (_) => const CopoMappingScreen()));
+        break;
+      case 'Defaulter Letters':
+        Navigator.of(context).push(MaterialPageRoute(builder: (_) => const DefaulterLettersScreen()));
         break;
       default:
         ScaffoldMessenger.of(context).showSnackBar(
@@ -95,24 +83,14 @@ class ModulesScreen extends StatelessWidget {
         subtitle: 'Weekly faculty schedule',
       ),
       const ModuleItem(
-        icon: Icons.checklist_outlined,
-        label: 'To-Do List',
-        subtitle: 'Tasks & reminders',
-      ),
-      const ModuleItem(
         icon: Icons.assessment_outlined,
         label: 'Reports',
         subtitle: 'Analytics & summaries',
       ),
       const ModuleItem(
-        icon: Icons.psychology_outlined,
-        label: 'Faculty Insights',
-        subtitle: 'Student Learning Intelligence',
-      ),
-      const ModuleItem(
-        icon: Icons.workspace_premium_outlined,
-        label: 'Career Advancement',
-        subtitle: 'Track your professional growth',
+        icon: Icons.mail_outline_rounded,
+        label: 'Defaulter Letters',
+        subtitle: 'Attendance warning letters',
       ),
       if (AuthSession.canAccessTimetableGeneration)
         const ModuleItem(
